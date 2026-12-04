@@ -14,6 +14,8 @@ path only labels what the file itself made obvious.
 """
 
 import re
+from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -21,7 +23,13 @@ from typing import Any
 import pymupdf
 
 from app.extraction.images import picture_marker
-from app.extraction.layout import LAYOUT_DPI, FigureFinder, LayoutRegion
+from app.extraction.layout import (
+    LAYOUT_DPI,
+    FigureFinder,
+    LayoutRegion,
+    downscale_bgr,
+    pixmap_to_bgr,
+)
 
 OCR_DPI = 200
 """The resolution a scanned page's words are read at."""
@@ -156,11 +164,19 @@ class DocumentBlock:
     regions: tuple[SourceRegion, ...] = ()
 
 
+ScanFigureCallback = Callable[
+    [int, pymupdf.Page, Any, tuple[LayoutRegion, ...]],
+    None,
+]
+
+
 def build_pdf_pages(
     path: Path,
     *,
     scan_text_threshold: int,
     figures: FigureFinder | None = None,
+    pdf: pymupdf.Document | None = None,
+    on_scan_figures: ScanFigureCallback | None = None,
 ) -> tuple[list[PageIR], int]:
     """Read every page as markdown, OCR-ing the pages that have no text layer.
 
@@ -177,20 +193,32 @@ def build_pdf_pages(
     figures are. It is left out when nothing downstream would use the answer,
     because loading the model is the expensive part of asking.
     """
-    with pymupdf.open(path) as pdf:
-        page_texts = [page.get_text().strip() for page in pdf]
-        text_pages = [
-            index
-            for index, text in enumerate(page_texts)
-            if len(text) >= scan_text_threshold
-        ]
-        markdown_by_page = _markdown_for_text_pages(pdf, path, text_pages)
+    context: Any = nullcontext(pdf) if pdf is not None else pymupdf.open(path)
+    with context as doc:
+        page_char_counts: list[int] = []
+        text_lines_by_page: dict[int, tuple[PageLine, ...]] = {}
+        text_pages: list[int] = []
+        for index in range(doc.page_count):
+            char_count, text_lines = _extract_page_text_layer(doc[index], index + 1)
+            page_char_counts.append(char_count)
+            if char_count >= scan_text_threshold:
+                text_pages.append(index)
+                text_lines_by_page[index] = tuple(text_lines)
+
+        markdown_by_page = _markdown_for_text_pages(doc, path, text_pages)
         pages: list[PageIR] = []
-        for index, text in enumerate(page_texts):
+        for index, char_count in enumerate(page_char_counts):
             page_no = index + 1
-            is_scan = len(text) < scan_text_threshold
+            is_scan = char_count < scan_text_threshold
             if is_scan:
-                lines = ocr_page_lines(pdf, index)
+                page_obj = doc[index]
+                pixmap = page_obj.get_pixmap(dpi=OCR_DPI)
+                bgr = pixmap_to_bgr(pixmap)
+                lines = ocr_page_lines(doc, index, pixmap=pixmap, bgr=bgr)
+                page_figures = _page_figures(doc, index, figures, bgr=bgr)
+                if page_figures and on_scan_figures is not None:
+                    on_scan_figures(page_no, page_obj, bgr, page_figures)
+                del bgr, pixmap
                 pages.append(
                     PageIR(
                         page_no=page_no,
@@ -198,8 +226,8 @@ def build_pdf_pages(
                             promote_landmarks([line.text for line in lines])
                         ),
                         is_scan=True,
-                        text_layer_chars=len(text),
-                        figures=_page_figures(pdf, index, figures),
+                        text_layer_chars=char_count,
+                        figures=page_figures,
                         lines=tuple(lines),
                     )
                 )
@@ -210,19 +238,27 @@ def build_pdf_pages(
                         page_no=page_no,
                         markdown="\n".join(promote_landmarks(markdown.splitlines())),
                         is_scan=False,
-                        text_layer_chars=len(text),
-                        lines=tuple(_pdf_text_lines(pdf[index], page_no)),
+                        text_layer_chars=char_count,
+                        lines=text_lines_by_page.pop(index, ()),
                     )
                 )
-        return pages, pdf.page_count
+        return pages, doc.page_count
 
 
 def _page_figures(
-    pdf: pymupdf.Document, index: int, figures: FigureFinder | None
+    pdf: pymupdf.Document,
+    index: int,
+    figures: FigureFinder | None,
+    *,
+    bgr: Any = None,
 ) -> tuple[LayoutRegion, ...]:
     """The figures on one scanned page, or nothing when no finder was given."""
     if figures is None:
         return ()
+    find_bgr = getattr(figures, "find_bgr", None)
+    if find_bgr is not None and bgr is not None:
+        layout_image = downscale_bgr(bgr, source_dpi=OCR_DPI, target_dpi=LAYOUT_DPI)
+        return tuple(find_bgr(layout_image, dpi=LAYOUT_DPI))
     pixmap = pdf[index].get_pixmap(dpi=LAYOUT_DPI)
     return tuple(figures.find(pixmap, dpi=LAYOUT_DPI))
 
@@ -258,6 +294,37 @@ def _markdown_for_text_pages(
     return by_page
 
 
+def _extract_page_text_layer(page: pymupdf.Page, page_no: int) -> tuple[int, list[PageLine]]:
+    """Extract both character count and normalized lines in a single PyMuPDF pass."""
+    width = page.rect.width or 1.0
+    height = page.rect.height or 1.0
+    raw_lines: list[str] = []
+    lines: list[PageLine] = []
+    for block in page.get_text("dict").get("blocks", []):
+        if block.get("type") != 0:
+            continue
+        for line in block.get("lines", []):
+            raw_text = "".join(str(span.get("text", "")) for span in line.get("spans", []))
+            stripped = raw_text.strip()
+            if stripped:
+                raw_lines.append(stripped)
+            bbox = line.get("bbox")
+            if not stripped or not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+                continue
+            x0, y0, x1, y1 = (float(value) for value in bbox)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            lines.append(
+                PageLine(
+                    text=stripped,
+                    page_no=page_no,
+                    bbox=(x0 / width, y0 / height, x1 / width, y1 / height),
+                )
+            )
+    char_count = len("\n".join(raw_lines).strip())
+    return char_count, lines
+
+
 def _pdf_text_lines(page: pymupdf.Page, page_no: int) -> list[PageLine]:
     """The text layer's lines with normalized boxes.
 
@@ -266,29 +333,7 @@ def _pdf_text_lines(page: pymupdf.Page, page_no: int) -> list[PageLine]:
     OCR path uses, so the viewer can draw either source without knowing which
     one produced a chunk.
     """
-    width = page.rect.width or 1.0
-    height = page.rect.height or 1.0
-    lines: list[PageLine] = []
-    for block in page.get_text("dict").get("blocks", []):
-        if block.get("type") != 0:
-            continue
-        for line in block.get("lines", []):
-            text = "".join(
-                str(span.get("text", "")) for span in line.get("spans", [])
-            ).strip()
-            bbox = line.get("bbox")
-            if not text or not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
-                continue
-            x0, y0, x1, y1 = (float(value) for value in bbox)
-            if x1 <= x0 or y1 <= y0:
-                continue
-            lines.append(
-                PageLine(
-                    text=text,
-                    page_no=page_no,
-                    bbox=(x0 / width, y0 / height, x1 / width, y1 / height),
-                )
-            )
+    _, lines = _extract_page_text_layer(page, page_no)
     return lines
 
 
@@ -443,15 +488,26 @@ def _group_ocr_region_into_lines(
     return lines
 
 
-def ocr_page_lines(pdf: pymupdf.Document, page_index: int) -> list[PageLine]:
+def ocr_page_lines(
+    pdf: pymupdf.Document,
+    page_index: int,
+    *,
+    pixmap: pymupdf.Pixmap | None = None,
+    bgr: Any = None,
+) -> list[PageLine]:
     """One scanned page as lines, with their normalized OCR boxes.
 
     Detects multi-column prose layouts via vertical whitespace gutters so left
     and right prose columns are read in column order instead of interleaving,
     while preserving key-value / financial statement rows left-to-right.
     """
-    pixmap = pdf[page_index].get_pixmap(dpi=OCR_DPI)
-    fragments = _ocr_engine().read(pixmap)
+    if pixmap is None:
+        pixmap = pdf[page_index].get_pixmap(dpi=OCR_DPI)
+    engine = _ocr_engine()
+    if bgr is not None and hasattr(engine, "read_bgr"):
+        fragments = engine.read_bgr(bgr)
+    else:
+        fragments = engine.read(pixmap)
     if not fragments:
         return []
     width = pixmap.width or 1.0
@@ -515,7 +571,7 @@ class _RapidOcr:
     """
 
     _PARAMS = {
-        "EngineConfig.onnxruntime.intra_op_num_threads": 2,
+        "EngineConfig.onnxruntime.intra_op_num_threads": _ONNX_THREAD_CAP,
         "EngineConfig.onnxruntime.inter_op_num_threads": 1,
         "Global.use_cls": False,
     }
@@ -526,8 +582,11 @@ class _RapidOcr:
         self._engine = RapidOCR(params=self._PARAMS)
 
     def read(self, pixmap: pymupdf.Pixmap) -> list[tuple[float, float, float, float, str]]:
-        """One page as ``(left, top, right, bottom, text)`` fragments."""
-        image = _pixmap_bytes(pixmap)
+        """One page as ``(left, top, width, height, text)`` fragments."""
+        return self.read_bgr(pixmap_to_bgr(pixmap))
+
+    def read_bgr(self, image: Any) -> list[tuple[float, float, float, float, str]]:
+        """One already-converted BGR page image (or PNG bytes) as OCR fragments."""
         result = self._engine(image)
         boxes = getattr(result, "boxes", None)
         texts = getattr(result, "txts", None)
@@ -661,20 +720,30 @@ def _attach_regions(
     characters is ignored, and only a substring match counts. A block with
     no match keeps no regions instead of claiming the whole page.
     """
-    available = [
-        (_normalized_text(line.text), line)
-        for line in lines
-        if line.bbox is not None and len(_normalized_text(line.text)) >= 4
-    ]
+    available: list[tuple[str, int, PageLine]] = []
+    for line in lines:
+        if line.bbox is None:
+            continue
+        normalized = _normalized_text(line.text)
+        line_len = len(normalized)
+        if line_len >= 4:
+            available.append((normalized, line_len, line))
     if not available:
         return blocks
     result: list[DocumentBlock] = []
     for block in blocks:
         block_text = _normalized_text(block.text)
+        block_len = len(block_text)
+        if not block_len:
+            result.append(block)
+            continue
         matches: list[SourceRegion] = []
         seen: set[tuple[int, tuple[float, float, float, float]]] = set()
-        for line_text, line in available:
-            if line_text not in block_text and block_text not in line_text:
+        for line_text, line_len, line in available:
+            if line_len <= block_len:
+                if line_text not in block_text:
+                    continue
+            elif block_text not in line_text:
                 continue
             if line.bbox is None:
                 continue

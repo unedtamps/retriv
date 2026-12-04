@@ -22,7 +22,7 @@ from pathlib import PurePosixPath
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.chat import ChatProviderError, OpenAICompatibleChatProvider
@@ -486,8 +486,12 @@ async def build_prose_digest(
     document: Document,
     run_id: UUID,
 ) -> tuple[str, str | None]:
-    """Assemble opening pages, document outline, and closing text for a prose run."""
-    rows = (
+    """Assemble opening pages, document outline, and closing text for a prose run.
+
+    Uses bounded SQL queries so long multi-thousand-chunk documents never load
+    every chunk's text into worker memory just to build a compact digest.
+    """
+    opening_rows = (
         await session.execute(
             select(
                 DocumentChunk.ordinal,
@@ -497,13 +501,15 @@ async def build_prose_digest(
             )
             .where(DocumentChunk.processing_run_id == run_id)
             .order_by(DocumentChunk.ordinal)
+            .limit(64)
         )
     ).all()
 
     opening_parts: list[str] = []
     opening_tokens = 0
     opening_chars = 0
-    for _, text, token_count, _ in rows:
+    last_opening_ordinal: int | None = None
+    for ordinal, text, token_count, _ in opening_rows:
         if not text or not text.strip():
             continue
         if opening_parts and (
@@ -515,10 +521,38 @@ async def build_prose_digest(
         opening_parts.append(snippet)
         opening_tokens += max(int(token_count or 0), 1)
         opening_chars += len(snippet)
+        last_opening_ordinal = int(ordinal)
+
+    heading_ordinals = (
+        await session.execute(
+            select(func.min(DocumentChunk.ordinal).label("first_ordinal"))
+            .where(
+                DocumentChunk.processing_run_id == run_id,
+                DocumentChunk.section_key.notin_(("", "[]")),
+            )
+            .group_by(DocumentChunk.section_key)
+            .order_by(func.min(DocumentChunk.ordinal))
+            .limit(_MAX_HEADINGS)
+        )
+    ).scalars().all()
 
     headings: list[str] = []
     seen_headings: set[str] = set()
-    for _, _, _, section_path in rows:
+    if heading_ordinals:
+        heading_paths = (
+            await session.execute(
+                select(DocumentChunk.section_path)
+                .where(
+                    DocumentChunk.processing_run_id == run_id,
+                    DocumentChunk.ordinal.in_(heading_ordinals),
+                )
+                .order_by(DocumentChunk.ordinal)
+            )
+        ).scalars().all()
+    else:
+        heading_paths = [section_path for _, _, _, section_path in opening_rows]
+
+    for section_path in heading_paths:
         if not isinstance(section_path, list) or not section_path:
             continue
         joined = " > ".join(str(part).strip() for part in section_path if str(part).strip())
@@ -529,8 +563,19 @@ async def build_prose_digest(
             break
 
     closing_text = ""
-    if len(rows) > len(opening_parts):
-        for _, text, _, _ in reversed(rows):
+    if last_opening_ordinal is not None:
+        closing_rows = (
+            await session.execute(
+                select(DocumentChunk.text)
+                .where(
+                    DocumentChunk.processing_run_id == run_id,
+                    DocumentChunk.ordinal > last_opening_ordinal,
+                )
+                .order_by(DocumentChunk.ordinal.desc())
+                .limit(5)
+            )
+        ).scalars().all()
+        for text in closing_rows:
             if text and text.strip():
                 closing_text = text.strip()[:_MAX_CLOSING_CHARS]
                 break

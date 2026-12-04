@@ -48,6 +48,47 @@ class FigureFinder(Protocol):
     def find(self, pixmap: pymupdf.Pixmap, *, dpi: float) -> list[LayoutRegion]: ...
 
 
+def pixmap_to_bgr(pixmap: pymupdf.Pixmap) -> Any:
+    """Convert a PyMuPDF pixmap directly to an OpenCV-order BGR ndarray.
+
+    RapidOCR and RapidLayout both accept BGR numpy arrays directly, skipping
+    full-page PNG compression and PIL decompression on every scanned page.
+    Test doubles that only expose ``tobytes("png")`` fall back to PNG bytes.
+    """
+    samples = getattr(pixmap, "samples", None)
+    if samples is None:
+        return pixmap.tobytes("png")
+    import numpy as np
+
+    if getattr(pixmap, "alpha", 0) or getattr(pixmap, "n", 0) != 3:
+        pixmap = pymupdf.Pixmap(pymupdf.csRGB, pixmap)
+        samples = pixmap.samples
+    rgb = np.frombuffer(samples, dtype=np.uint8).reshape(
+        pixmap.height, pixmap.width, 3
+    )
+    try:
+        import cv2
+
+        return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    except ImportError:  # pragma: no cover - cv2 ships with rapidocr/rapid-layout
+        return np.ascontiguousarray(rgb[:, :, ::-1])
+
+
+def downscale_bgr(bgr: Any, *, source_dpi: float, target_dpi: float) -> Any:
+    """Downscale an in-memory BGR page image to ``target_dpi`` without re-rasterizing."""
+    if not hasattr(bgr, "shape") or source_dpi <= 0 or target_dpi <= 0:
+        return bgr
+    if abs(source_dpi - target_dpi) < 1e-6:
+        return bgr
+    scale = target_dpi / source_dpi
+    height, width = bgr.shape[:2]
+    new_width = max(1, int(round(width * scale)))
+    new_height = max(1, int(round(height * scale)))
+    import cv2
+
+    return cv2.resize(bgr, (new_width, new_height), interpolation=cv2.INTER_AREA)
+
+
 @dataclass(frozen=True)
 class LayoutFigureFinder:
     """The layout model, as the extractor uses it."""
@@ -57,8 +98,12 @@ class LayoutFigureFinder:
 
     def find(self, pixmap: pymupdf.Pixmap, *, dpi: float) -> list[LayoutRegion]:
         """The figures on one rendered page, in reading order."""
+        return self.find_bgr(pixmap_to_bgr(pixmap), dpi=dpi)
+
+    def find_bgr(self, image: Any, *, dpi: float) -> list[LayoutRegion]:
+        """The figures on one already-converted BGR image (or PNG bytes)."""
         engine = _engine(self.model_path)
-        result = engine(pixmap.tobytes("png"))
+        result = engine(image)
         scale = 72.0 / dpi
         figures: list[LayoutRegion] = []
         for box, score, kind in zip(

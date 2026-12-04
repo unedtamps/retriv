@@ -2700,3 +2700,44 @@ def test_an_undecodable_picture_keeps_its_own_bytes() -> None:
 
     assert preview == b"not an image at all"
     assert media_type == "image/png"
+
+
+async def test_multi_batch_pipelined_embedding_indexes_all_chunks(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    entities: SeededEntities,
+) -> None:
+    """Pipelined embedding claims, embeds, and commits every batch in order."""
+    storage = FakeStorage()
+    document, run = await seed_document(db_session_factory, entities.finance.id, storage=storage)
+    texts = [f"Chunk paragraph number {i} with distinct content." for i in range(5)]
+    embeddings = FakeEmbeddingProvider()
+    vectors = FakeVectorSink()
+    worker = build_worker(
+        db_session_factory,
+        settings.model_copy(update={"embedding_batch_size": 2}),
+        storage=storage,
+        extractor=FakeExtractor(chunk_texts=texts),
+        embeddings=embeddings,
+        vectors=vectors,
+    )
+
+    assert await worker.run_once() is True
+
+    async with db_session_factory() as session:
+        finished = await session.get(ProcessingRun, run.id)
+        ledger = (
+            await session.scalars(
+                select(ChunkEmbedding).where(ChunkEmbedding.processing_run_id == run.id)
+            )
+        ).all()
+
+    assert finished is not None
+    assert finished.status == RUN_READY
+    assert finished.chunk_count == 5
+    assert finished.embedded_chunk_count == 5
+    assert len(ledger) == 5
+    assert all(row.status == EMBEDDING_INDEXED for row in ledger)
+    assert [len(batch) for batch in vectors.batches] == [2, 2, 1]
+    assert len(vectors.vectors) == 5
+    assert embeddings.embedded == texts

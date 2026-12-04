@@ -37,7 +37,7 @@ from app.sections import encode_section_key
 class _Line:
     """One packable line: its text, page, table header, and source regions."""
 
-    __slots__ = ("text", "page_no", "table_header", "regions")
+    __slots__ = ("text", "page_no", "table_header", "regions", "token_count")
 
     def __init__(
         self,
@@ -45,11 +45,13 @@ class _Line:
         page_no: int,
         table_header: str | None = None,
         regions: tuple[SourceRegion, ...] = (),
+        token_count: int | None = None,
     ) -> None:
         self.text = text
         self.page_no = page_no
         self.table_header = table_header
         self.regions = regions
+        self.token_count = token_count
 
 
 def _line_regions(
@@ -112,6 +114,8 @@ class MarkdownChunker:
         open_heading: DocumentBlock | None = None
         lines: list[_Line] = []
         section_path: list[str] = []
+        prefix_tokens = 0
+        current_tokens = 0
 
         for block in blocks:
             if block.kind == "heading":
@@ -124,11 +128,21 @@ class MarkdownChunker:
                 open_heading = block
                 lines = []
                 section_path = []
+                prefix_tokens = 0
+                current_tokens = 0
                 continue
             if not lines:
                 section_path = [text for _, text in stack]
+                prefix_tokens = (
+                    self.count_tokens(" > ".join(section_path) + "\n\n")
+                    if section_path
+                    else 0
+                )
+                current_tokens = prefix_tokens
                 open_heading = None
-            self._pack(chunks, lines, section_path, block)
+            current_tokens = self._pack(
+                chunks, lines, section_path, block, current_tokens, prefix_tokens
+            )
         if open_heading is not None:
             self._emit_heading(chunks, open_heading, stack)
         self._flush(chunks, lines, section_path)
@@ -140,21 +154,43 @@ class MarkdownChunker:
         lines: list[_Line],
         section_path: list[str],
         block: DocumentBlock,
-    ) -> None:
+        current_tokens: int,
+        prefix_tokens: int,
+    ) -> int:
+        header_tokens_cache: dict[str, int] = {}
         for line in self._block_lines(block):
-            if lines and self._content_tokens(lines, section_path) + self.count_tokens(
-                line.text
-            ) > self._max_tokens:
-                self._flush(chunks, lines, section_path)
+            line_tokens = (
+                line.token_count
+                if line.token_count is not None
+                else self.count_tokens(line.text)
+            )
+            if lines and current_tokens + line_tokens + 2 > self._max_tokens:
+                exact_tokens = self._content_tokens(lines, section_path)
+                if exact_tokens + line_tokens > self._max_tokens:
+                    self._flush(chunks, lines, section_path)
+                    current_tokens = prefix_tokens
+                else:
+                    current_tokens = exact_tokens
             if not lines and line.table_header:
+                header_tokens = header_tokens_cache.get(line.table_header)
+                if header_tokens is None:
+                    header_tokens = self.count_tokens(line.table_header)
+                    header_tokens_cache[line.table_header] = header_tokens
                 lines.append(
                     _Line(
                         line.table_header,
                         line.page_no,
                         regions=line.regions,
+                        token_count=header_tokens,
                     )
                 )
+                current_tokens = prefix_tokens + header_tokens
             lines.append(line)
+            if len(lines) == 1:
+                current_tokens = prefix_tokens + line_tokens
+            else:
+                current_tokens += 1 + line_tokens
+        return current_tokens
 
     def _block_lines(self, block: DocumentBlock) -> list[_Line]:
         if block.kind == "image":
@@ -163,8 +199,16 @@ class MarkdownChunker:
         if block.kind == "table":
             return self._table_lines(block)
         line = " ".join(block.text.split())
-        if self.count_tokens(line) <= self._max_tokens:
-            return [_Line(line, block.page_no, regions=block.regions)]
+        token_count = self.count_tokens(line)
+        if token_count <= self._max_tokens:
+            return [
+                _Line(
+                    line,
+                    block.page_no,
+                    regions=block.regions,
+                    token_count=token_count,
+                )
+            ]
         return self._token_split(line, block.page_no, block.regions)
 
     def _token_split(
@@ -180,14 +224,18 @@ class MarkdownChunker:
         lines and become chunks of their own.
         """
         tokens = self._encoding.encode(line)
-        return [
-            _Line(
-                self._encoding.decode(tokens[start : start + self._max_tokens]),
-                page_no,
-                regions=regions,
+        result: list[_Line] = []
+        for start in range(0, len(tokens), self._max_tokens):
+            piece = tokens[start : start + self._max_tokens]
+            result.append(
+                _Line(
+                    self._encoding.decode(piece),
+                    page_no,
+                    regions=regions,
+                    token_count=len(piece),
+                )
             )
-            for start in range(0, len(tokens), self._max_tokens)
-        ]
+        return result
 
     def _table_lines(self, block: DocumentBlock) -> list[_Line]:
         cells = markdown_table_cells(block.text)

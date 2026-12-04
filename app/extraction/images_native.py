@@ -31,8 +31,11 @@ silently -- its numbers may still be in a table or in the surrounding prose
 -- whereas a table admitted costs one vision call and one misleading line.
 """
 
+import hashlib
 import logging
 import re
+from dataclasses import dataclass
+from typing import Any
 
 import pymupdf
 
@@ -66,6 +69,57 @@ _CAPTION_PATTERN = re.compile(
 )
 
 
+def crop_scan_figure_from_bgr(
+    page: pymupdf.Page,
+    bgr: Any,
+    bbox: tuple[float, float, float, float],
+    *,
+    max_image_bytes: int,
+) -> tuple[bytes, int, int] | None:
+    """Crop a detected figure directly from the already-rendered 200-DPI BGR page."""
+    if not hasattr(bgr, "shape") or getattr(bgr, "ndim", 0) < 2:
+        return None
+    img_height, img_width = int(bgr.shape[0]), int(bgr.shape[1])
+    page_width = page.rect.width
+    page_height = page.rect.height
+    if page_width <= 0 or page_height <= 0 or img_width <= 0 or img_height <= 0:
+        return None
+    scale_x = img_width / page_width
+    scale_y = img_height / page_height
+    x0, y0, x1, y1 = bbox
+    px0 = max(0, min(img_width, int(round((x0 - page.rect.x0) * scale_x))))
+    py0 = max(0, min(img_height, int(round((y0 - page.rect.y0) * scale_y))))
+    px1 = max(0, min(img_width, int(round((x1 - page.rect.x0) * scale_x))))
+    py1 = max(0, min(img_height, int(round((y1 - page.rect.y0) * scale_y))))
+    if px1 <= px0 or py1 <= py0:
+        return None
+    import cv2
+
+    crop = bgr[py0:py1, px0:px1]
+    effective = _SCAN_FIGURE_SCALE
+    while True:
+        ok, encoded = cv2.imencode(".png", crop)
+        if not ok:
+            return None
+        data = encoded.tobytes()
+        crop_height, crop_width = int(crop.shape[0]), int(crop.shape[1])
+        if len(data) <= max_image_bytes:
+            return data, crop_width, crop_height
+        if effective <= 0.25 or crop_width <= 1 or crop_height <= 1:
+            return None
+        next_effective = max(0.25, effective * 0.75)
+        ratio = next_effective / effective
+        effective = next_effective
+        crop = cv2.resize(
+            crop,
+            (
+                max(1, int(round(crop_width * ratio))),
+                max(1, int(round(crop_height * ratio))),
+            ),
+            interpolation=cv2.INTER_AREA,
+        )
+
+
 def collect_pdf_images(
     pdf: pymupdf.Document,
     pages: list[PageIR],
@@ -77,18 +131,23 @@ def collect_pdf_images(
     max_image_bytes: int,
     max_total_image_bytes: int,
     scan_page_describe: bool,
+    pre_cropped_scan_figures: dict[tuple[int, int], tuple[bytes, int, int]] | None = None,
 ) -> list[ExtractedImage]:
     """Every picture the vision stage should see, under the byte and count caps.
 
     The count cap covers both kinds: lifted figures and scan pages offered
     for judgement. The byte caps apply as the bytes come into existence,
     because that is where an oversized picture can still be skipped instead
-    of shipped.
+    of shipped. Embedded raster XObjects repeated across pages (logos,
+    headers, watermarks) are deduplicated by PDF xref and image digest so
+    they are rendered and described once instead of exhausting the cap.
     """
     if not picture_images_enabled:
         return []
     images: list[ExtractedImage] = []
     total_bytes = 0
+    seen_xrefs: set[int] = set()
+    seen_hashes: set[bytes] = set()
     for page in pages:
         if max_images and len(images) >= max_images:
             break
@@ -98,20 +157,30 @@ def collect_pdf_images(
             for index, figure in enumerate(page.figures):
                 if max_images and len(images) >= max_images:
                     break
-                rendered = _render_region(
-                    pdf,
-                    page.page_no,
-                    (figure.x0, figure.y0, figure.x1, figure.y1),
-                    scale=_SCAN_FIGURE_SCALE,
-                    min_pixels=0,
-                    max_image_bytes=max_image_bytes,
-                    allow_full_page=True,
+                rendered = (
+                    pre_cropped_scan_figures.pop((page.page_no, index), None)
+                    if pre_cropped_scan_figures is not None
+                    else None
                 )
+                if rendered is None:
+                    rendered = _render_region(
+                        pdf,
+                        page.page_no,
+                        (figure.x0, figure.y0, figure.x1, figure.y1),
+                        scale=_SCAN_FIGURE_SCALE,
+                        min_pixels=0,
+                        max_image_bytes=max_image_bytes,
+                        allow_full_page=True,
+                    )
                 if rendered is None:
                     continue
                 data, width, height = rendered
+                digest = hashlib.sha256(data).digest()
+                if digest in seen_hashes:
+                    continue
                 if total_bytes + len(data) > max_total_image_bytes:
                     break
+                seen_hashes.add(digest)
                 total_bytes += len(data)
                 images.append(
                     ExtractedImage(
@@ -132,8 +201,11 @@ def collect_pdf_images(
             continue
         refs: list[str] = []
         for info in pdf[page.page_no - 1].get_image_info(xrefs=True):
-            if max_images and len(images) + len(refs) >= max_images:
+            if max_images and len(images) >= max_images:
                 break
+            xref = int(info.get("xref") or 0)
+            if xref > 0 and xref in seen_xrefs:
+                continue
             rendered = _render_region(
                 pdf,
                 page.page_no,
@@ -145,8 +217,16 @@ def collect_pdf_images(
             if rendered is None:
                 continue
             data, width, height = rendered
+            digest = hashlib.sha256(data).digest()
+            if digest in seen_hashes:
+                if xref > 0:
+                    seen_xrefs.add(xref)
+                continue
             if total_bytes + len(data) > max_total_image_bytes:
                 break
+            if xref > 0:
+                seen_xrefs.add(xref)
+            seen_hashes.add(digest)
             total_bytes += len(data)
             ref = f"image-p{page.page_no}-{len(refs)}"
             images.append(
@@ -260,6 +340,14 @@ def _normalized_page_bbox(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _PreparedDrawing:
+    rect: pymupdf.Rect
+    is_diagonal: bool
+    is_dashed: bool
+    is_filled_bar: bool
+
+
 def _chart_regions(pdf: pymupdf.Document, page_no: int) -> list[pymupdf.Rect]:
     """The regions on one page that score as charts, in reading order.
 
@@ -273,18 +361,53 @@ def _chart_regions(pdf: pymupdf.Document, page_no: int) -> list[pymupdf.Rect]:
     page_area = page.rect.width * page.rect.height
     if not page_area:
         return []
-    drawings = [
-        item
-        for item in page.get_drawings()
-        if pymupdf.Rect(item["rect"]).get_area() < _FULL_PAGE_AREA_RATIO * page_area
-    ]
+    max_area = _FULL_PAGE_AREA_RATIO * page_area
+    drawings: list[dict[str, Any]] = []
+    prepared: list[_PreparedDrawing] = []
+    total_diagonals = 0
+    total_dashed = 0
+    total_filled = 0
+    for item in page.get_drawings():
+        rect = pymupdf.Rect(item["rect"])
+        if rect.get_area() >= max_area:
+            continue
+        drawings.append(item)
+        segments = sum(1 for entry in item.get("items", []) if entry[0] == "l")
+        is_diagonal = segments >= 2 and rect.width > 2 and rect.height > 2
+        dashes = item.get("dashes")
+        is_dashed = bool(dashes and dashes not in ("[] 0", "[]0"))
+        is_filled_bar = bool(item.get("fill") and rect.height > 8 and rect.width > 4)
+        if is_diagonal:
+            total_diagonals += 1
+        if is_dashed:
+            total_dashed += 1
+        if is_filled_bar:
+            total_filled += 1
+        prepared.append(
+            _PreparedDrawing(
+                rect=rect,
+                is_diagonal=is_diagonal,
+                is_dashed=is_dashed,
+                is_filled_bar=is_filled_bar,
+            )
+        )
     if not drawings:
+        return []
+    # Without at least one geometry signal (diagonals, dashes, or bars), the
+    # maximum non-geometry score is 5 (text density +3, drawings +1, area +1),
+    # which cannot reach _CHART_MIN_SCORE (6) -- skip expensive clustering.
+    if (
+        total_diagonals < 2
+        and total_dashed == 0
+        and total_filled < _CHART_MIN_BARS
+    ):
         return []
     try:
         clusters = page.cluster_drawings(drawings=drawings)
     except Exception:
         return []
     regions: list[pymupdf.Rect] = []
+    drawing_count = len(drawings)
     for cluster in clusters:
         clip = pymupdf.Rect(
             max(cluster.x0, page.rect.x0),
@@ -297,30 +420,33 @@ def _chart_regions(pdf: pymupdf.Document, page_no: int) -> list[pymupdf.Rect]:
         ratio = clip.get_area() / page_area
         if ratio < _CHART_MIN_AREA_RATIO or ratio > _CHART_MAX_AREA_RATIO:
             continue
-        if _chart_score(page, clip, drawings) >= _CHART_MIN_SCORE:
+        if _chart_score(page, clip, prepared, drawing_count, page_area) >= _CHART_MIN_SCORE:
             regions.append(clip)
     return regions
 
 
 def _chart_score(
-    page: pymupdf.Page, clip: pymupdf.Rect, drawings: list[dict]
+    page: pymupdf.Page,
+    clip: pymupdf.Rect,
+    prepared: list[_PreparedDrawing],
+    drawing_count: int,
+    page_area: float,
 ) -> int:
     """How much a cluster looks like a chart rather than a table or a text box."""
     score = 0
     diagonals = 0
     dashed = 0
     filled: list[pymupdf.Rect] = []
-    for item in drawings:
-        rect = pymupdf.Rect(item["rect"])
-        if not rect.intersects(clip):
+    cx0, cy0, cx1, cy1 = clip.x0, clip.y0, clip.x1, clip.y1
+    for item in prepared:
+        rect = item.rect
+        if rect.x1 <= cx0 or rect.x0 >= cx1 or rect.y1 <= cy0 or rect.y0 >= cy1:
             continue
-        segments = sum(1 for entry in item.get("items", []) if entry[0] == "l")
-        if segments >= 2 and rect.width > 2 and rect.height > 2:
+        if item.is_diagonal:
             diagonals += 1
-        dashes = item.get("dashes")
-        if dashes and dashes not in ("[] 0", "[]0"):
+        if item.is_dashed:
             dashed += 1
-        if item.get("fill") and rect.height > 8 and rect.width > 4:
+        if item.is_filled_bar:
             filled.append(rect)
 
     if diagonals >= 2:
@@ -331,6 +457,16 @@ def _chart_score(
         score += 2
     if _bars(filled) >= _CHART_MIN_BARS:
         score += _CHART_BAR_BONUS
+
+    if drawing_count >= 5:
+        score += 1
+    if clip.get_area() / max(page_area, 1.0) >= 0.05:
+        score += 1
+
+    # Max remaining points from text density is 3; skip clipped text extraction
+    # if the cluster already cannot reach _CHART_MIN_SCORE.
+    if score + 3 < _CHART_MIN_SCORE:
+        return score
 
     text = page.get_text("dict", clip=clip)
     characters = sum(
@@ -343,11 +479,6 @@ def _chart_score(
     if density < _CHART_TEXT_DENSITY_CEILING:
         score += 2
     if density < _CHART_SPARSE_TEXT_DENSITY:
-        score += 1
-
-    if len(drawings) >= 5:
-        score += 1
-    if clip.get_area() / max(page.rect.width * page.rect.height, 1) >= 0.05:
         score += 1
     return score
 

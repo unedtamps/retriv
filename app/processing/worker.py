@@ -19,7 +19,8 @@ from uuid import UUID, uuid4, uuid5
 
 from anyio import to_thread
 from opentelemetry.trace import Status, StatusCode
-from sqlalchemy import and_, delete, func, insert, or_, select, text, update
+from sqlalchemy import and_, bindparam, delete, func, insert, or_, select, text, update
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
@@ -822,7 +823,9 @@ class ProcessingWorker:
             )
             artifact_key = f"{artifact_prefix}/document.json.gz"
             manifest_key = f"{artifact_prefix}/manifest.json"
-            compressed_document = gzip.compress(extraction.document_json, mtime=0)
+            compressed_document = await to_thread.run_sync(
+                partial(gzip.compress, extraction.document_json, mtime=0)
+            )
             artifact_sha256 = hashlib.sha256(compressed_document).hexdigest()
             manifest = self._build_manifest(
                 run=claimed_run,
@@ -918,24 +921,27 @@ class ProcessingWorker:
         transaction, so a crashed attempt leaves objects no database row
         points at and the folder sweep reclaims them.
         """
-        stored: list[DocumentImage] = []
-        for image in images:
-            data, media_type = self._preview_png(image.data, image.media_type)
-            object_key = image_object_keys(image.ref, media_type, artifact_prefix)
-            await to_thread.run_sync(
-                partial(
-                    self._storage.put_bytes,
-                    data,
-                    bucket=self._settings.s3_artifact_bucket,
-                    key=object_key,
-                    content_type=media_type,
-                    content_encoding=None,
-                    sha256=hashlib.sha256(data).hexdigest(),
+        semaphore = asyncio.Semaphore(8)
+
+        async def store_one(image: ExtractedImage) -> DocumentImage:
+            async with semaphore:
+                data, media_type = await to_thread.run_sync(
+                    partial(self._preview_png, image.data, image.media_type)
                 )
-            )
-            description = descriptions.get(image.ref, "")
-            stored.append(
-                DocumentImage(
+                object_key = image_object_keys(image.ref, media_type, artifact_prefix)
+                await to_thread.run_sync(
+                    partial(
+                        self._storage.put_bytes,
+                        data,
+                        bucket=self._settings.s3_artifact_bucket,
+                        key=object_key,
+                        content_type=media_type,
+                        content_encoding=None,
+                        sha256=hashlib.sha256(data).hexdigest(),
+                    )
+                )
+                description = descriptions.get(image.ref, "")
+                return DocumentImage(
                     document_id=document.id,
                     ref=image.ref,
                     bucket=self._settings.s3_artifact_bucket,
@@ -948,8 +954,10 @@ class ProcessingWorker:
                     description=description,
                     described=bool(description),
                 )
-            )
-        return stored
+
+        if not images:
+            return []
+        return list(await asyncio.gather(*(store_one(image) for image in images)))
 
     def _preview_png(self, data: bytes, media_type: str) -> tuple[bytes, str]:
         """The picture, shrunk to the edge a vision model reads at."""
@@ -1045,61 +1053,61 @@ class ProcessingWorker:
                 csv_text = await to_thread.run_sync(partial(self._decode_csv, temporary_path))
                 columns, delimiter = await to_thread.run_sync(partial(self._inspect_csv, csv_text))
 
-                artifact_prefix = (
-                    f"workspaces/{document.origin_workspace_id}/documents/{document.id}/"
-                    f"runs/{claimed_run.id}/attempts/{lease_token}"
+            artifact_prefix = (
+                f"workspaces/{document.origin_workspace_id}/documents/{document.id}/"
+                f"runs/{claimed_run.id}/attempts/{lease_token}"
+            )
+            manifest_key = f"{artifact_prefix}/manifest.json"
+            manifest_bytes = json.dumps(
+                {
+                    "columns": columns,
+                    "delimiter": delimiter,
+                    "encoding": CSV_ENCODINGS[0],
+                    "media_type": document.detected_media_type,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            ).encode()
+            await self._set_artifact_keys(
+                claimed_run.id,
+                lease_token,
+                artifact_key=None,
+                manifest_key=manifest_key,
+            )
+            await self._set_phase(claimed_run.id, lease_token, RUN_STORING_ARTIFACT)
+            await to_thread.run_sync(
+                partial(
+                    self._storage.put_bytes,
+                    manifest_bytes,
+                    bucket=self._settings.s3_artifact_bucket,
+                    key=manifest_key,
+                    content_type="application/json",
+                    content_encoding=None,
+                    sha256=hashlib.sha256(manifest_bytes).hexdigest(),
                 )
-                manifest_key = f"{artifact_prefix}/manifest.json"
-                manifest_bytes = json.dumps(
-                    {
-                        "columns": columns,
-                        "delimiter": delimiter,
-                        "encoding": CSV_ENCODINGS[0],
-                        "media_type": document.detected_media_type,
-                    },
-                    sort_keys=True,
-                    separators=(",", ":"),
-                    ensure_ascii=False,
-                ).encode()
-                await self._set_artifact_keys(
-                    claimed_run.id,
-                    lease_token,
-                    artifact_key=None,
-                    manifest_key=manifest_key,
-                )
-                await self._set_phase(claimed_run.id, lease_token, RUN_STORING_ARTIFACT)
-                await to_thread.run_sync(
-                    partial(
-                        self._storage.put_bytes,
-                        manifest_bytes,
-                        bucket=self._settings.s3_artifact_bucket,
-                        key=manifest_key,
-                        content_type="application/json",
-                        content_encoding=None,
-                        sha256=hashlib.sha256(manifest_bytes).hexdigest(),
-                    )
-                )
+            )
 
-                await self._set_phase(claimed_run.id, lease_token, RUN_CHUNKING)
-                rows_persisted = await self._persist_tabular_rows(
-                    claimed_run.id,
-                    lease_token,
-                    document,
-                    [
-                        SheetTable(
-                            name="",
-                            columns=columns,
-                            header_row=1,
-                            rows=self._iter_csv_rows(csv_text, columns, delimiter),
-                        )
-                    ],
-                    manifest_key=manifest_key,
-                    stored_images=[],
-                )
-                if not rows_persisted:
-                    await self._delete_artifacts(None, manifest_key)
-                else:
-                    await self._sweep_superseded_artifacts(document.id, claimed_run.id)
+            await self._set_phase(claimed_run.id, lease_token, RUN_CHUNKING)
+            rows_persisted = await self._persist_tabular_rows(
+                claimed_run.id,
+                lease_token,
+                document,
+                [
+                    SheetTable(
+                        name="",
+                        columns=columns,
+                        header_row=1,
+                        rows=self._iter_csv_rows(csv_text, columns, delimiter),
+                    )
+                ],
+                manifest_key=manifest_key,
+                stored_images=[],
+            )
+            if not rows_persisted:
+                await self._delete_artifacts(None, manifest_key)
+            else:
+                await self._sweep_superseded_artifacts(document.id, claimed_run.id)
         except Exception:
             if manifest_key is not None:
                 await self._delete_artifacts(None, manifest_key)
@@ -1166,80 +1174,80 @@ class ProcessingWorker:
                         f"The workbook could not be read: {exc}"
                     ) from exc
 
-                artifact_prefix = (
-                    f"workspaces/{document.origin_workspace_id}/documents/{document.id}/"
-                    f"runs/{claimed_run.id}/attempts/{lease_token}"
+            artifact_prefix = (
+                f"workspaces/{document.origin_workspace_id}/documents/{document.id}/"
+                f"runs/{claimed_run.id}/attempts/{lease_token}"
+            )
+            manifest_key = f"{artifact_prefix}/manifest.json"
+            manifest_bytes = json.dumps(
+                {
+                    "artifact_type": "retriv-spreadsheet",
+                    "sheets": [
+                        {
+                            "sheet": table.name,
+                            "columns": table.columns,
+                            "header_row": table.header_row,
+                        }
+                        for table in reading.tables
+                    ],
+                    "skipped": [
+                        {"sheet": sheet.name, "reason": sheet.reason}
+                        for sheet in reading.skipped
+                    ],
+                    "visuals_skipped": reading.visuals_skipped,
+                    "media_type": document.detected_media_type,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            ).encode()
+            await self._set_artifact_keys(
+                claimed_run.id,
+                lease_token,
+                artifact_key=None,
+                manifest_key=manifest_key,
+            )
+            await self._set_phase(claimed_run.id, lease_token, RUN_STORING_ARTIFACT)
+            await to_thread.run_sync(
+                partial(
+                    self._storage.put_bytes,
+                    manifest_bytes,
+                    bucket=self._settings.s3_artifact_bucket,
+                    key=manifest_key,
+                    content_type="application/json",
+                    content_encoding=None,
+                    sha256=hashlib.sha256(manifest_bytes).hexdigest(),
                 )
-                manifest_key = f"{artifact_prefix}/manifest.json"
-                manifest_bytes = json.dumps(
-                    {
-                        "artifact_type": "retriv-spreadsheet",
-                        "sheets": [
-                            {
-                                "sheet": table.name,
-                                "columns": table.columns,
-                                "header_row": table.header_row,
-                            }
-                            for table in reading.tables
-                        ],
-                        "skipped": [
-                            {"sheet": sheet.name, "reason": sheet.reason}
-                            for sheet in reading.skipped
-                        ],
-                        "visuals_skipped": reading.visuals_skipped,
-                        "media_type": document.detected_media_type,
-                    },
-                    sort_keys=True,
-                    separators=(",", ":"),
-                    ensure_ascii=False,
-                ).encode()
-                await self._set_artifact_keys(
-                    claimed_run.id,
-                    lease_token,
-                    artifact_key=None,
-                    manifest_key=manifest_key,
-                )
-                await self._set_phase(claimed_run.id, lease_token, RUN_STORING_ARTIFACT)
-                await to_thread.run_sync(
-                    partial(
-                        self._storage.put_bytes,
-                        manifest_bytes,
-                        bucket=self._settings.s3_artifact_bucket,
-                        key=manifest_key,
-                        content_type="application/json",
-                        content_encoding=None,
-                        sha256=hashlib.sha256(manifest_bytes).hexdigest(),
-                    )
-                )
+            )
 
-                descriptions: dict[str, str] = {}
-                if reading.pictures and self._settings.image_processing_enabled:
-                    descriptions = await self._describe_xlsx_images(
-                        claimed_run.id, lease_token, reading.pictures
-                    )
-                await self._ensure_active(claimed_run.id, lease_token)
-
-                stored_images = await self._store_images(
-                    claimed_run.id,
-                    document,
-                    [picture.image for picture in reading.pictures],
-                    descriptions,
-                    artifact_prefix,
+            descriptions: dict[str, str] = {}
+            if reading.pictures and self._settings.image_processing_enabled:
+                descriptions = await self._describe_xlsx_images(
+                    claimed_run.id, lease_token, reading.pictures
                 )
+            await self._ensure_active(claimed_run.id, lease_token)
 
-                await self._set_phase(claimed_run.id, lease_token, RUN_CHUNKING)
-                rows_persisted = await self._persist_tabular_rows(
-                    claimed_run.id,
-                    lease_token,
-                    document,
-                    reading.tables,
-                    manifest_key=manifest_key,
-                    stored_images=stored_images,
-                )
-                if not rows_persisted:
-                    await self._delete_artifacts(None, manifest_key)
-                else:
-                    await self._sweep_superseded_artifacts(document.id, claimed_run.id)
+            stored_images = await self._store_images(
+                claimed_run.id,
+                document,
+                [picture.image for picture in reading.pictures],
+                descriptions,
+                artifact_prefix,
+            )
+
+            await self._set_phase(claimed_run.id, lease_token, RUN_CHUNKING)
+            rows_persisted = await self._persist_tabular_rows(
+                claimed_run.id,
+                lease_token,
+                document,
+                reading.tables,
+                manifest_key=manifest_key,
+                stored_images=stored_images,
+            )
+            if not rows_persisted:
+                await self._delete_artifacts(None, manifest_key)
+            else:
+                await self._sweep_superseded_artifacts(document.id, claimed_run.id)
         except Exception:
             if manifest_key is not None:
                 await self._delete_artifacts(None, manifest_key)
@@ -1311,63 +1319,63 @@ class ProcessingWorker:
                         f"{exc.detail}"
                     ) from exc
 
-                artifact_prefix = (
-                    f"workspaces/{document.origin_workspace_id}/documents/{document.id}/"
-                    f"runs/{claimed_run.id}/attempts/{lease_token}"
+            artifact_prefix = (
+                f"workspaces/{document.origin_workspace_id}/documents/{document.id}/"
+                f"runs/{claimed_run.id}/attempts/{lease_token}"
+            )
+            manifest_key = f"{artifact_prefix}/manifest.json"
+            manifest_bytes = json.dumps(
+                {
+                    "artifact_type": "retriv-json",
+                    "protocol": "retriv-json",
+                    "protocol_version": 1,
+                    "tables": [
+                        {
+                            "sheet": table.name,
+                            "columns": table.schema,
+                            "rows": len(table.rows),
+                        }
+                        for table in parsed.tables
+                    ],
+                    "media_type": document.detected_media_type,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            ).encode()
+            await self._set_artifact_keys(
+                claimed_run.id,
+                lease_token,
+                artifact_key=None,
+                manifest_key=manifest_key,
+            )
+            await self._set_phase(claimed_run.id, lease_token, RUN_STORING_ARTIFACT)
+            await to_thread.run_sync(
+                partial(
+                    self._storage.put_bytes,
+                    manifest_bytes,
+                    bucket=self._settings.s3_artifact_bucket,
+                    key=manifest_key,
+                    content_type="application/json",
+                    content_encoding=None,
+                    sha256=hashlib.sha256(manifest_bytes).hexdigest(),
                 )
-                manifest_key = f"{artifact_prefix}/manifest.json"
-                manifest_bytes = json.dumps(
-                    {
-                        "artifact_type": "retriv-json",
-                        "protocol": "retriv-json",
-                        "protocol_version": 1,
-                        "tables": [
-                            {
-                                "sheet": table.name,
-                                "columns": table.schema,
-                                "rows": len(table.rows),
-                            }
-                            for table in parsed.tables
-                        ],
-                        "media_type": document.detected_media_type,
-                    },
-                    sort_keys=True,
-                    separators=(",", ":"),
-                    ensure_ascii=False,
-                ).encode()
-                await self._set_artifact_keys(
-                    claimed_run.id,
-                    lease_token,
-                    artifact_key=None,
-                    manifest_key=manifest_key,
-                )
-                await self._set_phase(claimed_run.id, lease_token, RUN_STORING_ARTIFACT)
-                await to_thread.run_sync(
-                    partial(
-                        self._storage.put_bytes,
-                        manifest_bytes,
-                        bucket=self._settings.s3_artifact_bucket,
-                        key=manifest_key,
-                        content_type="application/json",
-                        content_encoding=None,
-                        sha256=hashlib.sha256(manifest_bytes).hexdigest(),
-                    )
-                )
+            )
 
-                await self._set_phase(claimed_run.id, lease_token, RUN_CHUNKING)
-                rows_persisted = await self._persist_tabular_rows(
-                    claimed_run.id,
-                    lease_token,
-                    document,
-                    parsed.tables,
-                    manifest_key=manifest_key,
-                    stored_images=[],
-                    batch_bytes_limit=_JSON_ROW_BATCH_BYTES,
-                )
-                if not rows_persisted:
-                    await self._delete_artifacts(None, manifest_key)
-                else:
-                    await self._sweep_superseded_artifacts(document.id, claimed_run.id)
+            await self._set_phase(claimed_run.id, lease_token, RUN_CHUNKING)
+            rows_persisted = await self._persist_tabular_rows(
+                claimed_run.id,
+                lease_token,
+                document,
+                parsed.tables,
+                manifest_key=manifest_key,
+                stored_images=[],
+                batch_bytes_limit=_JSON_ROW_BATCH_BYTES,
+            )
+            if not rows_persisted:
+                await self._delete_artifacts(None, manifest_key)
+            else:
+                await self._sweep_superseded_artifacts(document.id, claimed_run.id)
         except Exception:
             if manifest_key is not None:
                 await self._delete_artifacts(None, manifest_key)
@@ -1795,102 +1803,138 @@ class ProcessingWorker:
         heartbeat = asyncio.create_task(
             self._heartbeat_lease(claimed_run.id, lease_token, stop_event)
         )
+        pending_write: asyncio.Task[None] | None = None
+        embed_task: asyncio.Task[list[list[float]]] | None = None
         try:
             with _tracer.start_as_current_span("embed") as span:
                 embedded = 0
-                while True:
-                    batch = await self._load_embedding_batch(claimed_run.id)
-                    if not batch:
-                        break
-                    await self._mark_embedding_batch_processing(
-                        claimed_run.id,
-                        lease_token,
-                        [embedding.chunk_id for _, embedding in batch],
+                after_ordinal = -1
+                batch = await self._claim_embedding_batch(
+                    claimed_run.id, lease_token, after_ordinal=after_ordinal
+                )
+                while batch:
+                    after_ordinal = batch[-1][0].ordinal
+                    embed_task = asyncio.create_task(
+                        self._embedding_provider.embed([chunk.text for chunk, _ in batch])
                     )
-                    vectors = await self._embedding_provider.embed(
-                        [chunk.text for chunk, _ in batch]
-                    )
+                    if pending_write is not None:
+                        await pending_write
+                        pending_write = None
+                    vectors = await embed_task
+                    embed_task = None
                     if len(vectors) != len(batch):
                         raise EmbeddingProviderError(
                             "Embedding response count does not match the request",
                             retryable=False,
                         )
-                    await self._store_vectors(batch, vectors)
-                    await self._mark_embedding_batch_indexed(
-                        claimed_run.id,
-                        lease_token,
-                        [embedding.chunk_id for _, embedding in batch],
-                    )
                     embedded += len(batch)
+                    completed_batch = batch
+                    batch = await self._claim_embedding_batch(
+                        claimed_run.id, lease_token, after_ordinal=after_ordinal
+                    )
+                    pending_write = asyncio.create_task(
+                        self._commit_embedding_batch(
+                            claimed_run.id, lease_token, completed_batch, vectors
+                        )
+                    )
+                if pending_write is not None:
+                    await pending_write
+                    pending_write = None
                 span.set_attribute("retriv.chunk_count", embedded)
             await self._activate_embedded_run(claimed_run.id, lease_token)
         finally:
+            if embed_task is not None and not embed_task.done():
+                embed_task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await embed_task
+            if pending_write is not None and not pending_write.done():
+                with suppress(Exception):
+                    await pending_write
             stop_event.set()
             await heartbeat
+
+    async def _commit_embedding_batch(
+        self,
+        run_id: UUID,
+        lease_token: UUID,
+        batch: list[tuple[DocumentChunk, ChunkEmbedding]],
+        vectors: list[list[float]],
+    ) -> None:
+        await self._store_vectors(batch, vectors)
+        await self._mark_embedding_batch_indexed(
+            run_id,
+            lease_token,
+            [embedding.chunk_id for _, embedding in batch],
+        )
 
     async def _store_vectors(
         self,
         batch: list[tuple[DocumentChunk, ChunkEmbedding]],
         vectors: list[list[float]],
     ) -> None:
-        """Write one batch of embeddings onto their ledger rows.
+        """Write one batch of embeddings onto their ledger rows in a single UPDATE.
 
-        The vector lives on the chunk_embeddings row it belongs to, so the
-        store step is one UPDATE per row. The status flip stays in
-        _mark_embedding_batch_indexed: it is the lease-checked step that
-        owns activation counting. A lease lost between here and there
-        leaves a vector on a row that lease recovery resets to pending,
-        and the next attempt overwrites it.
+        The status flip stays in _mark_embedding_batch_indexed: it is the
+        lease-checked step that owns activation counting. A lease lost
+        between here and there leaves a vector on a row that lease recovery
+        resets to pending, and the next attempt overwrites it.
         """
+        if not batch:
+            return
         now = utcnow()
+        stmt = text(
+            "UPDATE chunk_embeddings AS ce "
+            "SET embedding = CAST(v.embedding AS vector), updated_at = :updated_at "
+            "FROM unnest(:chunk_ids, :embeddings) AS v(chunk_id, embedding) "
+            "WHERE ce.chunk_id = CAST(v.chunk_id AS uuid) "
+            "AND ce.embedding_profile = :profile"
+        ).bindparams(
+            bindparam("chunk_ids", type_=postgresql.ARRAY(postgresql.TEXT)),
+            bindparam("embeddings", type_=postgresql.ARRAY(postgresql.TEXT)),
+        )
         async with self._session_factory() as session, session.begin():
             await session.execute(
-                text(
-                    "UPDATE chunk_embeddings "
-                    "SET embedding = CAST(:embedding AS vector), updated_at = :updated_at "
-                    "WHERE chunk_id = :chunk_id AND embedding_profile = :profile"
-                ),
-                [
-                    {
-                        "embedding": vector_literal(vector),
-                        "updated_at": now,
-                        "chunk_id": str(chunk.id),
-                        "profile": self._settings.embedding_profile,
-                    }
-                    for (chunk, _), vector in zip(batch, vectors, strict=True)
-                ],
+                stmt,
+                {
+                    "chunk_ids": [str(chunk.id) for chunk, _ in batch],
+                    "embeddings": [vector_literal(vector) for vector in vectors],
+                    "updated_at": now,
+                    "profile": self._settings.embedding_profile,
+                },
             )
 
-    async def _load_embedding_batch(
-        self, run_id: UUID
+    async def _claim_embedding_batch(
+        self, run_id: UUID, lease_token: UUID, *, after_ordinal: int = -1
     ) -> list[tuple[DocumentChunk, ChunkEmbedding]]:
-        async with self._session_factory() as session:
-            rows = await session.execute(
-                select(DocumentChunk, ChunkEmbedding)
-                .join(
-                    ChunkEmbedding,
-                    and_(
-                        ChunkEmbedding.chunk_id == DocumentChunk.id,
-                        ChunkEmbedding.embedding_profile == self._settings.embedding_profile,
-                    ),
-                )
-                .where(
-                    DocumentChunk.processing_run_id == run_id,
-                    ChunkEmbedding.status != EMBEDDING_INDEXED,
-                )
-                .order_by(DocumentChunk.ordinal)
-                .limit(self._settings.embedding_batch_size)
-            )
-            return [(chunk, embedding) for chunk, embedding in rows.all()]
-
-    async def _mark_embedding_batch_processing(
-        self, run_id: UUID, lease_token: UUID, chunk_ids: list[UUID]
-    ) -> None:
+        """Load the next unindexed batch and mark it processing in one transaction."""
         now = utcnow()
         async with self._session_factory() as session, session.begin():
             run = await session.get(ProcessingRun, run_id)
             if run is None or run.lease_token != lease_token or run.status != RUN_EMBEDDING:
                 raise LeaseLostError()
+            rows = (
+                await session.execute(
+                    select(DocumentChunk, ChunkEmbedding)
+                    .join(
+                        ChunkEmbedding,
+                        and_(
+                            ChunkEmbedding.chunk_id == DocumentChunk.id,
+                            ChunkEmbedding.embedding_profile == self._settings.embedding_profile,
+                        ),
+                    )
+                    .where(
+                        DocumentChunk.processing_run_id == run_id,
+                        ChunkEmbedding.status != EMBEDDING_INDEXED,
+                        DocumentChunk.ordinal > after_ordinal,
+                    )
+                    .order_by(DocumentChunk.ordinal)
+                    .limit(self._settings.embedding_batch_size)
+                )
+            ).all()
+            if not rows:
+                return []
+            batch = [(chunk, embedding) for chunk, embedding in rows]
+            chunk_ids = [embedding.chunk_id for _, embedding in batch]
             result = await session.execute(
                 update(ChunkEmbedding)
                 .where(
@@ -1908,6 +1952,7 @@ class ProcessingWorker:
             )
             if getattr(result, "rowcount", 0) != len(chunk_ids):
                 raise LeaseLostError()
+            return batch
 
     async def _mark_embedding_batch_indexed(
         self, run_id: UUID, lease_token: UUID, chunk_ids: list[UUID]
@@ -2092,28 +2137,52 @@ class ProcessingWorker:
                 delete(DocumentImage).where(DocumentImage.document_id == document.id)
             )
             session.add_all(stored_images)
-            stored_chunks: list[DocumentChunk] = []
+            chunk_rows: list[dict[str, object]] = []
+            embedding_rows: list[dict[str, object]] = []
             for ordinal, chunk in enumerate(extraction.chunks):
                 content_hash = hashlib.sha256(chunk.text.encode()).hexdigest()
-                stored_chunk = DocumentChunk(
-                    id=uuid5(run_id, f"{ordinal}:{content_hash}"),
-                    origin_workspace_id=document.origin_workspace_id,
-                    document_id=document.id,
-                    processing_run_id=run_id,
-                    ordinal=ordinal,
-                    text=chunk.text,
-                    token_count=chunk.token_count,
-                    section_path=chunk.section_path,
-                    section_key=chunk.section_key,
-                    is_heading_only=chunk.is_heading_only,
-                    page_numbers=chunk.page_numbers,
-                    provenance=chunk.provenance,
-                    content_hash=content_hash,
+                chunk_id = uuid5(run_id, f"{ordinal}:{content_hash}")
+                chunk_rows.append(
+                    {
+                        "id": chunk_id,
+                        "origin_workspace_id": document.origin_workspace_id,
+                        "document_id": document.id,
+                        "processing_run_id": run_id,
+                        "ordinal": ordinal,
+                        "text": chunk.text,
+                        "token_count": chunk.token_count,
+                        "section_path": chunk.section_path,
+                        "section_key": chunk.section_key,
+                        "is_heading_only": chunk.is_heading_only,
+                        "page_numbers": chunk.page_numbers,
+                        "provenance": chunk.provenance,
+                        "content_hash": content_hash,
+                    }
                 )
-                session.add(stored_chunk)
-                stored_chunks.append(stored_chunk)
-            await session.flush()
-            session.add_all(self._embedding_record(chunk) for chunk in stored_chunks)
+                embedding_rows.append(
+                    {
+                        "chunk_id": chunk_id,
+                        "embedding_profile": self._settings.embedding_profile,
+                        "origin_workspace_id": document.origin_workspace_id,
+                        "document_id": document.id,
+                        "processing_run_id": run_id,
+                        "model": self._settings.embedding_model,
+                        "dimensions": self._settings.embedding_dimensions,
+                        "content_hash": content_hash,
+                        "status": EMBEDDING_PENDING,
+                        "attempts": 0,
+                        "last_error": None,
+                        "embedded_at": None,
+                    }
+                )
+            for start in range(0, len(chunk_rows), 500):
+                await session.execute(
+                    insert(DocumentChunk), chunk_rows[start : start + 500]
+                )
+            for start in range(0, len(embedding_rows), 500):
+                await session.execute(
+                    insert(ChunkEmbedding), embedding_rows[start : start + 500]
+                )
             run.status = RUN_EMBEDDING
             run.artifact_bucket = self._settings.s3_artifact_bucket
             run.artifact_key = artifact_key
@@ -2391,15 +2460,18 @@ class ProcessingWorker:
             for ref, description in descriptions.items()
             if not is_no_figure_reply(description)
         }
-        chunks = merge_descriptions(
-            extraction.chunks,
-            {
-                ref: ("" if is_no_figure_reply(description) else description)
-                for ref, description in descriptions.items()
-            },
-            images=images,
-            tokenizer_name=self._settings.chunk_tokenizer,
-            model=self._settings.vlm_model,
+        chunks = await to_thread.run_sync(
+            partial(
+                merge_descriptions,
+                extraction.chunks,
+                {
+                    ref: ("" if is_no_figure_reply(description) else description)
+                    for ref, description in descriptions.items()
+                },
+                images=images,
+                tokenizer_name=self._settings.chunk_tokenizer,
+                model=self._settings.vlm_model,
+            )
         )
         return replace(extraction, chunks=chunks, image_descriptions=usable)
 
@@ -2414,12 +2486,17 @@ class ProcessingWorker:
         The concurrency cap belongs to the worker, not this stage: two runs
         describing at once share one budget of in-flight requests.
         """
+        section_paths_by_ref: dict[str, list[str]] = {}
+        for chunk in extraction.chunks:
+            for ref in picture_refs(chunk.text):
+                section_paths_by_ref.setdefault(ref, chunk.section_path)
 
         async def describe_one(image: ExtractedImage) -> str:
+            context = build_context(
+                section_paths_by_ref.get(image.ref, []), image.caption
+            )
             async with self._vlm_slots:
-                return await provider.describe(
-                    image, context=self._image_context(extraction.chunks, image)
-                )
+                return await provider.describe(image, context=context)
 
         with _tracer.start_as_current_span(
             "describe", attributes={"retriv.image_count": len(images)}

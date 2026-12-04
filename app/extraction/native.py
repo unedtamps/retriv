@@ -29,9 +29,10 @@ from app.extraction.docx_ir import build_docx_blocks
 from app.extraction.images_native import (
     collect_pdf_images,
     collect_vector_charts,
+    crop_scan_figure_from_bgr,
     image_refs_by_page,
 )
-from app.extraction.layout import DEFAULT_MIN_SCORE, LayoutFigureFinder
+from app.extraction.layout import DEFAULT_MIN_SCORE, LayoutFigureFinder, LayoutRegion
 from app.extraction.markdown_ir import (
     DocumentBlock,
     SourceRegion,
@@ -101,10 +102,44 @@ class NativeMarkdownExtractor:
 
     def _extract_pdf(self, path: Path) -> ExtractionResult:
         with pymupdf.open(path) as pdf:
+            pre_cropped_scan_figures: dict[tuple[int, int], tuple[bytes, int, int]] = {}
+            pre_cropped_bytes = 0
+
+            def _capture_scan_figures(
+                page_no: int,
+                page_obj: pymupdf.Page,
+                bgr: object,
+                page_figures: tuple[LayoutRegion, ...],
+            ) -> None:
+                nonlocal pre_cropped_bytes
+                if not (self._picture_images_enabled and self._scan_page_describe):
+                    return
+                for index, figure in enumerate(page_figures):
+                    if self._max_images and len(pre_cropped_scan_figures) >= self._max_images:
+                        return
+                    cropped = crop_scan_figure_from_bgr(
+                        page_obj,
+                        bgr,
+                        (figure.x0, figure.y0, figure.x1, figure.y1),
+                        max_image_bytes=self._max_image_bytes,
+                    )
+                    if cropped is None:
+                        continue
+                    if pre_cropped_bytes + len(cropped[0]) > self._max_total_image_bytes:
+                        return
+                    pre_cropped_bytes += len(cropped[0])
+                    pre_cropped_scan_figures[(page_no, index)] = cropped
+
             pages, page_count = build_pdf_pages(
                 path,
                 scan_text_threshold=self._scan_text_threshold,
                 figures=self._figure_finder(),
+                pdf=pdf,
+                on_scan_figures=(
+                    _capture_scan_figures
+                    if (self._picture_images_enabled and self._scan_page_describe)
+                    else None
+                ),
             )
             images = collect_pdf_images(
                 pdf,
@@ -116,20 +151,27 @@ class NativeMarkdownExtractor:
                 max_image_bytes=self._max_image_bytes,
                 max_total_image_bytes=self._max_total_image_bytes,
                 scan_page_describe=self._scan_page_describe,
+                pre_cropped_scan_figures=pre_cropped_scan_figures,
             )
-            images.extend(
-                collect_vector_charts(
-                    pdf,
-                    pages,
-                    picture_images_enabled=self._picture_images_enabled,
-                    image_render_scale=self._image_render_scale,
-                    image_min_pixels=self._image_min_pixels,
-                    max_images=self._max_images,
-                    max_image_bytes=self._max_image_bytes,
-                    max_total_image_bytes=self._max_total_image_bytes,
-                    skip_pages={image.page_number for image in images},
+            used_bytes = sum(len(image.data) for image in images)
+            remaining_images = (
+                max(0, self._max_images - len(images)) if self._max_images else 0
+            )
+            remaining_bytes = max(0, self._max_total_image_bytes - used_bytes)
+            if not (self._max_images and remaining_images == 0) and remaining_bytes > 0:
+                images.extend(
+                    collect_vector_charts(
+                        pdf,
+                        pages,
+                        picture_images_enabled=self._picture_images_enabled,
+                        image_render_scale=self._image_render_scale,
+                        image_min_pixels=self._image_min_pixels,
+                        max_images=remaining_images,
+                        max_image_bytes=self._max_image_bytes,
+                        max_total_image_bytes=remaining_bytes,
+                        skip_pages={image.page_number for image in images},
+                    )
                 )
-            )
         blocks: list[DocumentBlock] = []
         for page in pages:
             blocks.extend(

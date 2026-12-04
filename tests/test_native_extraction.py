@@ -1156,6 +1156,105 @@ def test_an_oversized_pdf_crop_is_shrunk_not_dropped(tmp_path: Path) -> None:
     assert all(len(image.data) <= 2_000 for image in result.images)
 
 
+def test_repeated_raster_image_across_pages_is_deduplicated(tmp_path: Path) -> None:
+    """Identical logos/headers repeated on every page are extracted once."""
+    import pymupdf
+
+    logo = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 120, 80), False)
+    logo.clear_with(180)
+    logo_png = logo.tobytes("png")
+
+    doc = pymupdf.open()
+    for page_no in range(1, 4):
+        page = doc.new_page()
+        page.insert_text(
+            (72, 72),
+            f"Page {page_no} body text with enough characters to count as a digital page.",
+        )
+        page.insert_image(pymupdf.Rect(72, 120, 220, 220), stream=logo_png)
+    pdf_path = tmp_path / "repeated_logo.pdf"
+    pdf_path.write_bytes(doc.tobytes())
+    doc.close()
+
+    result = an_extractor(picture_images_enabled=True, max_images=10).extract(
+        pdf_path, media_type=PDF_MEDIA_TYPE
+    )
+
+    assert len(result.images) == 1
+    assert result.images[0].page_number == 1
+
+
+def test_vector_charts_respect_remaining_max_images_cap(tmp_path: Path) -> None:
+    """Vector charts share the max_images budget with lifted raster pictures."""
+    import pymupdf
+
+    with (
+        pymupdf.open(stream=image_pdf_bytes(), filetype="pdf") as raster_pdf,
+        pymupdf.open(stream=vector_chart_pdf_bytes(), filetype="pdf") as chart_pdf,
+    ):
+        combined = pymupdf.open()
+        combined.insert_pdf(raster_pdf)
+        combined.insert_pdf(chart_pdf)
+        pdf_path = tmp_path / "raster_plus_chart.pdf"
+        pdf_path.write_bytes(combined.tobytes())
+        combined.close()
+
+    result = an_extractor(picture_images_enabled=True, max_images=1).extract(
+        pdf_path, media_type=PDF_MEDIA_TYPE
+    )
+
+    assert len(result.images) == 1
+    assert result.images[0].ref.startswith("image-p1-")
+
+
+def test_scanned_page_uses_single_bgr_pipeline_for_ocr_layout_and_crop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A scanned page passes BGR arrays directly to OCR, layout, and figure crop."""
+    import numpy as np
+
+    from app.extraction import layout as layout_module
+    from app.extraction import markdown_ir
+
+    seen_ocr_inputs: list[object] = []
+    seen_layout_inputs: list[object] = []
+
+    class FakeOcrEngine:
+        def read_bgr(self, image: object) -> list[tuple[float, float, float, float, str]]:
+            seen_ocr_inputs.append(image)
+            return [(50.0, 50.0, 200.0, 20.0, "Scanned document heading text")]
+
+    class FakeLayoutEngine:
+        def __call__(self, image: object) -> object:
+            seen_layout_inputs.append(image)
+            return type(
+                "LayoutOut",
+                (),
+                {
+                    "boxes": [(100.0, 200.0, 600.0, 700.0)],
+                    "scores": [0.95],
+                    "class_names": ["image"],
+                },
+            )()
+
+    monkeypatch.setattr(markdown_ir, "_ocr_engine", lambda: FakeOcrEngine())
+    monkeypatch.setattr(layout_module, "_engine", lambda _path: FakeLayoutEngine())
+
+    pdf_path = write_sample(tmp_path, scanned_pdf_bytes(), "scan_single_render.pdf")
+    result = an_extractor(
+        picture_images_enabled=True,
+        scan_page_describe=True,
+        image_min_pixels=0,
+    ).extract(pdf_path, media_type=PDF_MEDIA_TYPE)
+
+    assert len(seen_ocr_inputs) == 1
+    assert isinstance(seen_ocr_inputs[0], np.ndarray)
+    assert len(seen_layout_inputs) == 1
+    assert isinstance(seen_layout_inputs[0], np.ndarray)
+    assert len(result.images) == 1
+    assert result.images[0].data.startswith(b"\x89PNG")
+
+
 @pytest.mark.integration
 def test_a_deck_is_rendered_to_pdf_and_its_text_stays_text(tmp_path: Path) -> None:
     """A slide deck reaches the pipeline as a PDF, and its words stay words.
