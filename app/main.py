@@ -24,6 +24,7 @@ from app.retrieval.sql import CatalogueReader, RowQuery, RowQueryError
 from app.routes import (
     admin,
     agent,
+    agent_sessions,
     api_keys,
     auth,
     document_versions,
@@ -123,6 +124,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(documents.router)
     application.include_router(documents_search.router)
     application.include_router(agent.router)
+    application.include_router(agent_sessions.router)
     application.include_router(api_keys.router)
     application.include_router(processing_runs.router)
 
