@@ -798,3 +798,151 @@ class DocumentVersionSuggestion(Base):
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
     )
 
+
+AGENT_MESSAGE_USER = "user"
+AGENT_MESSAGE_ASSISTANT = "assistant"
+AGENT_MESSAGE_ERROR = "error"
+AGENT_MESSAGE_ROLES: tuple[str, ...] = (
+    AGENT_MESSAGE_USER,
+    AGENT_MESSAGE_ASSISTANT,
+    AGENT_MESSAGE_ERROR,
+)
+
+AGENT_RUN_RUNNING = "running"
+AGENT_RUN_COMPLETED = "completed"
+AGENT_RUN_FAILED = "failed"
+AGENT_RUN_CANCELLED = "cancelled"
+AGENT_RUN_STATUSES: tuple[str, ...] = (
+    AGENT_RUN_RUNNING,
+    AGENT_RUN_COMPLETED,
+    AGENT_RUN_FAILED,
+    AGENT_RUN_CANCELLED,
+)
+
+
+class AgentSession(Base):
+    """A server-persisted chat conversation owned by one user.
+
+    The session's ``id`` doubles as the stable provider ``session_id`` so
+    gateways that key prompt caching or routing on conversation identity see
+    the same session across turns and page reloads.
+    """
+
+    __tablename__ = "agent_sessions"
+    __table_args__ = (
+        Index("ix_agent_sessions_user_updated", "user_id", "updated_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    title: Mapped[str] = mapped_column(
+        String(255),
+        default="New conversation",
+        server_default="New conversation",
+        nullable=False,
+    )
+    summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    summary_through_seq: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    referenced_docs: Mapped[list[dict[str, Any]]] = mapped_column(JSON_TYPE, default=list)
+    active_run_id: Mapped[UUID | None] = mapped_column(nullable=True)
+    last_message_seq: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class AgentRun(Base):
+    """One background execution of the agent loop inside an ``AgentSession``."""
+
+    __tablename__ = "agent_runs"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('running', 'completed', 'failed', 'cancelled')",
+            name="agent_run_status",
+        ),
+        Index("ix_agent_runs_session_started", "session_id", "started_at"),
+        Index("ix_agent_runs_status", "status"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    session_id: Mapped[UUID] = mapped_column(
+        ForeignKey("agent_sessions.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    status: Mapped[str] = mapped_column(
+        String(32),
+        default=AGENT_RUN_RUNNING,
+        server_default=AGENT_RUN_RUNNING,
+        nullable=False,
+    )
+    user_message_id: Mapped[UUID | None] = mapped_column(nullable=True)
+    assistant_message_id: Mapped[UUID | None] = mapped_column(nullable=True)
+    last_seq: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    resume_context: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class AgentMessage(Base):
+    """One persisted turn (user prompt, assistant reply, or error) in a session."""
+
+    __tablename__ = "agent_messages"
+    __table_args__ = (
+        CheckConstraint(
+            "role IN ('user', 'assistant', 'error')",
+            name="agent_message_role",
+        ),
+        UniqueConstraint("session_id", "seq", name="uq_agent_messages_session_seq"),
+        Index("ix_agent_messages_session_seq", "session_id", "seq"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    session_id: Mapped[UUID] = mapped_column(
+        ForeignKey("agent_sessions.id", ondelete="CASCADE"), nullable=False
+    )
+    seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    run_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("agent_runs.id", ondelete="SET NULL"), nullable=True
+    )
+    role: Mapped[str] = mapped_column(String(32), nullable=False)
+    content: Mapped[str] = mapped_column(Text, default="", server_default="", nullable=False)
+    sources: Mapped[list[dict[str, Any]]] = mapped_column(JSON_TYPE, default=list)
+    tool_calls: Mapped[list[dict[str, Any]]] = mapped_column(JSON_TYPE, default=list)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class AgentRunEvent(Base):
+    """Append-only event log for replaying and resuming an ``AgentRun`` stream."""
+
+    __tablename__ = "agent_run_events"
+    __table_args__ = (
+        Index("ix_agent_run_events_created", "created_at"),
+    )
+
+    run_id: Mapped[UUID] = mapped_column(
+        ForeignKey("agent_runs.id", ondelete="CASCADE"), primary_key=True
+    )
+    seq: Mapped[int] = mapped_column(Integer, primary_key=True)
+    event_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON_TYPE, default=dict, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+

@@ -1,6 +1,6 @@
 import re
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -561,3 +561,67 @@ class AgentChatRequest(BaseModel):
     history: list[AgentChatMessage] = Field(default_factory=list, max_length=30)
     session_id: str | None = Field(default=None, min_length=8, max_length=128)
     resume_context: str | None = Field(default=None, max_length=16_000)
+
+
+class AgentSessionCreateRequest(BaseModel):
+    title: str | None = Field(default=None, max_length=255)
+
+
+class AgentSessionUpdateRequest(BaseModel):
+    title: str | None = Field(default=None, max_length=255)
+    archived: bool | None = None
+
+
+class AgentSessionMessageCreateRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=8_000)
+
+
+class AgentRunSummaryResponse(BaseModel):
+    id: UUID
+    session_id: UUID
+    status: Literal["running", "completed", "failed", "cancelled"]
+    last_seq: int
+    error_message: str | None = None
+    started_at: datetime
+    completed_at: datetime | None = None
+
+
+class AgentMessageResponse(BaseModel):
+    id: UUID
+    seq: int
+    run_id: UUID | None = None
+    role: Literal["user", "assistant", "error"]
+    content: str
+    sources: list[dict[str, Any]] = Field(default_factory=list)
+    tool_calls: list[dict[str, Any]] = Field(default_factory=list)
+    created_at: datetime
+
+
+class AgentSessionSummaryResponse(BaseModel):
+    id: UUID
+    title: str
+    summary: str | None = None
+    has_active_run: bool = False
+    active_run: AgentRunSummaryResponse | None = None
+    message_count: int = 0
+    created_at: datetime
+    updated_at: datetime
+    archived_at: datetime | None = None
+
+
+class AgentSessionListResponse(BaseModel):
+    items: list[AgentSessionSummaryResponse]
+    total: int
+    offset: int
+    limit: int
+
+
+class AgentSessionDetailResponse(AgentSessionSummaryResponse):
+    referenced_docs: list[dict[str, Any]] = Field(default_factory=list)
+    messages: list[AgentMessageResponse] = Field(default_factory=list)
+
+
+class AgentMessageStartResponse(BaseModel):
+    session_id: UUID
+    user_message: AgentMessageResponse
+    run: AgentRunSummaryResponse

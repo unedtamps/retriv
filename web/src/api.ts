@@ -3,9 +3,14 @@ import type {
   AdminWorkspaceList,
   AgentChatEvent,
   AgentChatHistoryMessage,
+  AgentMessageStartResponse,
   AgentModelSettings,
   AgentModelTestResult,
   AgentModelUpdate,
+  AgentRunSummary,
+  AgentSessionDetail,
+  AgentSessionList,
+  AgentSessionSummary,
   ProcessingActivity,
   ApiKeyList,
   RetrievalSettings,
@@ -656,6 +661,74 @@ export const api = {
     )
   },
 
+  listAgentSessions(
+    options?: { includeArchived?: boolean; offset?: number; limit?: number; signal?: AbortSignal },
+  ): Promise<AgentSessionList> {
+    const params = new URLSearchParams()
+    if (options?.includeArchived) params.set('include_archived', 'true')
+    if (options?.offset !== undefined) params.set('offset', String(options.offset))
+    if (options?.limit !== undefined) params.set('limit', String(options.limit))
+    const qs = params.toString()
+    return request<AgentSessionList>(`/v1/agent/sessions${qs ? `?${qs}` : ''}`, {
+      signal: options?.signal,
+    })
+  },
+
+  createAgentSession(title?: string): Promise<AgentSessionSummary> {
+    return request<AgentSessionSummary>('/v1/agent/sessions', {
+      method: 'POST',
+      ...jsonOptions(title ? { title } : {}),
+    })
+  },
+
+  getAgentSession(sessionId: string, signal?: AbortSignal): Promise<AgentSessionDetail> {
+    return request<AgentSessionDetail>(
+      `/v1/agent/sessions/${encodeURIComponent(sessionId)}`,
+      { signal },
+    )
+  },
+
+  updateAgentSession(
+    sessionId: string,
+    input: { title?: string; archived?: boolean },
+  ): Promise<AgentSessionSummary> {
+    return request<AgentSessionSummary>(
+      `/v1/agent/sessions/${encodeURIComponent(sessionId)}`,
+      {
+        method: 'PATCH',
+        ...jsonOptions(input),
+      },
+    )
+  },
+
+  deleteAgentSession(sessionId: string): Promise<void> {
+    return request<void>(`/v1/agent/sessions/${encodeURIComponent(sessionId)}`, {
+      method: 'DELETE',
+    })
+  },
+
+  startAgentMessage(
+    sessionId: string,
+    message: string,
+    signal?: AbortSignal,
+  ): Promise<AgentMessageStartResponse> {
+    return request<AgentMessageStartResponse>(
+      `/v1/agent/sessions/${encodeURIComponent(sessionId)}/messages`,
+      {
+        method: 'POST',
+        signal,
+        ...jsonOptions({ message }),
+      },
+    )
+  },
+
+  cancelAgentRun(runId: string): Promise<AgentRunSummary> {
+    return request<AgentRunSummary>(
+      `/v1/agent/runs/${encodeURIComponent(runId)}/cancel`,
+      { method: 'POST' },
+    )
+  },
+
   listAdminUsers(options: UserPageOptions = {}): Promise<AdminUserList> {
     const params = new URLSearchParams({
       offset: String(options.offset ?? 0),
@@ -781,6 +854,34 @@ export async function streamAgentChat(input: {
     const payload = isJson ? ((await response.json()) as unknown) : null
     throw new ApiError(response.status, payload as ProblemDetail | null)
   }
+  await consumeAgentEventStream(response, input.onEvent)
+}
+
+export async function streamAgentRunEvents(input: {
+  runId: string
+  afterSeq?: number
+  signal?: AbortSignal
+  onEvent: (event: AgentChatEvent) => void
+}): Promise<void> {
+  const afterSeq = input.afterSeq ?? 0
+  const path = `/v1/agent/runs/${encodeURIComponent(input.runId)}/events?after_seq=${afterSeq}`
+  const response = await send(path, {
+    method: 'GET',
+    headers: { Accept: 'text/event-stream' },
+    signal: input.signal,
+  })
+  if (!response.ok) {
+    const isJson = response.headers.get('content-type')?.includes('json') ?? false
+    const payload = isJson ? ((await response.json()) as unknown) : null
+    throw new ApiError(response.status, payload as ProblemDetail | null)
+  }
+  await consumeAgentEventStream(response, input.onEvent)
+}
+
+async function consumeAgentEventStream(
+  response: Response,
+  onEvent: (event: AgentChatEvent) => void,
+): Promise<void> {
   const body = response.body
   if (body === null) throw new ApiError(response.status, null)
   const reader = body.getReader()
@@ -799,7 +900,7 @@ export async function streamAgentChat(input: {
         const payload = line.slice(5).trim()
         if (!payload) continue
         try {
-          input.onEvent(JSON.parse(payload) as AgentChatEvent)
+          onEvent(JSON.parse(payload) as AgentChatEvent)
         } catch {
           // A malformed frame is skipped, not fatal: the next one carries on.
         }
