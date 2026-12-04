@@ -757,6 +757,7 @@ async def run_agent(
     message: str,
     max_turns: int = MAX_TURNS,
     resume_context: str | None = None,
+    session_context: str | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Carry one user message to an answer, yielding progress events.
 
@@ -774,11 +775,13 @@ async def run_agent(
     """
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": _system_prompt()},
-        *history,
-        {"role": "user", "content": message},
     ]
+    if session_context:
+        messages.append({"role": "system", "content": session_context})
     if resume_context:
-        messages.insert(1, {"role": "system", "content": _resume_message(resume_context)})
+        messages.append({"role": "system", "content": _resume_message(resume_context)})
+    messages.extend(history)
+    messages.append({"role": "user", "content": message})
     specs = _tool_specs(row_queries=kit.row_queries)
     served: dict[int, ServedSource] = {}
     tool_names: list[str] = []

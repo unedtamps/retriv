@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.responses import Response
 
+from app.agents.runner import AgentRunManager
 from app.core.config import Settings, get_settings
 from app.core.errors import AppError
 from app.db.session import engine, session_factory
@@ -73,10 +74,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 artifact_storage=get_artifact_storage(),
             )
         )
+        run_manager = AgentRunManager(session_factory)
+        application.state.agent_runs = run_manager
         try:
             async with application.state.mcp_server.session_manager.run():
                 yield
         finally:
+            await run_manager.aclose()
             application.state.mcp.set(None)
             await retriever.aclose()
             if rows is not None:
@@ -125,6 +129,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(documents_search.router)
     application.include_router(agent.router)
     application.include_router(agent_sessions.router)
+    application.include_router(agent_sessions.runs_router)
     application.include_router(api_keys.router)
     application.include_router(processing_runs.router)
 

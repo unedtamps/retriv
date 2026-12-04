@@ -73,9 +73,13 @@ class FakeChatProvider:
         self.closed = False
 
     async def complete(
-        self, *, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        temperature: float | None = None,
     ) -> ChatTurn:
-        del tools
+        del tools, temperature
         self.prompts.append([dict(message) for message in messages])
         if not self.turns:
             raise AssertionError("the model was asked for more turns than scripted")
