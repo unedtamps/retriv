@@ -474,7 +474,17 @@ export interface AgentChatSource {
 }
 
 export interface AgentChatEvent {
-  type: 'turn_start' | 'message_delta' | 'tool_call' | 'tool_result' | 'message' | 'final' | 'error'
+  type:
+    | 'turn_start'
+    | 'message_delta'
+    | 'tool_call'
+    | 'tool_result'
+    | 'message'
+    | 'final'
+    | 'error'
+    | 'cancelled'
+  seq?: number
+  message_id?: string
   sources?: AgentChatSource[]
   name?: string
   arguments?: Record<string, unknown>
@@ -488,4 +498,64 @@ export interface AgentChatEvent {
   replaced?: boolean
   reason?: string
   resume_context?: string
+}
+
+export interface AgentRunSummary {
+  id: string
+  session_id: string
+  status: 'running' | 'completed' | 'failed' | 'cancelled'
+  last_seq: number
+  error_message: string | null
+  started_at: string
+  completed_at: string | null
+}
+
+export interface AgentSessionMessage {
+  id: string
+  seq: number
+  run_id: string | null
+  role: 'user' | 'assistant' | 'error'
+  content: string
+  sources: AgentChatSource[]
+  tool_calls: Array<{
+    name: string
+    arguments: Record<string, unknown>
+    preview?: string
+    truncated?: boolean
+  }>
+  created_at: string
+}
+
+export interface AgentSessionSummary {
+  id: string
+  title: string
+  summary: string | null
+  has_active_run: boolean
+  active_run: AgentRunSummary | null
+  message_count: number
+  created_at: string
+  updated_at: string
+  archived_at: string | null
+}
+
+export interface AgentSessionList {
+  items: AgentSessionSummary[]
+  total: number
+  offset: number
+  limit: number
+}
+
+export interface AgentSessionDetail extends AgentSessionSummary {
+  referenced_docs: Array<{
+    document_id: string
+    workspace_id: string
+    filename: string
+  }>
+  messages: AgentSessionMessage[]
+}
+
+export interface AgentMessageStartResponse {
+  session_id: string
+  user_message: AgentSessionMessage
+  run: AgentRunSummary
 }
