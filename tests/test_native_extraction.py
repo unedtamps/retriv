@@ -277,6 +277,81 @@ def test_ocr_lines_keep_normalized_boxes(
         assert 0 <= y0 < y1 <= 1
 
 
+def test_ocr_page_lines_reads_two_column_prose_in_column_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Scanned multi-column prose reads left column top-to-bottom, then right column."""
+    import pymupdf
+
+    class FakeOcr:
+        def read(self, pixmap: pymupdf.Pixmap) -> list[tuple[float, float, float, float, str]]:
+            w = float(pixmap.width)
+            return [
+                # Full-width title banner
+                (w * 0.10, 20.0, w * 0.80, 24.0, "Annual Architecture Review 2026"),
+                # Left column prose (3 lines)
+                (w * 0.06, 90.0, w * 0.36, 18.0, "Left column first paragraph begins here."),
+                (w * 0.06, 120.0, w * 0.36, 18.0, "Left column second line continues cleanly."),
+                (w * 0.06, 150.0, w * 0.36, 18.0, "Left column third line finishes thought."),
+                # Right column prose at matching Y coordinates (3 lines)
+                (w * 0.56, 90.0, w * 0.36, 18.0, "Right column starts after left completes."),
+                (w * 0.56, 120.0, w * 0.36, 18.0, "Right column second line discusses scale."),
+                (w * 0.56, 150.0, w * 0.36, 18.0, "Right column third line concludes section."),
+                # Full-width footer
+                (
+                    w * 0.10,
+                    240.0,
+                    w * 0.80,
+                    16.0,
+                    "Confidential Internal Engineering Report Page 1",
+                ),
+            ]
+
+    monkeypatch.setattr(markdown_ir, "_ocr_engine", lambda: FakeOcr())
+    with pymupdf.open(stream=scanned_pdf_bytes(), filetype="pdf") as pdf:
+        lines = markdown_ir.ocr_page_lines(pdf, 0)
+
+    assert [line.text for line in lines] == [
+        "Annual Architecture Review 2026",
+        "Left column first paragraph begins here.",
+        "Left column second line continues cleanly.",
+        "Left column third line finishes thought.",
+        "Right column starts after left completes.",
+        "Right column second line discusses scale.",
+        "Right column third line concludes section.",
+        "Confidential Internal Engineering Report Page 1",
+    ]
+
+
+def test_ocr_page_lines_keeps_financial_statement_rows_intact(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two-column label/value financial statements stay row-by-row, not column-split."""
+    import pymupdf
+
+    class FakeOcr:
+        def read(self, pixmap: pymupdf.Pixmap) -> list[tuple[float, float, float, float, str]]:
+            w = float(pixmap.width)
+            return [
+                (w * 0.08, 90.0, w * 0.30, 18.0, "Total operating revenue"),
+                (w * 0.72, 90.0, w * 0.18, 18.0, "$12,450,000"),
+                (w * 0.08, 120.0, w * 0.30, 18.0, "Cost of goods sold"),
+                (w * 0.72, 120.0, w * 0.18, 18.0, "$4,120,000"),
+                (w * 0.08, 150.0, w * 0.30, 18.0, "Gross operating margin"),
+                (w * 0.72, 150.0, w * 0.18, 18.0, "$8,330,000"),
+            ]
+
+    monkeypatch.setattr(markdown_ir, "_ocr_engine", lambda: FakeOcr())
+    with pymupdf.open(stream=scanned_pdf_bytes(), filetype="pdf") as pdf:
+        lines = markdown_ir.ocr_page_lines(pdf, 0)
+
+    assert [line.text for line in lines] == [
+        "Total operating revenue $12,450,000",
+        "Cost of goods sold $4,120,000",
+        "Gross operating margin $8,330,000",
+    ]
+
+
 def test_an_image_block_becomes_a_marker_line() -> None:
     chunks = a_chunker().chunk(
         [block("text", "Prose."), block("image", picture_marker("image-p1-0"))]

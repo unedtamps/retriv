@@ -297,14 +297,158 @@ def ocr_page_text(pdf: pymupdf.Document, page_index: int) -> str:
     return "\n".join(line.text for line in ocr_page_lines(pdf, page_index))
 
 
+_OCR_FRAGMENT = tuple[float, float, float, float, str]
+_NUMERIC_TOKEN_RE = re.compile(r"^[\s$€£¥Rp.,%()+\-\d/]+$")
+
+
+def _is_prose_column(fragments: list[_OCR_FRAGMENT]) -> bool:
+    """Distinguish multi-column prose from a key-value / financial statement column.
+
+    A financial statement's right column is mostly numbers, currency amounts,
+    or short codes; splitting it into a separate column would sever each label
+    from its figure. True multi-column prose has multiple multi-word lines on
+    both sides of the gutter.
+    """
+    if len(fragments) < 3:
+        return False
+    numeric_only = 0
+    prose_like = 0
+    for _, _, _, _, text in fragments:
+        stripped = text.strip()
+        if not stripped:
+            continue
+        if _NUMERIC_TOKEN_RE.match(stripped):
+            numeric_only += 1
+            continue
+        alpha_words = [w for w in re.split(r"\s+", stripped) if any(ch.isalpha() for ch in w)]
+        if len(alpha_words) >= 3 or len(stripped) >= 18:
+            prose_like += 1
+    if numeric_only / len(fragments) > 0.5:
+        return False
+    return prose_like >= 2
+
+
+def _find_vertical_gutter(
+    fragments: list[_OCR_FRAGMENT],
+    page_width: float,
+    median_height: float,
+) -> float | None:
+    """Return the X coordinate of the widest clear vertical gutter, or None."""
+    if len(fragments) < 6 or page_width <= 0:
+        return None
+    intervals = sorted((f[0], f[0] + f[2]) for f in fragments)
+    merged: list[tuple[float, float]] = []
+    for start, end in intervals:
+        if not merged or start > merged[-1][1]:
+            merged.append((start, end))
+        else:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+
+    min_gutter = max(median_height * 1.2, page_width * 0.025)
+    min_x = page_width * 0.22
+    max_x = page_width * 0.78
+    best_split: float | None = None
+    best_width = 0.0
+    for idx in range(len(merged) - 1):
+        gap_start = merged[idx][1]
+        gap_end = merged[idx + 1][0]
+        gap_width = gap_end - gap_start
+        center = (gap_start + gap_end) / 2
+        if gap_width >= min_gutter and min_x <= center <= max_x and gap_width > best_width:
+            best_width = gap_width
+            best_split = center
+    return best_split
+
+
+def _split_columns_recursive(
+    fragments: list[_OCR_FRAGMENT],
+    page_width: float,
+    median_height: float,
+    *,
+    depth: int = 0,
+) -> list[list[_OCR_FRAGMENT]]:
+    if depth >= 2 or len(fragments) < 6:
+        return [fragments]
+    split_x = _find_vertical_gutter(fragments, page_width, median_height)
+    if split_x is None:
+        return [fragments]
+    left = [f for f in fragments if f[0] + f[2] <= split_x]
+    right = [f for f in fragments if f[0] >= split_x]
+    if not left or not right or (len(left) + len(right)) != len(fragments):
+        return [fragments]
+    if not (_is_prose_column(left) and _is_prose_column(right)):
+        return [fragments]
+    return _split_columns_recursive(
+        left, page_width, median_height, depth=depth + 1
+    ) + _split_columns_recursive(right, page_width, median_height, depth=depth + 1)
+
+
+def _partition_into_reading_regions(
+    fragments: list[_OCR_FRAGMENT],
+    page_width: float,
+    median_height: float,
+) -> list[list[_OCR_FRAGMENT]]:
+    """Split a scanned page into vertical bands around full-width banners, then split columns."""
+    if len(fragments) < 6 or page_width <= 0:
+        return [fragments]
+
+    span_threshold = page_width * 0.55
+    ordered = sorted(fragments, key=lambda f: (f[1] + f[3] / 2, f[0]))
+
+    bands: list[tuple[bool, list[_OCR_FRAGMENT]]] = []
+    current_body: list[_OCR_FRAGMENT] = []
+    for frag in ordered:
+        if frag[2] >= span_threshold:
+            if current_body:
+                bands.append((False, current_body))
+                current_body = []
+            bands.append((True, [frag]))
+        else:
+            current_body.append(frag)
+    if current_body:
+        bands.append((False, current_body))
+
+    regions: list[list[_OCR_FRAGMENT]] = []
+    for is_span, band in bands:
+        if is_span:
+            regions.append(band)
+        else:
+            regions.extend(_split_columns_recursive(band, page_width, median_height))
+    return regions
+
+
+def _group_ocr_region_into_lines(
+    fragments: list[_OCR_FRAGMENT],
+    *,
+    page_no: int,
+    page_width: float,
+    page_height: float,
+    median_height: float,
+) -> list[PageLine]:
+    ordered = sorted(fragments, key=lambda fragment: fragment[1] + fragment[3])
+    lines: list[PageLine] = []
+    current: list[_OCR_FRAGMENT] = []
+    line_center = 0.0
+    for fragment in ordered:
+        _left, top, _width, fragment_height, _text = fragment
+        center = top + fragment_height / 2
+        if current and center - line_center > median_height * 0.6:
+            lines.append(_ocr_line(current, page_no, page_width, page_height))
+            current = []
+        if not current:
+            line_center = center
+        current.append(fragment)
+    if current:
+        lines.append(_ocr_line(current, page_no, page_width, page_height))
+    return lines
+
+
 def ocr_page_lines(pdf: pymupdf.Document, page_index: int) -> list[PageLine]:
     """One scanned page as lines, with their normalized OCR boxes.
 
-    The reader reports where on the page each fragment sits, so the lines are
-    rebuilt top to bottom and left to right: a two-column statement keeps its
-    rows intact instead of interleaving its halves. The fragment boxes are
-    kept as the union of each line's boxes; this is the provenance the PDF
-    viewer needs and it does not depend on the text existing in the PDF.
+    Detects multi-column prose layouts via vertical whitespace gutters so left
+    and right prose columns are read in column order instead of interleaving,
+    while preserving key-value / financial statement rows left-to-right.
     """
     pixmap = pdf[page_index].get_pixmap(dpi=OCR_DPI)
     fragments = _ocr_engine().read(pixmap)
@@ -314,21 +458,18 @@ def ocr_page_lines(pdf: pymupdf.Document, page_index: int) -> list[PageLine]:
     height = pixmap.height or 1.0
     heights = sorted(fragment[3] for fragment in fragments)
     median_height = heights[len(heights) // 2] or 12.0
-    fragments.sort(key=lambda fragment: fragment[1] + fragment[3])
+    regions = _partition_into_reading_regions(fragments, width, median_height)
     lines: list[PageLine] = []
-    current: list[tuple[float, float, float, float, str]] = []
-    line_center = 0.0
-    for fragment in fragments:
-        left, top, _width, fragment_height, _text = fragment
-        center = top + fragment_height / 2
-        if current and center - line_center > median_height * 0.6:
-            lines.append(_ocr_line(current, page_index + 1, width, height))
-            current = []
-        if not current:
-            line_center = center
-        current.append(fragment)
-    if current:
-        lines.append(_ocr_line(current, page_index + 1, width, height))
+    for region in regions:
+        lines.extend(
+            _group_ocr_region_into_lines(
+                region,
+                page_no=page_index + 1,
+                page_width=width,
+                page_height=height,
+                median_height=median_height,
+            )
+        )
     return lines
 
 
