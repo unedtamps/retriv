@@ -473,12 +473,77 @@ export interface AgentChatSource {
   page_numbers?: number[]
 }
 
+export type VisualKind =
+  | 'bar'
+  | 'horizontal_bar'
+  | 'stacked_bar'
+  | 'line'
+  | 'area'
+  | 'pie'
+  | 'donut'
+  | 'scatter'
+  | 'table'
+  | 'kpi'
+
+export interface VisualSeries {
+  name: string
+  values: Array<number | null>
+  color?: string
+}
+
+export interface ScatterPoint {
+  x: number
+  y: number
+  label?: string
+}
+
+export interface ScatterSeries {
+  name: string
+  points: ScatterPoint[]
+  color?: string
+}
+
+export interface TableColumn {
+  label: string
+  align?: 'left' | 'right' | 'center'
+  format?: 'text' | 'number' | 'currency' | 'percent' | 'date'
+}
+
+export interface KpiMetric {
+  label: string
+  value: string
+  delta?: string
+  tone?: 'neutral' | 'positive' | 'negative'
+  note?: string
+}
+
+export type TableCell = string | number | boolean | null
+
+export interface AgentVisualSpec {
+  id?: string
+  kind: VisualKind
+  title: string
+  subtitle?: string
+  x_label?: string
+  y_label?: string
+  unit?: string
+  labels?: string[]
+  series?: VisualSeries[]
+  scatter_series?: ScatterSeries[]
+  columns?: TableColumn[]
+  rows?: TableCell[][]
+  metrics?: KpiMetric[]
+  citations?: number[]
+  footnote?: string
+}
+
 export interface AgentChatEvent {
   type:
     | 'turn_start'
     | 'message_delta'
     | 'tool_call'
     | 'tool_result'
+    | 'visual'
     | 'message'
     | 'final'
     | 'error'
@@ -486,6 +551,8 @@ export interface AgentChatEvent {
   seq?: number
   message_id?: string
   sources?: AgentChatSource[]
+  visual?: AgentVisualSpec
+  visuals?: AgentVisualSpec[]
   name?: string
   arguments?: Record<string, unknown>
   length?: number
@@ -523,6 +590,7 @@ export interface AgentSessionMessage {
     preview?: string
     truncated?: boolean
   }>
+  visuals?: AgentVisualSpec[]
   created_at: string
 }
 

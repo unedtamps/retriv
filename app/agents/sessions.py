@@ -192,6 +192,7 @@ async def append_session_message(
     run_id: UUID | None = None,
     sources: list[dict[str, Any]] | None = None,
     tool_calls: list[dict[str, Any]] | None = None,
+    visuals: list[dict[str, Any]] | None = None,
     commit: bool = True,
 ) -> AgentMessage:
     if role not in AGENT_MESSAGE_ROLES:
@@ -206,6 +207,7 @@ async def append_session_message(
         content=content,
         sources=list(sources) if sources else [],
         tool_calls=list(tool_calls) if tool_calls else [],
+        visuals=list(visuals) if visuals else [],
         created_at=now,
     )
     agent_session.last_message_seq = next_seq

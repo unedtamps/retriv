@@ -1040,15 +1040,31 @@ describe('dashboard application', () => {
     expect(headers.get('Authorization')).toBe('Bearer member-token')
   })
 
-  it('numbers the sources an answer cites and links its markers to them', async () => {
+  it('opens the cited document page directly when an inline marker is clicked', async () => {
     window.history.replaceState(null, '', '/dashboard?view=chat')
-    installApi(admin, [workspace], undefined, {}, {}, {}, {}, {
+    const cited = {
+      id: '11111111-1111-1111-1111-111111111111',
+      workspace_id: workspace.id,
+      original_filename: 'report.pdf',
+      detected_media_type: 'application/pdf',
+      size_bytes: 2048,
+      sha256: 'a'.repeat(64),
+      status: 'ready',
+      created_by_user_id: 'user-owner',
+      created_at: '2026-09-24T08:00:00Z',
+      duplicate: false,
+      row_count: 0,
+    }
+    installApi(admin, [workspace], undefined, {}, {
+      list: { items: [cited], total: 1, offset: 0, limit: 50 },
+    }, {}, {}, {
       final: 'Net revenue rose by a tenth [1].',
       sources: [
         {
           index: 1,
-          document_id: '11111111-1111-1111-1111-111111111111',
-          filename: 'report.pdf',
+          document_id: cited.id,
+          workspace_id: workspace.id,
+          filename: cited.original_filename,
           ordinal: 3,
           page_numbers: [2],
           section_path: ['Revenue'],
@@ -1067,18 +1083,16 @@ describe('dashboard application', () => {
     expect(marker).toHaveClass('retriv-cite')
     expect(marker).toHaveAttribute('title', 'report.pdf, page 2')
     expect(screen.queryByText(/report\.pdf, page 2/)).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /1 source/ })).toHaveAttribute(
-      'aria-expanded',
-      'false',
-    )
+    const sourcesToggle = screen.getByRole('button', { name: /1 source/ })
+    expect(sourcesToggle).toHaveAttribute('aria-expanded', 'false')
 
+    // Clicking the inline [1] opens the cited document page directly without
+    // expanding or flashing the footer sources disclosure.
     await user.click(marker)
-    const chip = await screen.findByText(/report\.pdf, page 2/)
-    expect(chip).toHaveTextContent('[1]')
-    await waitFor(() => expect(chip).toHaveClass('chat-citation-flash'))
-
-    await user.click(screen.getByRole('button', { name: /1 source/ }))
-    expect(screen.queryByText(/report\.pdf, page 2/)).not.toBeInTheDocument()
+    const viewer = await screen.findByRole('dialog', { name: 'report.pdf' })
+    expect(await within(viewer).findByLabelText('Page number')).toHaveValue(2)
+    await waitFor(() => expect(viewer.querySelector('.pdf-highlight')).not.toBeNull())
+    expect(sourcesToggle).toHaveAttribute('aria-expanded', 'false')
   })
 
   it('opens a cited document at its page when the source chip is clicked', async () => {
@@ -1120,7 +1134,7 @@ describe('dashboard application', () => {
     await user.type(input, 'How did revenue move?')
     await user.keyboard('{Enter}')
 
-    await user.click(await screen.findByRole('link', { name: '[1]' }))
+    await user.click(await screen.findByRole('button', { name: /1 source/ }))
     const chip = await screen.findByRole('button', {
       name: /report\.pdf, page 2/,
     })
@@ -2172,9 +2186,6 @@ describe('dashboard application', () => {
     await user.keyboard('{Enter}')
 
     await user.click(await screen.findByRole('link', { name: '[1]' }))
-    await user.click(
-      await screen.findByRole('button', { name: /brief\.docx, source 1/ }),
-    )
 
     const viewer = await screen.findByRole('dialog', { name: 'brief.docx' })
     const preview = await within(viewer).findByTestId('docx-preview', {}, {

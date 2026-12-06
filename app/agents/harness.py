@@ -332,6 +332,162 @@ def _tool_specs(*, row_queries: bool) -> list[dict[str, Any]]:
                 },
             },
         },
+        {
+            "type": "function",
+            "function": {
+                "name": "create_visual",
+                "description": (
+                    "Create an interactive chart, structured table, or KPI card visual "
+                    "from numbers retrieved from the workspace documents. Use this "
+                    "whenever the user asks for a chart, bar chart, line chart, pie/"
+                    "donut chart, scatter plot, KPI summary, or exportable table, or "
+                    "when visualizing multi-period/multi-category comparisons. Only "
+                    "plot real numbers returned by tools in this turn; never invent "
+                    "values. For large CSV/XLSX datasets, aggregate with query_rows "
+                    "first before plotting."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "kind": {
+                            "type": "string",
+                            "enum": [
+                                "bar",
+                                "horizontal_bar",
+                                "stacked_bar",
+                                "line",
+                                "area",
+                                "pie",
+                                "donut",
+                                "scatter",
+                                "table",
+                                "kpi",
+                            ],
+                        },
+                        "title": {"type": "string", "minLength": 1, "maxLength": 160},
+                        "subtitle": {"type": "string", "maxLength": 240},
+                        "x_label": {"type": "string", "maxLength": 80},
+                        "y_label": {"type": "string", "maxLength": 80},
+                        "unit": {
+                            "type": "string",
+                            "maxLength": 32,
+                            "description": "Display unit such as 'USD M', 'IDR', or '%'.",
+                        },
+                        "labels": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": (
+                                "Category or X-axis labels for bar, horizontal_bar, "
+                                "stacked_bar, line, area, pie, and donut charts."
+                            ),
+                        },
+                        "series": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "name": {"type": "string"},
+                                    "values": {
+                                        "type": "array",
+                                        "items": {"type": ["number", "null"]},
+                                    },
+                                    "color": {"type": "string"},
+                                },
+                                "required": ["name", "values"],
+                            },
+                            "description": (
+                                "One or more numeric series matching `labels` length. "
+                                "Pie/donut requires exactly one positive series."
+                            ),
+                        },
+                        "scatter_series": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "name": {"type": "string"},
+                                    "points": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "x": {"type": "number"},
+                                                "y": {"type": "number"},
+                                                "label": {"type": "string"},
+                                            },
+                                            "required": ["x", "y"],
+                                        },
+                                    },
+                                    "color": {"type": "string"},
+                                },
+                                "required": ["name", "points"],
+                            },
+                            "description": "XY point series for scatter charts.",
+                        },
+                        "columns": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "label": {"type": "string"},
+                                    "align": {
+                                        "type": "string",
+                                        "enum": ["left", "right", "center"],
+                                    },
+                                    "format": {
+                                        "type": "string",
+                                        "enum": [
+                                            "text",
+                                            "number",
+                                            "currency",
+                                            "percent",
+                                            "date",
+                                        ],
+                                    },
+                                },
+                                "required": ["label"],
+                            },
+                            "description": "Column definitions for table visuals.",
+                        },
+                        "rows": {
+                            "type": "array",
+                            "items": {
+                                "type": "array",
+                                "items": {
+                                    "type": ["string", "number", "boolean", "null"]
+                                },
+                            },
+                            "description": "Row data matching `columns` length for table visuals.",
+                        },
+                        "metrics": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "label": {"type": "string"},
+                                    "value": {"type": "string"},
+                                    "delta": {"type": "string"},
+                                    "tone": {
+                                        "type": "string",
+                                        "enum": ["neutral", "positive", "negative"],
+                                    },
+                                    "note": {"type": "string"},
+                                },
+                                "required": ["label", "value"],
+                            },
+                            "description": "Summary KPI cards for kpi visuals.",
+                        },
+                        "citations": {
+                            "type": "array",
+                            "items": {"type": "integer", "minimum": 1},
+                            "description": "Source label numbers [n] backing the plotted data.",
+                        },
+                        "footnote": {"type": "string", "maxLength": 240},
+                    },
+                    "required": ["kind", "title"],
+                },
+            },
+        },
     ]
     if row_queries:
         specs.append(
@@ -425,6 +581,7 @@ async def _execute_tool(
     *,
     start_index: int = 1,
     citations: CitationIndex | None = None,
+    next_visual_index: int = 1,
 ) -> ToolOutcome:
     if name == "search_context":
         query = arguments.get("query")
@@ -553,6 +710,8 @@ async def _execute_tool(
                 workspace_id=workspace_id, document_id=document_id
             )
         )
+    if name == "create_visual":
+        return kit.create_visual(arguments, visual_id=f"vis-{next_visual_index}")
     raise ToolRejection(f"Unknown tool '{name}'.")
 
 
@@ -567,7 +726,12 @@ def _result_for_model(text: str) -> str:
     )
 
 
-def _cited_sources(content: str, served: list[ServedSource]) -> list[dict[str, Any]]:
+def _cited_sources(
+    content: str,
+    served: list[ServedSource],
+    *,
+    visuals: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     """The sources an answer actually cites, keyed by the labels it used.
 
     Labels are assigned across the whole turn, so this list is exactly what
@@ -576,6 +740,10 @@ def _cited_sources(content: str, served: list[ServedSource]) -> list[dict[str, A
     from truncated tool previews.
     """
     cited = _extract_citations(content)
+    for visual in visuals or ():
+        for idx in visual.get("citations") or ():
+            if isinstance(idx, int) and idx > 0:
+                cited.add(idx)
     return [
         {
             "index": source.index,
@@ -615,8 +783,15 @@ def _system_prompt() -> str:
         "carry the source label it came from, like [1]. Never cite a label "
         "that was not returned in this turn. If the documents do not contain "
         "the answer, say so instead of answering from general knowledge. "
-        "When a question asks for a chart, figure or picture, use list_images "
-        "and then get_image.\n\n"
+        "When a question asks to inspect an existing chart, figure or picture "
+        "inside a document, use list_images and then get_image. When the user "
+        "asks you to create or plot a chart, bar chart, line chart, pie/donut "
+        "chart, scatter plot, KPI summary, or structured exportable table -- or "
+        "when a visual makes multi-period or multi-category comparisons clearer "
+        "-- call create_visual using ONLY numbers retrieved from tools in this "
+        "turn (aggregate large CSV/XLSX tables with query_rows first) and pass "
+        "the backing source label numbers in `citations`. Never invent numbers "
+        "for a visual.\n\n"
         "Act on the question directly. Use search_context for where a topic "
         "lives (pass a document_id to stay inside one file), search_text for "
         "literal terms -- identifiers, article numbers, exact names, and "
@@ -786,6 +961,7 @@ async def run_agent(
     served: dict[int, ServedSource] = {}
     tool_names: list[str] = []
     tool_context: list[dict[str, Any]] = []
+    visuals: list[dict[str, Any]] = []
     citations = CitationIndex()
     yield {"type": "turn_start", "turns_allowed": max_turns}
 
@@ -851,14 +1027,30 @@ async def run_agent(
                     if failure == "no_tool"
                     else _REFUSAL_UNGROUNDED,
                     "sources": [],
+                    "visuals": [],
                     "replaced": True,
                     "reason": failure,
                 }
                 return
+            valid_indices = set(served.keys())
+            cleaned_visuals: list[dict[str, Any]] = []
+            for visual in visuals:
+                if visual.get("citations"):
+                    filtered = [
+                        idx for idx in visual["citations"] if idx in valid_indices
+                    ]
+                    cleaned_visuals.append(
+                        {**visual, "citations": filtered}
+                        if filtered
+                        else {k: v for k, v in visual.items() if k != "citations"}
+                    )
+                else:
+                    cleaned_visuals.append(visual)
             yield {
                 "type": "final",
                 "content": content,
-                "sources": _cited_sources(content, served_list),
+                "sources": _cited_sources(content, served_list, visuals=cleaned_visuals),
+                "visuals": cleaned_visuals,
             }
             return
 
@@ -872,6 +1064,7 @@ async def run_agent(
                     call.name,
                     call.arguments,
                     citations=citations,
+                    next_visual_index=len(visuals) + 1,
                 )
             except ToolRejection as exc:
                 outcome = ToolOutcome(text=f"Rejected: {exc}")
@@ -889,6 +1082,9 @@ async def run_agent(
                 outcome = ToolOutcome(text=f"Unavailable: {exc}")
             for source in outcome.sources:
                 served.setdefault(source.index, source)
+            for visual in outcome.visuals:
+                visuals.append(visual)
+                yield {"type": "visual", "visual": visual}
             text = _result_for_model(outcome.text)
             tool_context.append(
                 {

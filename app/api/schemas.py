@@ -594,6 +594,7 @@ class AgentMessageResponse(BaseModel):
     content: str
     sources: list[dict[str, Any]] = Field(default_factory=list)
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)
+    visuals: list[dict[str, Any]] = Field(default_factory=list)
     created_at: datetime
 
 

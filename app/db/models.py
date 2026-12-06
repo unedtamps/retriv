@@ -923,6 +923,9 @@ class AgentMessage(Base):
     content: Mapped[str] = mapped_column(Text, default="", server_default="", nullable=False)
     sources: Mapped[list[dict[str, Any]]] = mapped_column(JSON_TYPE, default=list)
     tool_calls: Mapped[list[dict[str, Any]]] = mapped_column(JSON_TYPE, default=list)
+    visuals: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSON_TYPE, default=list, server_default="[]"
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

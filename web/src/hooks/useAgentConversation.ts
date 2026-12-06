@@ -18,6 +18,7 @@ import type {
   AgentChatHistoryMessage,
   AgentChatSource,
   AgentSessionMessage,
+  AgentVisualSpec,
 } from '../types'
 
 export interface ToolStep {
@@ -32,7 +33,14 @@ export interface ToolStep {
 
 export type ChatItem =
   | { kind: 'user'; text: string }
-  | { kind: 'assistant'; text: string; streaming?: boolean; sources?: AgentChatSource[] }
+  | {
+      kind: 'assistant'
+      text: string
+      streaming?: boolean
+      sources?: AgentChatSource[]
+      visuals?: AgentVisualSpec[]
+    }
+  | { kind: 'visual'; visual: AgentVisualSpec }
   | { kind: 'activity'; id?: string; calls: ToolStep[] }
   | { kind: 'error'; text: string }
 
@@ -70,6 +78,7 @@ function messagesToChatItems(messages: AgentSessionMessage[]): ChatItem[] {
         kind: 'assistant',
         text: msg.content,
         sources: msg.sources && msg.sources.length > 0 ? msg.sources : undefined,
+        visuals: msg.visuals && msg.visuals.length > 0 ? msg.visuals : undefined,
       })
       continue
     }
@@ -213,18 +222,25 @@ export function useAgentConversation(onUnauthorized: () => void, ownerId?: strin
           )
           return
         }
+        if (event.type === 'visual') {
+          if (event.visual !== undefined) {
+            setItems((current) => [...current, { kind: 'visual', visual: event.visual! }])
+          }
+          return
+        }
         if (event.type === 'message' || event.type === 'final') {
           streamingRef.current = false
           const sources = event.type === 'final' ? event.sources : undefined
+          const visuals = event.type === 'final' ? event.visuals : undefined
           setItems((current) => {
             const last = current[current.length - 1]
             if (last !== undefined && last.kind === 'assistant' && last.streaming === true) {
               return [
                 ...current.slice(0, -1),
-                { kind: 'assistant', text: event.content ?? last.text, sources },
+                { kind: 'assistant', text: event.content ?? last.text, sources, visuals },
               ]
             }
-            return [...current, { kind: 'assistant', text: event.content ?? '', sources }]
+            return [...current, { kind: 'assistant', text: event.content ?? '', sources, visuals }]
           })
           if (event.type === 'final') {
             setHistory((current) => ({

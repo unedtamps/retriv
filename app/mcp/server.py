@@ -27,7 +27,7 @@ Two rules shape every tool here:
 import base64
 from collections.abc import Awaitable, Callable, Mapping
 from functools import wraps
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID
 
 from mcp.server.mcpserver import Context, MCPServer
@@ -45,6 +45,7 @@ from app.mcp.auth import McpPrincipal, principal_from_headers
 from app.mcp.runtime import McpNotReadyError, McpRuntime, McpRuntimeBox
 from app.retrieval.context import RetrievalUnavailable
 from app.retrieval.navigation import DocumentNotFound, DocumentNotNavigable
+from app.visuals import VisualKind
 
 
 def _instructions(*, row_queries: bool) -> str:
@@ -94,7 +95,10 @@ def _instructions(*, row_queries: bool) -> str:
         "describe_document reports extracted metadata (title, type, entities, "
         "period, summary), confirmed version siblings, and extraction health "
         "(pages, chunks, images, rows) -- which is how a document that is "
-        "silent is told apart from one that was never extracted."
+        "silent is told apart from one that was never extracted. "
+        "create_visual renders a bar, horizontal_bar, stacked_bar, line, area, "
+        "pie, donut, scatter chart, KPI card grid, or formatted table as a "
+        "high-DPI PNG image from numbers retrieved from the workspace documents."
     )
     tail = (
         "\n\nWhen you need a document's original file rather than a passage "
@@ -523,6 +527,62 @@ def build_mcp_server(settings: Settings, box: McpRuntimeBox) -> tuple[MCPServer,
         payload = await (await _kit(box.runtime, ctx.headers)).get_image(
             workspace_id=workspace_id, document_id=document_id, ref=ref
         )
+        return [
+            ImageContent(
+                type="image",
+                data=base64.b64encode(payload.data).decode("ascii"),
+                mime_type=payload.media_type,
+            ),
+            TextContent(type="text", text=payload.text),
+        ]
+
+    @mcp.tool()
+    @_guarded
+    async def create_visual(
+        ctx: Context,
+        kind: VisualKind,
+        title: Annotated[str, Field(min_length=1, max_length=160)],
+        subtitle: Annotated[str | None, Field(max_length=240)] = None,
+        x_label: Annotated[str | None, Field(max_length=80)] = None,
+        y_label: Annotated[str | None, Field(max_length=80)] = None,
+        unit: Annotated[str | None, Field(max_length=32)] = None,
+        labels: list[str] | None = None,
+        series: list[dict[str, Any]] | None = None,
+        scatter_series: list[dict[str, Any]] | None = None,
+        columns: list[dict[str, Any] | str] | None = None,
+        rows: list[list[str | int | float | bool | None]] | None = None,
+        metrics: list[dict[str, Any]] | None = None,
+        citations: list[int] | None = None,
+        footnote: Annotated[str | None, Field(max_length=240)] = None,
+    ) -> list[TextContent | ImageContent]:
+        """Render a chart, KPI card grid, or formatted table as a PNG image.
+
+        Supports ``bar``, ``horizontal_bar``, ``stacked_bar``, ``line``,
+        ``area``, ``pie``, ``donut``, ``scatter``, ``table``, and ``kpi``.
+        Use this when the caller asks for a visual comparison, trend chart,
+        breakdown, or formatted summary table built from numbers retrieved
+        from workspace documents. Only plot numbers returned by retrieval
+        tools; never invent values.
+        """
+        raw_spec: dict[str, Any] = {"kind": kind, "title": title}
+        optional_fields: dict[str, Any] = {
+            "subtitle": subtitle,
+            "x_label": x_label,
+            "y_label": y_label,
+            "unit": unit,
+            "labels": labels,
+            "series": series,
+            "scatter_series": scatter_series,
+            "columns": columns,
+            "rows": rows,
+            "metrics": metrics,
+            "citations": citations,
+            "footnote": footnote,
+        }
+        for key, value in optional_fields.items():
+            if value is not None:
+                raw_spec[key] = value
+        payload = await (await _kit(box.runtime, ctx.headers)).render_visual(raw_spec)
         return [
             ImageContent(
                 type="image",

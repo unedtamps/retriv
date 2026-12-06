@@ -19,7 +19,7 @@ import tempfile
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from anyio import to_thread
@@ -71,6 +71,12 @@ from app.security.authorization import (
     WorkspacePermission,
     insufficient_workspace_permission_error,
 )
+from app.visuals import (
+    VisualValidationError,
+    render_visual_png,
+    summarize_visual,
+    validate_visual_spec,
+)
 
 if TYPE_CHECKING:
     from app.db.models import User
@@ -119,6 +125,7 @@ class ToolOutcome:
 
     text: str
     sources: tuple[ServedSource, ...] = ()
+    visuals: tuple[dict[str, Any], ...] = ()
 
 
 def _served_sources(
@@ -797,6 +804,36 @@ class AgentToolKit:
         if image.description:
             parts.append(f"description={image.description}")
         return ImagePayload(data=data, media_type=media_type, text="\n".join(parts))
+
+    def create_visual(
+        self,
+        raw_spec: dict[str, Any],
+        *,
+        visual_id: str | None = None,
+    ) -> ToolOutcome:
+        """Validate a declarative chart, table, or KPI spec for the web agent."""
+        try:
+            spec = validate_visual_spec(raw_spec, visual_id=visual_id)
+        except VisualValidationError as exc:
+            raise ToolRejection(f"Invalid visual specification: {exc}") from exc
+        payload = spec.model_dump(mode="json", exclude_none=True)
+        return ToolOutcome(text=summarize_visual(spec), visuals=(payload,))
+
+    async def render_visual(self, raw_spec: dict[str, Any]) -> ImagePayload:
+        """Validate and render a declarative chart, table, or KPI spec to PNG for MCP."""
+        try:
+            spec = validate_visual_spec(raw_spec)
+        except VisualValidationError as exc:
+            raise ToolRejection(f"Invalid visual specification: {exc}") from exc
+        rendered = await to_thread.run_sync(partial(render_visual_png, spec))
+        return ImagePayload(
+            data=rendered.png,
+            media_type="image/png",
+            text=(
+                f"{rendered.summary}\n"
+                f"rendered_png={rendered.width}x{rendered.height} ({len(rendered.png)} bytes)"
+            ),
+        )
 
     def _scope(self, workspace_id: UUID | None) -> list[UUID]:
         """The workspaces one read may span.

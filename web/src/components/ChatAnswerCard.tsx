@@ -1,7 +1,8 @@
 import { lazy, Suspense, useId, useState } from 'react'
 import { ChevronDown, FileText } from 'lucide-react'
 import type { ToolStep } from '../hooks/useAgentConversation'
-import type { AgentChatSource } from '../types'
+import type { AgentChatSource, AgentVisualSpec } from '../types'
+import { VisualCard } from './VisualCard'
 
 const MarkdownText = lazy(() => import('./MarkdownText').then((m) => ({ default: m.MarkdownText })))
 
@@ -17,6 +18,7 @@ interface ChatAnswerCardProps {
   calls: ToolStep[]
   texts: string[]
   sources?: AgentChatSource[]
+  visuals?: AgentVisualSpec[]
   streaming: boolean
   busy: boolean
   errors: string[]
@@ -108,7 +110,7 @@ function citationLocation(source: SourceRef): string {
 }
 
 function argumentSummary(call: ToolStep): string {
-  const preferred = ['query', 'pattern', 'sql', 'document_id', 'ref', 'start_ordinal']
+  const preferred = ['title', 'query', 'pattern', 'sql', 'document_id', 'ref', 'start_ordinal']
   const found = preferred
     .map((key) => [key, call.arguments[key]] as const)
     .find(([, value]) => value !== undefined && value !== null)
@@ -131,6 +133,7 @@ export function ChatAnswerCard({
   calls,
   texts,
   sources: citedSources,
+  visuals = [],
   streaming,
   busy,
   errors,
@@ -159,8 +162,14 @@ export function ChatAnswerCard({
   const totalMs = calls.reduce((total, call) => total + (call.durationMs ?? 0), 0)
   const totalDuration = totalMs > 0 ? `${(totalMs / 1000).toFixed(1)}s` : ''
 
-  // A citation marker is both a jump and a disclosure: the footer opens so
-  // the reference it points at is on screen before the scroll begins.
+  const citationTitles = Object.fromEntries(
+    sources.map((source) => [
+      source.index,
+      `${source.filename}, ${citationLocation(source)}`,
+    ]),
+  )
+
+  // Fallback disclosure when a citation has no openable document target.
   const revealCitation = (index: number) => {
     setSourcesOpen(true)
     window.setTimeout(() => {
@@ -174,6 +183,18 @@ export function ChatAnswerCard({
     }, 0)
   }
 
+  // Clicking an inline [n] marker opens the cited document at its page
+  // directly rather than scrolling to the footer chip.
+  const openOrRevealCitation = (index: number) => {
+    const source = sources.find((entry) => entry.index === index)
+    const target = source === undefined ? null : citationTarget(source)
+    if (target !== null && onOpenSource !== undefined) {
+      onOpenSource(target)
+      return
+    }
+    revealCitation(index)
+  }
+
   return (
     <article className="chat-answer-card" aria-label="Answer">
       <header className="chat-answer-header">
@@ -185,6 +206,19 @@ export function ChatAnswerCard({
       </header>
 
       <div className="chat-answer-body">
+        {visuals.length === 0 ? null : (
+          <div className="chat-visuals">
+            {visuals.map((visual, index) => (
+              <VisualCard
+                key={visual.id ?? `${visual.kind}-${visual.title}-${index}`}
+                visual={visual}
+                citationTitles={citationTitles}
+                onCitationClick={sources.length > 0 ? openOrRevealCitation : undefined}
+              />
+            ))}
+          </div>
+        )}
+
         {hasAnswer ? (
           streaming ? (
             <p className="chat-answer-stream">
@@ -198,13 +232,8 @@ export function ChatAnswerCard({
                   text={answer}
                   citations={sources.map((source) => source.index)}
                   citationPrefix={citationPrefix}
-                  citationTitles={Object.fromEntries(
-                    sources.map((source) => [
-                      source.index,
-                      `${source.filename}, ${citationLocation(source)}`,
-                    ]),
-                  )}
-                  onCitationClick={revealCitation}
+                  citationTitles={citationTitles}
+                  onCitationClick={openOrRevealCitation}
                 />
               </Suspense>
             </div>

@@ -537,6 +537,7 @@ async def test_tools_are_the_documented_set(mcp: McpEnv) -> None:
         "list_workspaces",
         "list_images",
         "get_image",
+        "create_visual",
     }
 
 
@@ -1092,6 +1093,7 @@ async def test_the_row_tool_is_absent_when_no_reader_is_configured(
         "list_workspaces",
         "list_images",
         "get_image",
+        "create_visual",
     }
     assert listing["isError"] is False
     assert "row queries are not enabled" in text_of(found)
@@ -1633,4 +1635,43 @@ async def test_mcp_intelligence_discovery_version_signals_and_include_superseded
     )
     assert mcp.retriever.include_superseded_flags[-1] is True
     assert mcp.retriever.text_include_superseded[-1] is True
+
+
+async def test_mcp_create_visual_returns_inline_png_and_summary(mcp: McpEnv) -> None:
+    import base64
+
+    result = await mcp.session.call(
+        mcp.alice_key,
+        "create_visual",
+        kind="bar",
+        title="Quarterly Revenue",
+        unit="USD M",
+        labels=["Q1", "Q2", "Q3", "Q4"],
+        series=[{"name": "FY25", "values": [120, 145, 162, 198]}],
+    )
+    assert result["isError"] is False
+    content = result["content"]
+    image_blocks = [block for block in content if block["type"] == "image"]
+    text_blocks = [block for block in content if block["type"] == "text"]
+    assert len(image_blocks) == 1
+    assert image_blocks[0]["mimeType"] == "image/png"
+    raw_png = base64.b64decode(image_blocks[0]["data"])
+    assert raw_png.startswith(b"\x89PNG\r\n\x1a\n")
+    assert len(text_blocks) == 1
+    assert "Quarterly Revenue" in text_blocks[0]["text"]
+    assert "rendered_png=" in text_blocks[0]["text"]
+
+
+async def test_mcp_create_visual_rejects_mismatched_series_length(mcp: McpEnv) -> None:
+    result = await mcp.session.call(
+        mcp.alice_key,
+        "create_visual",
+        kind="line",
+        title="Broken Trend",
+        labels=["Q1", "Q2", "Q3"],
+        series=[{"name": "FY25", "values": [10, 20]}],
+    )
+    assert result["isError"] is True
+    assert "Invalid visual specification" in text_of(result)
+
 

@@ -173,7 +173,12 @@ export function Dashboard({
             current.document.id === document.id &&
             current.workspace.id === workspace.id &&
             current.ordinal === target.ordinal
-              ? { ...current, highlights, anchors }
+              ? {
+                  ...current,
+                  page: current.page ?? highlights[0]?.page,
+                  highlights,
+                  anchors,
+                }
               : current,
           )
         })

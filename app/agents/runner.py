@@ -331,6 +331,7 @@ class AgentRunManager:
                     completed = True
                     content = str(event.get("content") or "")
                     sources = list(event.get("sources") or [])
+                    visuals = list(event.get("visuals") or [])
                     seq += 1
                     async with self._io_lock, self._session_factory() as db:
                         agent_session = await db.get(AgentSession, session_id)
@@ -349,6 +350,7 @@ class AgentRunManager:
                                     content=content,
                                     sources=sources,
                                     tool_calls=list(tool_calls),
+                                    visuals=visuals,
                                     created_at=now,
                                 )
                             )

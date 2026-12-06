@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { CirclePlus, PanelLeft, Square } from 'lucide-react'
 import type { AgentConversation, ChatItem, ToolStep } from '../hooks/useAgentConversation'
 import type { ProcessingRuns } from '../hooks/useProcessingRuns'
-import type { AgentChatSource, ProcessingRun, Workspace } from '../types'
+import type { AgentChatSource, AgentVisualSpec, ProcessingRun, Workspace } from '../types'
 import { useIsDesktop } from '../hooks/useIsDesktop'
 import { ChatAnswerCard, type CitationTarget } from './ChatAnswerCard'
 import { ChatHistoryDrawer } from './ChatHistoryDrawer'
@@ -25,6 +25,7 @@ interface TurnGroup {
   calls: ToolStep[]
   texts: string[]
   sources: AgentChatSource[]
+  visuals: AgentVisualSpec[]
   streaming: boolean
   errors: string[]
 }
@@ -40,6 +41,7 @@ function groupTurns(items: ChatItem[]): TurnGroup[] {
       calls: [],
       texts: [],
       sources: [],
+      visuals: [],
       streaming: false,
       errors: [],
     }
@@ -58,9 +60,17 @@ function groupTurns(items: ChatItem[]): TurnGroup[] {
       turn.calls.push(...item.calls)
       continue
     }
+    if (item.kind === 'visual') {
+      const exists =
+        item.visual.id !== undefined &&
+        turn.visuals.some((existing) => existing.id === item.visual.id)
+      if (!exists) turn.visuals.push(item.visual)
+      continue
+    }
     if (item.kind === 'assistant') {
       turn.texts.push(item.text)
       if (item.sources !== undefined) turn.sources = item.sources
+      if (item.visuals !== undefined) turn.visuals = item.visuals
       turn.streaming = item.streaming === true
       continue
     }
@@ -250,6 +260,7 @@ export function AgentChatPage({
                 const showAnswer =
                   turn.texts.length > 0 ||
                   turn.calls.length > 0 ||
+                  turn.visuals.length > 0 ||
                   turn.errors.length > 0 ||
                   isLiveTurn
                 return (
@@ -264,6 +275,7 @@ export function AgentChatPage({
                         calls={turn.calls}
                         texts={turn.texts}
                         sources={turn.sources}
+                        visuals={turn.visuals}
                         streaming={turn.streaming}
                         busy={isLiveTurn}
                         errors={turn.errors}

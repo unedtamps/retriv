@@ -94,6 +94,7 @@ def message_response(message: AgentMessage) -> AgentMessageResponse:
         content=message.content,
         sources=list(message.sources or []),
         tool_calls=list(message.tool_calls or []),
+        visuals=list(message.visuals or []),
         created_at=message.created_at,
     )
 
