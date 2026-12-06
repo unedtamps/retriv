@@ -143,9 +143,10 @@ describe('VisualCard', () => {
       page: 7,
       ordinal: 4,
     })
+    // Sources are visible by default so cited filenames are immediately scannable
     expect(screen.getByRole('button', { name: /1 source/ })).toHaveAttribute(
       'aria-expanded',
-      'false',
+      'true',
     )
 
     // Clicking [1] in the visual card footer also opens the source directly

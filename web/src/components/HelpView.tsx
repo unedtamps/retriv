@@ -73,7 +73,7 @@ function Section({
     <section className="panel overflow-hidden">
       <div className="border-b border-line px-5 py-3.5">
         <p className="eyebrow">{eyebrow}</p>
-        <h2 className="mt-0.5 font-condensed text-sm font-bold uppercase tracking-[0.06em] text-ink">
+        <h2 className="mt-0.5 text-base font-semibold tracking-[-0.015em] text-ink">
           {title}
         </h2>
       </div>

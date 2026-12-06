@@ -13,10 +13,16 @@ const SIDEBAR_KEY = 'retriv.chat.sidebar'
 /** Distance from the bottom that still counts as "following the stream". */
 const FOLLOW_THRESHOLD_PX = 48
 
-const SUGGESTIONS = [
+const SUGGESTIONS_SINGLE = [
   'What is in this workspace?',
   'Summarize the most recent report',
   'Which rows have the highest amounts?',
+]
+
+const SUGGESTIONS_MULTI = [
+  'What documents are indexed across my workspaces?',
+  'Summarize the most recent report with citations',
+  'Compare key figures across uploaded tables',
 ]
 
 interface TurnGroup {
@@ -102,12 +108,16 @@ export function AgentChatPage({
   })
   const [historyOpen, setHistoryOpen] = useState(false)
   const scrollRef = useRef<HTMLDivElement | null>(null)
+  const inputRef = useRef<HTMLTextAreaElement | null>(null)
   const followRef = useRef(true)
   const turns = useMemo(() => groupTurns(items), [items])
   const empty = items.length === 0
+  const multiWorkspace = workspaceCount > 1
+  const suggestions = multiWorkspace ? SUGGESTIONS_MULTI : SUGGESTIONS_SINGLE
   const closeHistory = useCallback(() => setHistoryOpen(false), [])
-  const activeRun: ProcessingRun | null =
-    runs.runs.find((run) => run.workspace_id === workspace.id) ?? null
+  const activeRun: ProcessingRun | null = multiWorkspace
+    ? (runs.runs[0] ?? null)
+    : (runs.runs.find((run) => run.workspace_id === workspace.id) ?? null)
 
   const scrollToBottom = useCallback(() => {
     const scroller = scrollRef.current
@@ -139,7 +149,15 @@ export function AgentChatPage({
     return () => document.body.classList.remove('chat-viewport')
   }, [])
 
+  useEffect(() => {
+    const el = inputRef.current
+    if (el === null) return
+    el.style.height = 'auto'
+    el.style.height = `${Math.min(el.scrollHeight, 160)}px`
+  }, [draft])
+
   const sendMessage = () => {
+    if (busy || draft.trim() === '') return
     followRef.current = true
     void send()
   }
@@ -153,18 +171,18 @@ export function AgentChatPage({
       }}
     >
       <textarea
+        ref={inputRef}
         className="chat-input"
         rows={1}
         autoFocus
-        placeholder="Ask this workspace…"
+        placeholder={multiWorkspace ? 'Ask across all workspaces…' : 'Ask this workspace…'}
         value={draft}
         maxLength={8000}
-        disabled={busy}
         onChange={(event) => setDraft(event.target.value)}
         onKeyDown={(event) => {
-          if (event.key === 'Enter' && !event.shiftKey) {
+          if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
             event.preventDefault()
-            void send()
+            sendMessage()
           }
         }}
       />
@@ -256,18 +274,23 @@ export function AgentChatPage({
                     <span className="text-ink-faint">· Ready</span>
                   )}
                 </div>
-                <h2 className="chat-empty-title">Ask this workspace</h2>
+                <h2 className="chat-empty-title">
+                  {multiWorkspace ? 'Ask across your workspaces' : 'Ask this workspace'}
+                </h2>
                 <p className="chat-empty-copy">
                   Search documents, query tabular sheets, and verify every claim with direct
                   page-level citations.
                 </p>
                 <div className="chat-suggestions">
-                  {SUGGESTIONS.map((suggestion) => (
+                  {suggestions.map((suggestion) => (
                     <button
                       key={suggestion}
                       type="button"
                       className="chat-suggestion"
-                      onClick={() => setDraft(suggestion)}
+                      onClick={() => {
+                        setDraft(suggestion)
+                        inputRef.current?.focus()
+                      }}
                     >
                       {suggestion}
                     </button>
@@ -299,6 +322,7 @@ export function AgentChatPage({
                         streaming={turn.streaming}
                         busy={isLiveTurn}
                         errors={turn.errors}
+                        multiWorkspace={multiWorkspace}
                         onOpenSource={onOpenSource}
                       />
                     ) : null}

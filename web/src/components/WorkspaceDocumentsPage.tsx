@@ -115,6 +115,25 @@ export function WorkspaceDocumentsPage({
   const visibleSuggestions = restricted ? [] : suggestions
 
   const supersededCount = items.filter((doc) => doc.version?.is_superseded === true).length
+  const presentTypes = TYPE_CHIPS.filter((type) =>
+    items.some((doc) => documentType(doc.original_filename, doc.detected_media_type) === type),
+  )
+  const visibleTypes =
+    presentTypes.length > 0
+      ? TYPE_CHIPS.filter((type) => presentTypes.includes(type) || typeFilter === type)
+      : TYPE_CHIPS
+  const hasActiveFilters =
+    nameFilter.trim() !== '' ||
+    typeFilter !== 'all' ||
+    statusFilter !== 'all' ||
+    hideSuperseded
+
+  function clearFilters() {
+    setNameFilter('')
+    setTypeFilter('all')
+    setStatusFilter('all')
+    setHideSuperseded(false)
+  }
   const inspectDocument =
     inspectDocumentId === null
       ? null
@@ -179,9 +198,7 @@ export function WorkspaceDocumentsPage({
     <div className="mx-auto max-w-[92rem] px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
       <header className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex min-w-0 items-center gap-2.5">
-          <h1 className="font-condensed text-xl font-bold uppercase tracking-[0.05em] text-ink">
-            Documents
-          </h1>
+          <h1 className="text-xl font-semibold tracking-[-0.02em] text-ink">Documents</h1>
           <span className="stamp">
             {restricted ? total : `${filtered.length} of ${total}`}
           </span>
@@ -217,7 +234,7 @@ export function WorkspaceDocumentsPage({
           {visibleSuggestions.length > 0 ? (
             <section
               aria-label="Pending version suggestions"
-              className="mt-5 rounded-card border border-line bg-surface px-4 py-3"
+              className="mt-5 rounded-card border border-line bg-surface px-4 py-3 shadow-card"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-2.5">
@@ -353,17 +370,17 @@ export function WorkspaceDocumentsPage({
             <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter by type">
               <button
                 type="button"
-                className={typeFilter === 'all' ? 'nav-link-active px-3 py-1.5 font-condensed text-[0.6875rem] font-bold uppercase tracking-[0.09em]' : 'rounded-control border border-line bg-surface px-3 py-1.5 font-condensed text-[0.6875rem] font-bold uppercase tracking-[0.09em] text-ink-muted transition-colors hover:border-line-strong hover:text-ink'}
+                className={typeFilter === 'all' ? 'chip-active' : 'chip'}
                 aria-pressed={typeFilter === 'all'}
                 onClick={() => setTypeFilter('all')}
               >
                 All
               </button>
-              {TYPE_CHIPS.map((type) => (
+              {visibleTypes.map((type) => (
                 <button
                   key={type}
                   type="button"
-                  className={typeFilter === type ? 'nav-link-active px-3 py-1.5 font-condensed text-[0.6875rem] font-bold uppercase tracking-[0.09em]' : 'rounded-control border border-line bg-surface px-3 py-1.5 font-condensed text-[0.6875rem] font-bold uppercase tracking-[0.09em] text-ink-muted transition-colors hover:border-line-strong hover:text-ink'}
+                  className={typeFilter === type ? 'chip-active' : 'chip'}
                   aria-pressed={typeFilter === type}
                   onClick={() => setTypeFilter(type)}
                 >
@@ -375,11 +392,7 @@ export function WorkspaceDocumentsPage({
               {supersededCount > 0 ? (
                 <button
                   type="button"
-                  className={
-                    hideSuperseded
-                      ? 'nav-link-active px-3 py-1.5 font-condensed text-[0.6875rem] font-bold uppercase tracking-[0.09em]'
-                      : 'rounded-control border border-line bg-surface px-3 py-1.5 font-condensed text-[0.6875rem] font-bold uppercase tracking-[0.09em] text-ink-muted transition-colors hover:border-line-strong hover:text-ink'
-                  }
+                  className={hideSuperseded ? 'chip-active' : 'chip'}
                   aria-pressed={hideSuperseded}
                   onClick={() => setHideSuperseded((current) => !current)}
                 >
@@ -387,7 +400,7 @@ export function WorkspaceDocumentsPage({
                 </button>
               ) : null}
               <select
-                className="field w-auto py-1.5 font-condensed text-[0.6875rem] font-bold uppercase tracking-[0.09em] text-ink-muted"
+                className="field w-auto py-1.5 text-xs font-medium text-ink-muted"
                 aria-label="Filter by status"
                 value={statusFilter}
                 onChange={(event) => setStatusFilter(event.target.value as StatusFilter)}
@@ -415,6 +428,8 @@ export function WorkspaceDocumentsPage({
               onInspectVersions={(document) => setInspectDocumentId(document.id)}
               runs={runs}
               focusDocumentId={focusDocumentId}
+              hasActiveFilters={hasActiveFilters}
+              onClearFilters={clearFilters}
               onDelete={onDeleteDocument}
             />
           </div>

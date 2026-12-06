@@ -100,7 +100,7 @@ export function AdminAgentModel({
     <section className="panel p-5">
       <p className="eyebrow">Agent harness</p>
       <div className="mt-1 flex flex-wrap items-center gap-2">
-        <h2 className="font-condensed text-sm font-bold uppercase tracking-[0.06em] text-ink">Chat model</h2>
+        <h2 className="text-base font-semibold tracking-[-0.015em] text-ink">Chat model</h2>
         <span className="stamp">
           {settings.configured ? `configured · ${settings.model}` : 'not configured'}
         </span>

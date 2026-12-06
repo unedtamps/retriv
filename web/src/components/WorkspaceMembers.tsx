@@ -78,7 +78,7 @@ export function WorkspaceMembers({
   return (
     <>
       <div className="flex flex-wrap items-center gap-3">
-        <h1 className="font-condensed text-xl font-bold uppercase tracking-[0.05em] text-ink">
+        <h1 className="text-xl font-semibold tracking-[-0.02em] text-ink">
           Members
         </h1>
         <span className="stamp">{items.length} enrolled</span>

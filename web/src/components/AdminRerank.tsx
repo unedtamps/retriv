@@ -133,7 +133,7 @@ export function AdminRerank({
     <section className="panel p-5">
       <p className="eyebrow">Retrieval</p>
       <div className="mt-1 flex flex-wrap items-center gap-2">
-        <h2 className="font-condensed text-sm font-bold uppercase tracking-[0.06em] text-ink">
+        <h2 className="text-base font-semibold tracking-[-0.015em] text-ink">
           Reranking
         </h2>
         <span className="stamp">{enabled ? `on · ${model}` : 'off'}</span>

@@ -22,7 +22,7 @@ export function WorkspaceMembersPage({
     return (
       <div className="mx-auto max-w-5xl px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
         <div className="flex flex-wrap items-center gap-3">
-          <h1 className="font-condensed text-xl font-bold uppercase tracking-[0.05em] text-ink">
+          <h1 className="text-xl font-semibold tracking-[-0.02em] text-ink">
             Members
           </h1>
           <span className="stamp">restricted</span>

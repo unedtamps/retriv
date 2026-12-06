@@ -421,6 +421,14 @@ export function Dashboard({
           onUpload={openUpload}
           onOpenMembers={() => setActiveView('members')}
           onOpenChat={() => setActiveView('chat')}
+          onOpenDocument={(documentId) => {
+            setFocusDocumentId(documentId)
+            setActiveView('documents')
+          }}
+          onResumeConversation={(conversationId) => {
+            conversation.selectSession(conversationId)
+            setActiveView('chat')
+          }}
           onUnauthorized={onUnauthorized}
         />
       )}
@@ -542,7 +550,7 @@ function PlatformPage({
     <div className="mx-auto max-w-6xl px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
       <header className="border-b border-line pb-5">
         <p className="eyebrow">{eyebrow}</p>
-        <h1 className="mt-1.5 font-condensed text-xl font-bold uppercase tracking-[0.05em] text-ink">{title}</h1>
+        <h1 className="mt-1.5 text-xl font-semibold tracking-[-0.02em] text-ink">{title}</h1>
         <p className="mt-1.5 max-w-2xl text-sm leading-6 text-ink-muted">{description}</p>
       </header>
       <div className="mt-5">{children}</div>

@@ -52,18 +52,16 @@ export function LoginScreen({ onLogin, setup }: LoginScreenProps) {
             className="absolute inset-0 bg-gradient-to-b from-panel-dark/95 via-panel-dark/75 to-panel-dark/94"
           />
           <div className="relative flex w-full flex-col justify-between p-8 xl:p-10">
-            <div className="flex items-center gap-3">
+            <div className="flex items-center gap-2.5">
               <BrandMark />
-              <p className="font-condensed text-sm font-bold uppercase tracking-[0.04em]">
-                Retriv
-              </p>
+              <p className="text-[0.9375rem] font-semibold tracking-[-0.02em]">Retriv</p>
             </div>
 
             <div>
-              <h1 className="font-condensed text-3xl font-bold uppercase leading-[1.12] tracking-[0.03em] xl:text-4xl">
-                {isSetup ? 'First access is explicit' : 'Access is explicit'}
+              <h1 className="text-3xl font-semibold leading-[1.15] tracking-[-0.03em] xl:text-4xl">
+                {isSetup ? 'First access is explicit.' : 'Access is explicit.'}
                 <br />
-                {isSetup ? 'The administrator starts here' : 'Context stays scoped'}
+                {isSetup ? 'The administrator starts here.' : 'Context stays scoped.'}
               </h1>
               <p className="mt-4 max-w-md text-sm leading-6 text-on-dark-muted">
                 {isSetup
@@ -89,17 +87,15 @@ export function LoginScreen({ onLogin, setup }: LoginScreenProps) {
 
         <section className="flex items-center justify-center px-5 py-10 sm:px-10">
           <div className="w-full max-w-sm">
-            <div className="mb-8 flex items-center gap-3 lg:hidden">
+            <div className="mb-8 flex items-center gap-2.5 lg:hidden">
               <BrandMark />
-              <p className="font-condensed text-sm font-bold uppercase tracking-[0.04em] text-ink">
-                Retriv
-              </p>
+              <p className="text-[0.9375rem] font-semibold tracking-[-0.02em] text-ink">Retriv</p>
             </div>
 
-            <div className="flex h-10 w-10 items-center justify-center rounded-stamp border border-line bg-sunken text-ink">
-              <LockKeyhole aria-hidden="true" size={19} strokeWidth={1.8} />
+            <div className="flex h-10 w-10 items-center justify-center rounded-control border border-line bg-sunken text-ink">
+              <LockKeyhole aria-hidden="true" size={18} strokeWidth={1.8} />
             </div>
-            <h2 className="mt-4 font-condensed text-base font-bold uppercase tracking-[0.05em] text-ink">
+            <h2 className="mt-4 text-lg font-semibold tracking-[-0.02em] text-ink">
               {isSetup ? 'Create the first administrator' : 'Sign in to the dashboard'}
             </h2>
             <p className="mt-2 text-sm leading-6 text-ink-muted">
@@ -153,6 +149,9 @@ export function LoginScreen({ onLogin, setup }: LoginScreenProps) {
                       onChange={(event) => setPassword(event.target.value)}
                     />
                   </div>
+                  {isSetup ? (
+                    <p className="mt-1.5 text-xs text-ink-muted">Minimum 12 characters.</p>
+                  ) : null}
                 </div>
                 {isSetup ? (
                   <div>

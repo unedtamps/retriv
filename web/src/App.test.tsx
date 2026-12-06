@@ -1088,17 +1088,14 @@ describe('dashboard application', () => {
     const marker = await screen.findByRole('link', { name: '[1]' })
     expect(marker).toHaveClass('retriv-cite')
     expect(marker).toHaveAttribute('title', 'report.pdf, page 2')
-    expect(screen.queryByText(/report\.pdf, page 2/)).not.toBeInTheDocument()
     const sourcesToggle = screen.getByRole('button', { name: /1 source/ })
-    expect(sourcesToggle).toHaveAttribute('aria-expanded', 'false')
+    expect(sourcesToggle).toHaveAttribute('aria-expanded', 'true')
 
-    // Clicking the inline [1] opens the cited document page directly without
-    // expanding or flashing the footer sources disclosure.
+    // Clicking the inline [1] opens the cited document page directly.
     await user.click(marker)
     const viewer = await screen.findByRole('dialog', { name: 'report.pdf' })
     expect(await within(viewer).findByLabelText('Page number')).toHaveValue(2)
     await waitFor(() => expect(viewer.querySelector('.pdf-highlight')).not.toBeNull())
-    expect(sourcesToggle).toHaveAttribute('aria-expanded', 'false')
   })
 
   it('opens a cited document at its page when the source chip is clicked', async () => {
@@ -1140,7 +1137,6 @@ describe('dashboard application', () => {
     await user.type(input, 'How did revenue move?')
     await user.keyboard('{Enter}')
 
-    await user.click(await screen.findByRole('button', { name: /1 source/ }))
     const chip = await screen.findByRole('button', {
       name: /report\.pdf, page 2/,
     })
@@ -1326,7 +1322,7 @@ describe('dashboard application', () => {
     const user = userEvent.setup()
     render(<App />)
 
-    const input = await screen.findByPlaceholderText('Ask this workspace…')
+    const input = await screen.findByPlaceholderText('Ask across all workspaces…')
     await user.type(input, 'What is in this workspace?')
     await user.keyboard('{Enter}')
     await screen.findByText('The workspace holds one report.')

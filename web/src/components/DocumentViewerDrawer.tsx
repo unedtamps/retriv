@@ -47,6 +47,7 @@ export function DocumentViewerDrawer({
   const [loaded, setLoaded] = useState<DocumentFile | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [expanded, setExpanded] = useState(false)
+  const [reloadTick, setReloadTick] = useState(0)
   const cached = cachedDocument(document)
   const file = loaded ?? cached
   const isPdf = document.detected_media_type === 'application/pdf'
@@ -76,7 +77,7 @@ export function DocumentViewerDrawer({
     return () => {
       mounted = false
     }
-  }, [document, workspace.id, onUnauthorized])
+  }, [document, workspace.id, onUnauthorized, reloadTick])
 
   const ready = file !== null
 
@@ -108,7 +109,7 @@ export function DocumentViewerDrawer({
             )}
           </button>
           <a
-            className="btn-icon"
+            className="btn-icon aria-disabled:pointer-events-none aria-disabled:opacity-45"
             href={file?.url ?? '#'}
             download={document.original_filename}
             aria-label={`Download ${document.original_filename}`}
@@ -120,7 +121,7 @@ export function DocumentViewerDrawer({
             <Download aria-hidden="true" size={17} />
           </a>
           <a
-            className="btn-icon"
+            className="btn-icon aria-disabled:pointer-events-none aria-disabled:opacity-45"
             href={file?.url ?? '#'}
             target="_blank"
             rel="noreferrer"
@@ -170,9 +171,19 @@ export function DocumentViewerDrawer({
         ) : null}
         <div className="min-h-0 flex-1 overflow-hidden">
           {error !== null ? (
-            <p className="error-note" role="alert">
-              {error}
-            </p>
+            <div className="error-note m-4 items-center justify-between" role="alert">
+              <span>{error}</span>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm shrink-0"
+                onClick={() => {
+                  setError(null)
+                  setReloadTick((tick) => tick + 1)
+                }}
+              >
+                Retry
+              </button>
+            </div>
           ) : isDocx ? (
             <DocumentDocxPreview
               document={document}

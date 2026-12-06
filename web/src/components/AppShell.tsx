@@ -219,35 +219,31 @@ export function AppShell({
         <div className="flex min-w-0 items-center gap-2.5">
           <BrandMark />
           <span className="text-sm font-semibold tracking-[-0.02em] text-ink">Retriv</span>
-          {isDesktop ? (
-            <>
-              <span className="text-line-strong" aria-hidden="true">
+          <span className="text-line-strong" aria-hidden="true">
+            /
+          </span>
+          {isChatView ? (
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="truncate text-sm font-medium text-ink">Chat</span>
+              <span className="stamp hidden sm:inline-flex">
+                {memberWorkspaces.length > 1
+                  ? `All workspaces (${memberWorkspaces.length})`
+                  : selectedWorkspace?.name ?? 'All workspaces'}
+              </span>
+            </div>
+          ) : isWorkspaceScopedView && !adminMode ? (
+            <div className="flex min-w-0 items-center gap-2 text-sm">
+              <span className="truncate font-medium text-ink">
+                {selectedWorkspace?.name ?? 'Select a workspace'}
+              </span>
+              <span className="hidden text-line-strong sm:inline" aria-hidden="true">
                 /
               </span>
-              {isChatView ? (
-                <div className="flex min-w-0 items-center gap-2">
-                  <span className="truncate text-sm font-medium text-ink">Chat</span>
-                  <span className="stamp">
-                    {memberWorkspaces.length > 1
-                      ? `All workspaces (${memberWorkspaces.length})`
-                      : selectedWorkspace?.name ?? 'All workspaces'}
-                  </span>
-                </div>
-              ) : isWorkspaceScopedView && !adminMode ? (
-                <div className="flex min-w-0 items-center gap-2 text-sm">
-                  <span className="truncate font-medium text-ink">
-                    {selectedWorkspace?.name ?? 'Select a workspace'}
-                  </span>
-                  <span className="text-line-strong" aria-hidden="true">
-                    /
-                  </span>
-                  <span className="truncate text-ink-muted">{currentLabel}</span>
-                </div>
-              ) : (
-                <span className="truncate text-sm font-medium text-ink">{currentLabel}</span>
-              )}
-            </>
-          ) : null}
+              <span className="hidden truncate text-ink-muted sm:inline">{currentLabel}</span>
+            </div>
+          ) : (
+            <span className="truncate text-sm font-medium text-ink">{currentLabel}</span>
+          )}
         </div>
 
         <div className="ml-auto flex shrink-0 items-center gap-1.5">
@@ -491,6 +487,18 @@ function SidebarNavigation({
                   Upload
                 </a>
               </li>
+              {isAdmin ? (
+                <li>
+                  <button
+                    type="button"
+                    className="nav-link w-full justify-start"
+                    onClick={onCreateWorkspace}
+                  >
+                    <Plus aria-hidden="true" size={15} />
+                    New workspace
+                  </button>
+                </li>
+              ) : null}
             </ul>
           </div>
         )}
@@ -505,6 +513,9 @@ function SidebarNavigation({
                   className={`nav-link w-full justify-start ${
                     activeView === 'api-keys' && route === '/dashboard' ? 'nav-link-active' : ''
                   }`}
+                  aria-current={
+                    activeView === 'api-keys' && route === '/dashboard' ? 'page' : undefined
+                  }
                   onClick={() => onSelectView('api-keys')}
                 >
                   <KeyRound aria-hidden="true" size={15} />
@@ -519,6 +530,9 @@ function SidebarNavigation({
                   className={`nav-link w-full justify-start ${
                     activeView === 'users' && route === '/dashboard' ? 'nav-link-active' : ''
                   }`}
+                  aria-current={
+                    activeView === 'users' && route === '/dashboard' ? 'page' : undefined
+                  }
                   onClick={() => onSelectView('users')}
                 >
                   <Users aria-hidden="true" size={15} />
@@ -533,6 +547,9 @@ function SidebarNavigation({
                   className={`nav-link w-full justify-start ${
                     activeView === 'agent-model' && route === '/dashboard' ? 'nav-link-active' : ''
                   }`}
+                  aria-current={
+                    activeView === 'agent-model' && route === '/dashboard' ? 'page' : undefined
+                  }
                   onClick={() => onSelectView('agent-model')}
                 >
                   <Sparkles aria-hidden="true" size={15} />
@@ -584,16 +601,6 @@ function SidebarNavigation({
               New workspace
             </button>
           </div>
-        ) : null}
-        {isAdmin && !adminMode ? (
-          <button
-            type="button"
-            className="nav-link mt-3 w-full justify-start"
-            onClick={onCreateWorkspace}
-          >
-            <Plus aria-hidden="true" size={15} />
-            New workspace
-          </button>
         ) : null}
       </nav>
 

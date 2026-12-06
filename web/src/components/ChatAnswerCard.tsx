@@ -22,6 +22,7 @@ interface ChatAnswerCardProps {
   streaming: boolean
   busy: boolean
   errors: string[]
+  multiWorkspace?: boolean
   onOpenSource?: (target: CitationTarget) => void
 }
 
@@ -137,10 +138,11 @@ export function ChatAnswerCard({
   streaming,
   busy,
   errors,
+  multiWorkspace = false,
   onOpenSource,
 }: ChatAnswerCardProps) {
   const [trailOpen, setTrailOpen] = useState(false)
-  const [sourcesOpen, setSourcesOpen] = useState(false)
+  const [sourcesOpen, setSourcesOpen] = useState(true)
   const citationPrefix = `citation-${useId().replaceAll(':', '')}`
   const answer = texts.join('\n\n')
   const hasAnswer = answer.trim() !== ''
@@ -199,7 +201,11 @@ export function ChatAnswerCard({
     <article className="chat-answer-card" aria-label="Answer">
       <header className="chat-answer-header">
         <span className="chat-answer-stamp">{stamp}</span>
-        {reference === null ? null : <span className="chat-doc-chip">{reference}</span>}
+        {firstSource === undefined ? null : (
+          <span className="chat-doc-chip" title={reference ?? firstSource.filename}>
+            {firstSource.filename}
+          </span>
+        )}
         {location === null ? null : (
           <span className="chat-answer-location">{location}</span>
         )}
@@ -241,7 +247,11 @@ export function ChatAnswerCard({
         ) : (
           <p className="chat-working" role="status">
             <span className="chat-working-dot" aria-hidden="true" />
-            {busy ? 'Reading the workspace…' : 'No answer was returned.'}
+            {busy
+              ? multiWorkspace
+                ? 'Reading your workspaces…'
+                : 'Reading the workspace…'
+              : 'No answer was returned.'}
           </p>
         )}
 
