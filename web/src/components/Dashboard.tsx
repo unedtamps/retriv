@@ -73,7 +73,7 @@ export function Dashboard({
   const [activeView, setActiveView] = useState<DashboardView>(
     () =>
       readDashboardView(window.location.search, isAdmin, adminMode) ??
-      (adminMode ? 'admin-overview' : 'chat'),
+      (adminMode ? 'admin-overview' : 'overview'),
   )
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string | null>(() =>
     readDashboardWorkspaceId(window.location.search, workspaces),
@@ -382,6 +382,7 @@ export function Dashboard({
           conversation={conversation}
           runs={runs}
           workspace={selectedWorkspace}
+          workspaceCount={workspaces.filter((entry) => entry.membership_role !== null).length}
           onOpenSource={(target) => void openCitation(target)}
         />
       ) : activeView === 'documents' ? (

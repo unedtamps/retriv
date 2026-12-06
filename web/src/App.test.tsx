@@ -397,6 +397,12 @@ describe('dashboard application', () => {
       if (url.startsWith('/v1/workspaces?')) {
         return json({ items: [workspace], total: 1, offset: 0, limit: 100 })
       }
+      if (url.startsWith(`/v1/workspaces/${workspace.id}/documents`)) {
+        return json({ items: [], total: 0, offset: 0, limit: 50 })
+      }
+      if (url.startsWith('/v1/processing/runs')) {
+        return json({ items: [], total: 0 })
+      }
       throw new Error(`Unexpected request: ${url}`)
     })
     vi.stubGlobal('fetch', fetchMock)
@@ -412,7 +418,7 @@ describe('dashboard application', () => {
     await user.type(screen.getByLabelText('Confirm password'), 'setup-password-123')
     await user.click(screen.getByRole('button', { name: 'Create administrator' }))
 
-    expect(await screen.findByRole('heading', { name: 'Chat', level: 1 })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: 'Launch notes', level: 1 })).toBeInTheDocument()
     expect(readSessionToken()).toBe('setup-token')
   })
 
@@ -427,8 +433,8 @@ describe('dashboard application', () => {
     await user.type(await screen.findByLabelText('Password'), 'correct horse battery staple')
     await user.click(screen.getByRole('button', { name: 'Continue' }))
 
-    expect(await screen.findByRole('heading', { name: 'Chat', level: 1 })).toBeInTheDocument()
-    expect(window.location.search).toContain('view=chat')
+    expect(await screen.findByRole('heading', { name: 'Launch notes', level: 1 })).toBeInTheDocument()
+    expect(window.location.search).toContain('view=overview')
     expect(window.location.pathname).toBe('/dashboard')
     await user.click(screen.getByRole('button', { name: 'Open navigation' }))
     expect(screen.getByRole('button', { name: 'New workspace' })).toBeInTheDocument()
@@ -608,7 +614,7 @@ describe('dashboard application', () => {
     const user = userEvent.setup()
     render(<App />)
 
-    await screen.findByPlaceholderText('Ask this workspace…')
+    await screen.findByRole('heading', { name: 'Launch notes', level: 1 })
     await user.click(screen.getByRole('button', { name: 'Open navigation' }))
     const navigation = screen.getByRole('navigation', { name: 'Main navigation' })
     await user.click(within(navigation).getByRole('button', { name: 'Help' }))
@@ -927,11 +933,11 @@ describe('dashboard application', () => {
     const user = userEvent.setup()
     render(<App />)
 
-    expect(await screen.findByRole('heading', { name: 'Chat', level: 1 })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: 'Launch notes', level: 1 })).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Open navigation' }))
     const navigation = screen.getByRole('navigation', { name: 'Main navigation' })
     expect(within(navigation).queryByRole('button', { name: 'Users' })).not.toBeInTheDocument()
-    expect(window.location.search).toContain('view=chat')
+    expect(window.location.search).toContain('view=overview')
   })
 
   it('replays tool context after a stopped agent run', async () => {
@@ -2018,8 +2024,9 @@ describe('dashboard application', () => {
 
     await user.click(screen.getByRole('button', { name: 'Refresh processing activity' }))
 
-    expect((await screen.findAllByText('second-upload.pdf')).length).toBeGreaterThanOrEqual(1)
-    expect(screen.queryByText('first-upload.pdf')).not.toBeInTheDocument()
+    const dialog = screen.getByRole('dialog', { name: 'Processing activity' })
+    expect(await within(dialog).findByText('second-upload.pdf')).toBeInTheDocument()
+    expect(within(dialog).queryByText('first-upload.pdf')).not.toBeInTheDocument()
   })
 
   it('opens a document in the viewer and reuses the cached bytes', async () => {

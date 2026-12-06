@@ -11,5 +11,5 @@
   document.documentElement.style.colorScheme = theme
   document
     .querySelector('meta[name="theme-color"]')
-    .setAttribute('content', dark ? '#0B1017' : '#E4EAF1')
+    .setAttribute('content', dark ? '#05070C' : '#F7F9FC')
 })()

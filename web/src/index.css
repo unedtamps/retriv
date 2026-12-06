@@ -1,88 +1,83 @@
 @import "tailwindcss";
 
 @theme {
-  --font-sans: "Barlow", ui-sans-serif, system-ui, sans-serif;
-  --font-condensed: "Barlow Semi Condensed", ui-sans-serif, system-ui, sans-serif;
-  --font-mono: "Overpass Mono", ui-monospace, monospace;
-  --font-display: "Barlow Semi Condensed", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-condensed: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Fira Code", ui-monospace, monospace;
+  --font-display: "Inter", ui-sans-serif, system-ui, sans-serif;
 
-
-  --color-paper: #e4eaf1;
-  --color-paper-glow: #f2f6fa;
+  /* Obsidian Precision — Light Mode (Cool Alabaster + Pure White + Carbon Ink + Electric Cobalt) */
+  --color-paper: #f7f9fc;
+  --color-paper-glow: #fbfcfe;
   --color-surface: #ffffff;
-  --color-sunken: #f7fafc;
+  --color-sunken: #f1f4f9;
 
+  --color-line: #e2e8f0;
+  --color-line-strong: #cbd5e1;
+  --color-rail: #070b14;
 
-  --color-line: #c6d0da;
-  --color-line-strong: #a9b8c6;
-  --color-rail: #22303f;
+  --color-ink: #070b14;
+  --color-ink-muted: #4b5871;
+  --color-ink-faint: #7b88a1;
 
+  --color-accent: #0047ff;
+  --color-accent-soft: #ebf1ff;
+  --color-accent-ink: #003cd6;
+  --color-code-ink: #2c3e5e;
+  --color-panel-dark: #05070c;
 
-  --color-ink: #1b2733;
-  --color-ink-muted: #51616f;
-  --color-ink-faint: #7c8b99;
+  --color-scrim: rgb(7 11 20 / 0.45);
+  --color-on-dark: #f4f7fc;
+  --color-on-dark-muted: #9aa7bd;
+  --color-on-dark-faint: #5f6d85;
+  --color-on-dark-accent: #3b82ff;
+  --color-on-dark-line: #182032;
 
+  --color-blue: #0047ff;
+  --color-blue-soft: #ebf1ff;
+  --color-teal: #0891b2;
+  --color-teal-soft: #e6f7fa;
+  --color-violet: #334155;
+  --color-violet-soft: #eef2f6;
+  --color-coral: #e11d48;
+  --color-coral-soft: #fff1f2;
+  --color-amber: #d97706;
+  --color-amber-soft: #fef3c7;
 
-  --color-accent: #b3402a;
-  --color-accent-soft: #f6e9e5;
-  --color-accent-ink: #9c3823;
-  --color-code-ink: #3a4c5e;
-  --color-panel-dark: #0b1017;
+  --color-danger: #e11d48;
+  --color-danger-soft: #fff1f2;
+  --color-success: #059669;
+  --color-success-soft: #ecfdf5;
 
-  --color-scrim: rgb(27 39 51 / 0.45);
-  --color-on-dark: #dee6ee;
-  --color-on-dark-muted: #97a7b5;
-  --color-on-dark-faint: #6b7c8a;
-  --color-on-dark-accent: #d06a50;
-  --color-on-dark-line: #253544;
-
-
-  --color-blue: #446e96;
-  --color-blue-soft: #e9eff5;
-  --color-teal: #2f7d6d;
-  --color-teal-soft: #e7f0eb;
-  --color-violet: #5d5a8c;
-  --color-violet-soft: #ecebf3;
-  --color-coral: #b3402a;
-  --color-coral-soft: #f6e9e5;
-  --color-amber: #6b5e4e;
-  --color-amber-soft: #efebe4;
-
-
-  --color-danger: #b3402a;
-  --color-danger-soft: #f6e9e5;
-  --color-success: #2e6b4f;
-  --color-success-soft: #e7f0eb;
-
-  --color-chat-paper: #f3f1ec;
-  --color-chat-surface: #fffdfa;
-  --color-chat-soft: #efede7;
-  --color-chat-line: #d9d5cc;
-  --color-chat-line-strong: #c7c2b7;
-  --color-chat-ink: #18222d;
-  --color-chat-muted: #5e6872;
-  --color-chat-faint: #8b9298;
-  --color-chat-inverse: #18222d;
-  --color-chat-inverse-ink: #fffdfa;
-  --color-chat-over: #f8eae5;
-  --color-chat-over-ink: #a23a25;
-  --color-chat-success: #2e6b4f;
-  --color-chat-success-soft: #e8f0eb;
-  --color-warn: #8a6e3b;
-  --color-warn-soft: #efebe4;
-
+  /* Unified chat palette (zero warm cream / zero terracotta) */
+  --color-chat-paper: #f7f9fc;
+  --color-chat-surface: #ffffff;
+  --color-chat-soft: #f1f4f9;
+  --color-chat-line: #e2e8f0;
+  --color-chat-line-strong: #cbd5e1;
+  --color-chat-ink: #070b14;
+  --color-chat-muted: #4b5871;
+  --color-chat-faint: #7b88a1;
+  --color-chat-inverse: #070b14;
+  --color-chat-inverse-ink: #ffffff;
+  --color-chat-over: #fff1f2;
+  --color-chat-over-ink: #e11d48;
+  --color-chat-success: #059669;
+  --color-chat-success-soft: #ecfdf5;
+  --color-warn: #d97706;
+  --color-warn-soft: #fef3c7;
 
   --text-eyebrow: 0.6875rem;
   --text-eyebrow--line-height: 1rem;
-  --tracking-eyebrow: 0.09em;
+  --tracking-eyebrow: 0.08em;
   --text-meta: 0.75rem;
   --text-meta--line-height: 1.1rem;
 
-  --radius-stamp: 0.125rem;
-  --radius-control: 0.125rem;
-  --radius-card: 0.1875rem;
-  --shadow-card: 0 1px 2px rgb(27 39 51 / 0.05);
-  --shadow-raised: 0 24px 48px -12px rgb(11 16 23 / 0.35);
+  --radius-stamp: 0.25rem;
+  --radius-control: 0.375rem;
+  --radius-card: 0.5rem;
+  --shadow-card: 0 1px 2px rgb(7 11 20 / 0.04);
+  --shadow-raised: 0 20px 44px -12px rgb(7 11 20 / 0.22);
 }
 
 :root {
@@ -90,72 +85,66 @@
 }
 
 /*
- * The dark theme re-declares the same variables the components already use,
- * so nothing has to carry a `dark:` variant. Utilities resolve through
- * var(--color-*), and even an opacity modifier like bg-sunken/70 goes through
- * color-mix against the variable, which means it follows the theme too.
- *
- * accent-ink stays readable as TEXT and as the focus outline on dark panes,
- * so it holds the lifted vermilion rather than a darker shade.
+ * Obsidian Precision — Dark Mode (Abyssal Obsidian + Specular Rim + Electric Cobalt)
  */
 :root[data-theme="dark"] {
   color-scheme: dark;
 
-  --color-paper: #0b1017;
-  --color-paper-glow: #15202e;
-  --color-surface: #131b24;
-  --color-sunken: #0f1620;
+  --color-paper: #05070c;
+  --color-paper-glow: #091021;
+  --color-surface: #0b0f19;
+  --color-sunken: #070a11;
 
-  --color-line: #253544;
-  --color-line-strong: #2c3d4e;
-  --color-rail: #2c3d4e;
+  --color-line: #182032;
+  --color-line-strong: #26324a;
+  --color-rail: #26324a;
 
-  --color-ink: #dee6ee;
-  --color-ink-muted: #97a7b5;
-  --color-ink-faint: #6b7c8a;
+  --color-ink: #f4f7fc;
+  --color-ink-muted: #9aa7bd;
+  --color-ink-faint: #5f6d85;
 
-  --color-accent: #d06a50;
-  --color-accent-soft: #26130e;
-  --color-accent-ink: #d06a50;
-  --color-code-ink: #9fb4c6;
+  --color-accent: #0052ff;
+  --color-accent-soft: #0c1b3a;
+  --color-accent-ink: #3b82ff;
+  --color-code-ink: #a8bbd6;
 
-  --color-blue: #7fa6c8;
-  --color-blue-soft: #101a26;
-  --color-teal: #5fa983;
-  --color-teal-soft: #0f1e17;
-  --color-violet: #9a94c4;
-  --color-violet-soft: #15121f;
-  --color-coral: #d06a50;
-  --color-coral-soft: #26130e;
-  --color-amber: #b39a82;
-  --color-amber-soft: #1c1913;
+  --color-blue: #3b82ff;
+  --color-blue-soft: #0c1b3a;
+  --color-teal: #22b8cf;
+  --color-teal-soft: #08232b;
+  --color-violet: #94a3b8;
+  --color-violet-soft: #141b26;
+  --color-coral: #fb7185;
+  --color-coral-soft: #2b0f17;
+  --color-amber: #fbbf24;
+  --color-amber-soft: #261c07;
 
-  --color-danger: #d06a50;
-  --color-danger-soft: #26130e;
-  --color-success: #5fa983;
-  --color-success-soft: #0f1e17;
-  --color-warn: #c2a468;
-  --color-warn-soft: #1c1913;
+  --color-danger: #fb7185;
+  --color-danger-soft: #2b0f17;
+  --color-success: #34d399;
+  --color-success-soft: #06281e;
+  --color-warn: #fbbf24;
+  --color-warn-soft: #261c07;
 
-  --color-chat-paper: #0b1017;
-  --color-chat-surface: #131b24;
-  --color-chat-soft: #0f1620;
-  --color-chat-line: #26313d;
-  --color-chat-line-strong: #344250;
-  --color-chat-ink: #e2e8ee;
-  --color-chat-muted: #9aa6b2;
-  --color-chat-faint: #73808c;
-  --color-chat-inverse: #e2e8ee;
-  --color-chat-inverse-ink: #0b1017;
-  --color-chat-over: #2a1713;
-  --color-chat-over-ink: #e58a73;
-  --color-chat-success: #5fa983;
-  --color-chat-success-soft: #0f1e17;
+  --color-chat-paper: #05070c;
+  --color-chat-surface: #0b0f19;
+  --color-chat-soft: #101624;
+  --color-chat-line: #182032;
+  --color-chat-line-strong: #26324a;
+  --color-chat-ink: #f4f7fc;
+  --color-chat-muted: #9aa7bd;
+  --color-chat-faint: #5f6d85;
+  --color-chat-inverse: #f4f7fc;
+  --color-chat-inverse-ink: #05070c;
+  --color-chat-over: #2b0f17;
+  --color-chat-over-ink: #fb7185;
+  --color-chat-success: #34d399;
+  --color-chat-success-soft: #06281e;
 
-  --color-scrim: rgb(0 0 0 / 0.7);
+  --color-scrim: rgb(0 0 0 / 0.72);
 
-  --shadow-card: 0 1px 2px rgb(0 0 0 / 0.4);
-  --shadow-raised: 0 24px 48px -12px rgb(0 0 0 / 0.7);
+  --shadow-card: inset 0 1px 0 rgb(255 255 255 / 0.06), 0 1px 2px rgb(0 0 0 / 0.45);
+  --shadow-raised: 0 24px 48px -12px rgb(0 0 0 / 0.75);
 }
 
 @layer base {
@@ -224,7 +213,7 @@
   }
 
   .btn-primary {
-    @apply border-transparent bg-accent font-condensed text-[0.8125rem] font-bold uppercase tracking-[0.08em] text-white hover:brightness-110;
+    @apply border-transparent bg-ink text-[0.8125rem] font-semibold tracking-[-0.01em] text-surface hover:opacity-90;
   }
 
   .btn-secondary {
@@ -280,11 +269,11 @@
   }
 
   .nav-link {
-    @apply flex cursor-pointer items-center gap-3 rounded-control px-3 py-2 text-sm text-ink-muted transition-colors hover:bg-sunken hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent;
+    @apply flex cursor-pointer items-center gap-2.5 rounded-control border border-transparent px-2.5 py-2 text-[0.8125rem] font-medium text-ink-muted transition-colors hover:bg-surface/70 hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent;
   }
 
   .nav-link-active {
-    @apply bg-ink font-semibold text-surface hover:bg-ink hover:text-surface;
+    @apply border-accent/25 bg-accent-soft font-semibold text-ink hover:bg-accent-soft hover:text-ink;
   }
 
   .choice {
@@ -292,8 +281,8 @@
   }
 
   .choice-active {
-    border-color: var(--color-ink);
-    box-shadow: inset 3px 0 0 0 var(--color-accent);
+    border-color: var(--color-accent);
+    background: var(--color-accent-soft);
   }
 
   .badge {
@@ -810,24 +799,8 @@
   }
 }
 
-@keyframes document-focus-rail {
-  0% {
-    box-shadow: inset 3px 0 0 0 var(--color-accent);
-  }
-  70% {
-    box-shadow: inset 3px 0 0 0 var(--color-accent);
-  }
-  100% {
-    box-shadow: inset 3px 0 0 0 transparent;
-  }
-}
-
 .document-focus {
   animation: document-focus-tint 2s ease-out both;
-}
-
-.document-focus > td:first-child {
-  animation: document-focus-rail 2s ease-out both;
 }
 
 @keyframes drawer-enter {
@@ -989,10 +962,7 @@ body.chat-viewport {
 
 @media (min-width: 1024px) {
   .chat-room {
-    margin: 0.75rem;
-    height: calc(100dvh - 5.75rem);
-    border: 1px solid var(--color-line);
-    border-radius: var(--radius-card);
+    height: calc(100dvh - 3.5rem);
   }
 }
 
@@ -1050,19 +1020,8 @@ body.chat-viewport {
 }
 
 .chat-history-tab {
-  border-left: 0;
-  border-radius: 0 2px 2px 0;
-  padding-left: 12px;
-}
-
-.chat-history-tab::before {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 0;
-  width: 3px;
-  background: var(--color-accent);
-  content: "";
+  border-radius: var(--radius-control);
+  padding-left: 10px;
 }
 
 .chat-history-tab:hover,
@@ -1112,19 +1071,20 @@ body.chat-viewport {
 
 .chat-suggestion {
   border: 1px solid var(--color-chat-line);
-  border-radius: 2px;
+  border-radius: var(--radius-control);
   background: var(--color-chat-surface);
-  padding: 7px 11px;
-  font-family: var(--font-mono);
-  font-size: 0.67rem;
-  line-height: 1.25;
+  padding: 8px 13px;
+  font-family: var(--font-sans);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  line-height: 1.3;
   color: var(--color-chat-muted);
   transition: border-color 150ms, background-color 150ms, color 150ms;
 }
 
 .chat-suggestion:hover {
-  border-color: var(--color-chat-line-strong);
-  background: var(--color-chat-soft);
+  border-color: var(--color-accent);
+  background: var(--color-accent-soft);
   color: var(--color-chat-ink);
 }
 
@@ -1142,20 +1102,22 @@ body.chat-viewport {
 
 .chat-user-bubble {
   max-width: 78%;
-  border-radius: 2px;
-  background: var(--color-chat-inverse);
-  padding: 13px 17px;
-  font-size: 0.94rem;
+  border: 1px solid var(--color-chat-line-strong);
+  border-radius: var(--radius-card);
+  background: var(--color-chat-soft);
+  padding: 11px 16px;
+  font-size: 0.9375rem;
   font-weight: 500;
   line-height: 1.5;
-  color: var(--color-chat-inverse-ink);
+  color: var(--color-chat-ink);
   white-space: pre-wrap;
 }
 
 .chat-answer-card {
   border: 1px solid var(--color-chat-line);
-  border-radius: 2px;
+  border-radius: var(--radius-card);
   background: var(--color-chat-surface);
+  box-shadow: var(--shadow-card);
 }
 
 .chat-answer-header {
@@ -1534,25 +1496,26 @@ body.chat-viewport {
 
 .chat-answer-md .retriv-md a.retriv-cite,
 .visual-citations .retriv-cite {
-  margin: 0 1px;
-  border: 1px solid var(--color-chat-line);
-  border-radius: 1px;
-  background: var(--color-chat-soft);
-  padding: 0 3px;
+  margin: 0 2px;
+  border: 1px solid color-mix(in srgb, var(--color-accent) 32%, transparent);
+  border-radius: var(--radius-stamp);
+  background: var(--color-accent-soft);
+  padding: 1px 5px;
   font-family: var(--font-mono);
-  font-size: 0.62rem;
-  line-height: 1;
-  vertical-align: 0.16em;
-  color: var(--color-chat-muted);
+  font-size: 0.65rem;
+  font-weight: 600;
+  line-height: 1.1;
+  vertical-align: 0.12em;
+  color: var(--color-accent-ink);
   cursor: pointer;
-  transition: border-color 150ms, background-color 150ms, color 150ms;
+  transition: border-color 140ms, background-color 140ms, color 140ms;
 }
 
 .chat-answer-md .retriv-md a.retriv-cite:hover,
 .visual-citations .retriv-cite:hover {
-  border-color: var(--color-chat-line-strong);
-  background: var(--color-chat-surface);
-  color: var(--color-chat-ink);
+  border-color: var(--color-accent);
+  background: var(--color-accent);
+  color: #ffffff;
 }
 
 .chat-error {
@@ -1571,8 +1534,7 @@ body.chat-viewport {
   align-items: center;
   gap: 12px;
   border: 1px solid var(--color-chat-line);
-  border-left: 4px solid var(--color-accent);
-  border-radius: 1px;
+  border-radius: var(--radius-card);
   background: var(--color-chat-surface);
   padding: 11px 15px;
 }
@@ -1635,16 +1597,18 @@ body.chat-viewport {
 .chat-composer {
   display: flex;
   align-items: stretch;
-  gap: 7px;
-  border: 1px solid var(--color-chat-line);
-  border-radius: 2px;
+  gap: 8px;
+  border: 1px solid var(--color-chat-line-strong);
+  border-radius: var(--radius-card);
   background: var(--color-chat-surface);
-  padding: 5px;
-  transition: border-color 150ms;
+  padding: 6px;
+  box-shadow: var(--shadow-card);
+  transition: border-color 150ms, box-shadow 150ms;
 }
 
 .chat-composer:focus-within {
-  border-color: var(--color-chat-line-strong);
+  border-color: var(--color-accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-accent) 14%, transparent);
 }
 
 .chat-input {
@@ -1668,19 +1632,18 @@ body.chat-viewport {
 .chat-send,
 .chat-stop {
   display: inline-flex;
-  min-width: 84px;
+  min-width: 80px;
   align-items: center;
   justify-content: center;
-  gap: 7px;
+  gap: 6px;
   border: 0;
-  border-radius: 1px;
+  border-radius: var(--radius-control);
   padding: 0 16px;
-  font-family: var(--font-condensed);
-  font-size: 0.68rem;
-  font-weight: 700;
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
-  transition: filter 150ms, opacity 150ms, background-color 150ms;
+  font-family: var(--font-sans);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  transition: opacity 150ms, background-color 150ms;
 }
 
 .chat-send svg,
@@ -1689,12 +1652,12 @@ body.chat-viewport {
 }
 
 .chat-send {
-  background: var(--color-accent);
-  color: #fff;
+  background: var(--color-chat-inverse);
+  color: var(--color-chat-inverse-ink);
 }
 
 .chat-send:hover:not(:disabled) {
-  filter: brightness(1.08);
+  opacity: 0.9;
 }
 
 .chat-send:disabled {
@@ -1713,12 +1676,12 @@ body.chat-viewport {
 
 .chat-sidebar {
   display: flex;
-  width: 288px;
+  width: 232px;
   flex: none;
   flex-direction: column;
   overflow: hidden;
   border-right: 1px solid var(--color-chat-line);
-  background: var(--color-chat-surface);
+  background: var(--color-sunken);
   transition: width 180ms ease;
 }
 
@@ -1866,22 +1829,21 @@ body.chat-viewport {
   align-items: center;
   justify-content: center;
   gap: 7px;
-  margin: 4px 12px 10px;
-  border: 1px solid var(--color-accent);
-  border-radius: 1px;
-  background: var(--color-accent);
+  margin: 4px 10px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
+  background: var(--color-chat-inverse);
   padding: 8px 10px;
-  font-family: var(--font-condensed);
-  font-size: 0.68rem;
+  font-family: var(--font-sans);
+  font-size: 0.78rem;
   font-weight: 600;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: #fff;
-  transition: filter 150ms;
+  letter-spacing: -0.01em;
+  color: var(--color-chat-inverse-ink);
+  transition: opacity 150ms;
 }
 
 .chat-history-new:hover {
-  filter: brightness(1.08);
+  opacity: 0.9;
 }
 
 .chat-history-list {
@@ -1899,12 +1861,12 @@ body.chat-viewport {
   position: relative;
   display: block;
   width: 100%;
-  border: 0;
-  border-left: 2px solid transparent;
-  border-radius: 1px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
   background: transparent;
-  padding: 9px 8px;
+  padding: 8px 10px;
   text-align: left;
+  transition: background-color 140ms ease, border-color 140ms ease;
 }
 
 .chat-history-item:hover {
@@ -1912,7 +1874,7 @@ body.chat-viewport {
 }
 
 .chat-history-item[aria-current="page"] {
-  border-left-color: var(--color-accent);
+  border-color: var(--color-chat-line-strong);
   background: var(--color-chat-soft);
 }
 

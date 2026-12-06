@@ -85,11 +85,13 @@ export function AgentChatPage({
   conversation,
   runs,
   workspace,
+  workspaceCount = 1,
   onOpenSource,
 }: {
   conversation: AgentConversation
   runs: ProcessingRuns
   workspace: Workspace
+  workspaceCount?: number
   onOpenSource?: (target: CitationTarget) => void
 }) {
   const { items, draft, setDraft, busy, send, stop, newConversation } = conversation
@@ -236,10 +238,28 @@ export function AgentChatPage({
 
             {empty ? (
               <div className="chat-empty">
+                <div className="inline-flex items-center gap-2 rounded-control border border-line bg-surface px-2.5 py-1 font-mono text-[0.7rem] text-ink-muted">
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      activeRun !== null ? 'bg-warn' : 'bg-accent'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span>
+                    {workspaceCount > 1
+                      ? `All workspaces (${workspaceCount})`
+                      : workspace.name}
+                  </span>
+                  {activeRun !== null ? (
+                    <span className="text-warn">· Indexing active</span>
+                  ) : (
+                    <span className="text-ink-faint">· Ready</span>
+                  )}
+                </div>
                 <h2 className="chat-empty-title">Ask this workspace</h2>
                 <p className="chat-empty-copy">
-                  The agent searches, reads and queries the documents in this workspace, and
-                  answers with the sources it used.
+                  Search documents, query tabular sheets, and verify every claim with direct
+                  page-level citations.
                 </p>
                 <div className="chat-suggestions">
                   {SUGGESTIONS.map((suggestion) => (

@@ -3,18 +3,18 @@ import { ArrowDown, ArrowUp, BarChart3, Download, Search, Table2 } from 'lucide-
 import type { AgentVisualSpec, TableCell, TableColumn } from '../types'
 
 const PALETTE = [
-  '#446e96',
-  '#2f7d6d',
-  '#b3402a',
-  '#5d5a8c',
-  '#8a6e3b',
-  '#36788e',
-  '#c26d4a',
-  '#4e6e58',
-  '#7b5b7a',
-  '#5a738e',
-  '#9c7a44',
-  '#637381',
+  '#0047ff',
+  '#0891b2',
+  '#334155',
+  '#059669',
+  '#d97706',
+  '#3b82f6',
+  '#e11d48',
+  '#0284c7',
+  '#64748b',
+  '#14b8a6',
+  '#b45309',
+  '#1e293b',
 ]
 
 function seriesColor(index: number, explicit?: string): string {
