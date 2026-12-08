@@ -532,13 +532,22 @@ class ProcessingWorker:
         )
         async with self._session_factory() as session:
             result = await session.execute(
-                select(Document.origin_workspace_id, Document.sha256, Document.id).where(
-                    Document.deleted_at.is_not(None)
+                select(
+                    Document.origin_workspace_id,
+                    Document.sha256,
+                    Document.id,
+                    Document.bucket,
+                    Document.object_key,
                 )
+                .where(Document.deleted_at.is_not(None))
+                .order_by(Document.deleted_at.asc())
+                .limit(200)
             )
             tombstones = result.all()
-        for workspace_id, sha256, document_id in tombstones:
+        for workspace_id, sha256, document_id, raw_bucket, raw_key in tombstones:
             prefix = f"workspaces/{workspace_id}/documents/{document_id}/"
+            artifact_ok = True
+            raw_ok = True
             try:
                 await to_thread.run_sync(
                     partial(
@@ -548,6 +557,7 @@ class ProcessingWorker:
                     )
                 )
             except StorageError:
+                artifact_ok = False
                 logger.warning(
                     "Deleted-document artifact reconciliation failed",
                     extra={
@@ -560,11 +570,12 @@ class ProcessingWorker:
                 await to_thread.run_sync(
                     partial(
                         self._storage.delete_object,
-                        bucket=self._settings.s3_raw_bucket,
-                        key=f"workspaces/{workspace_id}/objects/{sha256}/{document_id}",
+                        bucket=raw_bucket or self._settings.s3_raw_bucket,
+                        key=raw_key or f"workspaces/{workspace_id}/objects/{sha256}/{document_id}",
                     )
                 )
             except StorageError:
+                raw_ok = False
                 logger.warning(
                     "Deleted-document raw object reconciliation failed",
                     extra={
@@ -573,6 +584,34 @@ class ProcessingWorker:
                     },
                     exc_info=True,
                 )
+            if artifact_ok and raw_ok:
+                async with self._session_factory() as session, session.begin():
+                    document = await session.scalar(
+                        select(Document).where(Document.id == document_id).with_for_update()
+                    )
+                    if document is None or document.deleted_at is None:
+                        continue
+                    live_links = await session.scalar(
+                        select(func.count())
+                        .select_from(DocumentWorkspace)
+                        .where(
+                            DocumentWorkspace.document_id == document_id,
+                            DocumentWorkspace.deleted_at.is_(None),
+                        )
+                    )
+                    if live_links:
+                        continue
+                    active_runs = await session.scalar(
+                        select(func.count())
+                        .select_from(ProcessingRun)
+                        .where(
+                            ProcessingRun.document_id == document_id,
+                            ProcessingRun.status.in_(ACTIVE_RUN_STATUSES),
+                        )
+                    )
+                    if active_runs:
+                        continue
+                    await session.delete(document)
     async def _queue_embedding_backfill(self) -> None:
         now = utcnow()
         if now < self._next_embedding_reconciliation:
@@ -2400,10 +2439,14 @@ class ProcessingWorker:
             ) as span:
                 try:
                     async with asyncio.timeout(self._settings.processing_timeout_seconds):
-                        extraction = await to_thread.run_sync(
-                            partial(self._extractor.extract, path, media_type=media_type),
-                            abandon_on_cancel=True,
-                        )
+                        extract_async = getattr(self._extractor, "extract_async", None)
+                        if callable(extract_async):
+                            extraction = await extract_async(path, media_type=media_type)
+                        else:
+                            extraction = await to_thread.run_sync(
+                                partial(self._extractor.extract, path, media_type=media_type),
+                                abandon_on_cancel=True,
+                            )
                 except Exception as exc:
                     span.record_exception(exc)
                     span.set_status(Status(StatusCode.ERROR, str(exc)))

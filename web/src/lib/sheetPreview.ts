@@ -15,6 +15,7 @@ const MARKUP_CACHE_ENTRIES = 3
 const MARKUP_CACHE_CHARS = 24 * 1024 * 1024
 
 const markupCache = new Map<string, SheetPreview>()
+const defaultSheetByKey = new Map<string, string>()
 
 const BLOCKED_TAGS = new Set(['SCRIPT', 'IFRAME', 'OBJECT', 'EMBED', 'LINK', 'META', 'BASE', 'FORM'])
 
@@ -36,12 +37,15 @@ export class SheetTooLargeError extends Error {
   }
 }
 
-export function cachedSheetMarkup(key: string): SheetPreview | null {
-  return markupCache.get(key) ?? null
+export function cachedSheetMarkup(key: string, sheetName?: string): SheetPreview | null {
+  const target = sheetName ?? defaultSheetByKey.get(key)
+  if (target === undefined) return null
+  return markupCache.get(cacheKey(key, target)) ?? null
 }
 
 export function clearSheetMarkupCache(): void {
   markupCache.clear()
+  defaultSheetByKey.clear()
 }
 
 function remember(key: string, preview: SheetPreview): void {
@@ -106,6 +110,9 @@ export async function renderSheetPreview(
   format: 'csv' | 'xlsx',
   sheetName?: string,
 ): Promise<SheetPreview> {
+  const preCached = cachedSheetMarkup(key, sheetName)
+  if (preCached !== null) return preCached
+
   const XLSX = await loadXlsx()
   const data = format === 'csv' ? await blob.text() : new Uint8Array(await blob.arrayBuffer())
   const workbook =
@@ -116,6 +123,7 @@ export async function renderSheetPreview(
   if (workbook.SheetNames.length === 0) {
     throw new Error('The file holds no readable sheet')
   }
+  defaultSheetByKey.set(key, workbook.SheetNames[0])
   const target =
     sheetName !== undefined && workbook.SheetNames.includes(sheetName)
       ? sheetName

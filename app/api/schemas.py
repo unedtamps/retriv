@@ -467,6 +467,15 @@ class AgentModelSettingsUpdate(BaseModel):
     model: str | None = Field(default=None, max_length=200)
     api_key: str | None = Field(default=None, min_length=1, max_length=500)
 
+    @field_validator("api_key")
+    @classmethod
+    def validate_api_key(cls, value: str | None) -> str | None:
+        if value is not None and (
+            not value.isascii() or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+        ):
+            raise ValueError("API key must contain printable ASCII characters only.")
+        return value
+
     @model_validator(mode="after")
     def resolve_provider(self) -> "AgentModelSettingsUpdate":
         from app.agents.providers import BUILTIN_PROVIDERS, resolve_base_url
@@ -561,6 +570,13 @@ class AgentChatRequest(BaseModel):
     history: list[AgentChatMessage] = Field(default_factory=list, max_length=30)
     session_id: str | None = Field(default=None, min_length=8, max_length=128)
     resume_context: str | None = Field(default=None, max_length=16_000)
+
+    @field_validator("session_id")
+    @classmethod
+    def validate_session_id(cls, value: str | None) -> str | None:
+        if value is not None and not all(0x21 <= ord(ch) <= 0x7E for ch in value):
+            raise ValueError("session_id must contain printable non-whitespace ASCII characters.")
+        return value
 
 
 class AgentSessionCreateRequest(BaseModel):

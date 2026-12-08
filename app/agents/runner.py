@@ -146,15 +146,17 @@ class AgentRunManager:
             commit=False,
         )
 
-        # Carry over resume_context from the immediately preceding failed run if any.
-        prior_resume = await db.scalar(
-            select(AgentRun.resume_context)
-            .where(
-                AgentRun.session_id == agent_session.id,
-                AgentRun.resume_context.is_not(None),
-            )
-            .order_by(AgentRun.started_at.desc())
+        # Carry over resume_context only if the immediately preceding run failed.
+        latest_run = await db.scalar(
+            select(AgentRun)
+            .where(AgentRun.session_id == agent_session.id)
+            .order_by(AgentRun.started_at.desc(), AgentRun.id.desc())
             .limit(1)
+        )
+        prior_resume = (
+            latest_run.resume_context
+            if latest_run is not None and latest_run.status == AGENT_RUN_FAILED
+            else None
         )
 
         now = datetime.now(UTC)
@@ -254,16 +256,30 @@ class AgentRunManager:
                 {"type": "message_delta", "content": combined},
             )
 
-        provider = (
-            self._provider_factory(config, str(session_id))
-            if self._provider_factory is not None
-            else provider_for(config, str(session_id))
-        )
+        provider: OpenAICompatibleChatProvider | None = None
         try:
+            provider = (
+                self._provider_factory(config, str(session_id))
+                if self._provider_factory is not None
+                else provider_for(config, str(session_id))
+            )
             async with self._session_factory() as db:
                 user = await db.get(User, user_id)
                 agent_session = await db.get(AgentSession, session_id)
                 if user is None or agent_session is None:
+                    seq += 1
+                    await self._finalize_failure(
+                        run_id=run_id,
+                        session_id=session_id,
+                        seq=seq,
+                        error_message="The session or user is no longer available.",
+                        resume_context=None,
+                        event_payload={
+                            "type": "error",
+                            "message": "The session or user is no longer available.",
+                            "retryable": False,
+                        },
+                    )
                     return
                 workspace_ids = await searchable_workspace_ids(db, user_id)
                 messages = list(
@@ -440,7 +456,8 @@ class AgentRunManager:
                 },
             )
         finally:
-            await provider.aclose()
+            if provider is not None:
+                await provider.aclose()
             await self._notify(run_id)
             self._signals.pop(run_id, None)
 
@@ -457,24 +474,27 @@ class AgentRunManager:
         async with self._session_factory() as db:
             agent_session = await db.get(AgentSession, session_id)
             run = await db.get(AgentRun, run_id)
-            if agent_session is not None and run is not None and run.status == AGENT_RUN_RUNNING:
-                err_msg = await append_session_message(
-                    db,
-                    agent_session=agent_session,
-                    role=AGENT_MESSAGE_ERROR,
-                    content=error_message,
-                    run_id=run_id,
-                    commit=False,
-                )
+            if run is not None and run.status == AGENT_RUN_RUNNING:
+                err_msg_id: UUID | None = None
+                if agent_session is not None:
+                    err_msg = await append_session_message(
+                        db,
+                        agent_session=agent_session,
+                        role=AGENT_MESSAGE_ERROR,
+                        content=error_message,
+                        run_id=run_id,
+                        commit=False,
+                    )
+                    err_msg_id = err_msg.id
+                    if agent_session.active_run_id == run_id:
+                        agent_session.active_run_id = None
                 now = datetime.now(UTC)
                 run.status = AGENT_RUN_FAILED
-                run.assistant_message_id = err_msg.id
+                run.assistant_message_id = err_msg_id
                 run.error_message = error_message
                 run.resume_context = resume_context
                 run.last_seq = seq
                 run.completed_at = now
-                if agent_session.active_run_id == run_id:
-                    agent_session.active_run_id = None
                 db.add(
                     AgentRunEvent(
                         run_id=run_id,
@@ -594,7 +614,9 @@ class AgentRunManager:
                         )
                     ).all()
                 )
-                still_running = run.status == AGENT_RUN_RUNNING
+                still_running = run.status == AGENT_RUN_RUNNING or cursor < int(
+                    run.last_seq or 0
+                )
 
             for ev in events:
                 cursor = ev.seq
@@ -610,6 +632,35 @@ class AgentRunManager:
                         await asyncio.wait_for(cond.wait(), timeout=_POLL_INTERVAL_SECONDS)
             else:
                 await asyncio.sleep(_POLL_INTERVAL_SECONDS)
+
+    async def reconcile_orphaned_runs(self) -> int:
+        """Fail any runs still marked ``running`` without a live task (e.g. after a restart)."""
+        async with self._session_factory() as db:
+            orphans = list(
+                (
+                    await db.scalars(
+                        select(AgentRun).where(AgentRun.status == AGENT_RUN_RUNNING)
+                    )
+                ).all()
+            )
+        reconciled = 0
+        for run in orphans:
+            if run.id in self._tasks and not self._tasks[run.id].done():
+                continue
+            await self._finalize_failure(
+                run_id=run.id,
+                session_id=run.session_id,
+                seq=int(run.last_seq or 0) + 1,
+                error_message="The server restarted before this run completed.",
+                resume_context=None,
+                event_payload={
+                    "type": "error",
+                    "message": "The server restarted before this run completed.",
+                    "retryable": True,
+                },
+            )
+            reconciled += 1
+        return reconciled
 
     async def aclose(self) -> None:
         tasks = list(self._tasks.values())

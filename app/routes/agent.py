@@ -97,8 +97,9 @@ async def agent_chat(
     session_id = payload.session_id or fresh_session_id()
 
     async def events() -> AsyncIterator[bytes]:
-        provider = provider_for(config, session_id)
+        provider = None
         try:
+            provider = provider_for(config, session_id)
             async for event in run_agent(
                 provider=provider,
                 kit=kit,
@@ -108,8 +109,12 @@ async def agent_chat(
                 resume_context=payload.resume_context,
             ):
                 yield f"data: {json.dumps(event)}\n\n".encode()
+        except Exception as exc:
+            error_event = {"type": "error", "message": str(exc) or "Agent execution failed."}
+            yield f"data: {json.dumps(error_event)}\n\n".encode()
         finally:
-            await provider.aclose()
+            if provider is not None:
+                await provider.aclose()
 
     return StreamingResponse(
         events(),

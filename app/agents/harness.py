@@ -574,6 +574,23 @@ def _float_argument(args: dict[str, Any], name: str) -> float | None:
     return value
 
 
+def _bool_argument(args: dict[str, Any], name: str, default: bool = False) -> bool:
+    raw = args.get(name)
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int) and raw in (0, 1):
+        return bool(raw)
+    if isinstance(raw, str):
+        normalized = raw.strip().lower()
+        if normalized in ("true", "1", "yes"):
+            return True
+        if normalized in ("false", "0", "no"):
+            return False
+    raise ToolRejection(f"The '{name}' argument must be a boolean.")
+
+
 async def _execute_tool(
     kit: AgentToolKit,
     name: str,
@@ -595,7 +612,7 @@ async def _execute_tool(
             workspace_id=None,
             document_id=_uuid_argument(arguments, "document_id"),
             min_score=None if min_score is None else max(-1.0, min(1.0, min_score)),
-            include_superseded=bool(arguments.get("include_superseded", False)),
+            include_superseded=_bool_argument(arguments, "include_superseded", False),
             start_index=start_index,
             citations=citations,
         )
@@ -617,7 +634,7 @@ async def _execute_tool(
             query=query[:200],
             limit=max(1, min(limit, MAX_SEARCH_LIMIT)),
             document_id=_uuid_argument(arguments, "document_id"),
-            include_superseded=bool(arguments.get("include_superseded", False)),
+            include_superseded=_bool_argument(arguments, "include_superseded", False),
             start_index=start_index,
             citations=citations,
         )
@@ -901,6 +918,7 @@ def _grounding_failure(
     served: list[ServedSource],
     tool_names: list[str],
     message: str,
+    visuals: list[dict[str, Any]] | None = None,
 ) -> str | None:
     """Why an answer cannot be shown, or None when it can.
 
@@ -910,13 +928,22 @@ def _grounding_failure(
     which is allowed; an answer that used no tool at all is only allowed for
     the narrow meta messages the prompt says are answered directly.
     """
+    cited = _extract_citations(answer)
     if served:
-        cited = _extract_citations(answer)
-        if not cited:
-            return None if _NOT_FOUND.search(answer) else "no_citation"
-        if not cited <= {source.index for source in served}:
+        valid = {source.index for source in served}
+        if cited and not cited <= valid:
             return "invalid_citation"
+        visual_cited = {
+            idx
+            for visual in visuals or ()
+            for idx in (visual.get("citations") or ())
+            if isinstance(idx, int) and idx in valid
+        }
+        if not cited and not visual_cited:
+            return None if _NOT_FOUND.search(answer) else "no_citation"
         return None
+    if cited:
+        return "invalid_citation"
     if tool_names:
         return None
     if _is_meta_message(message):
@@ -996,7 +1023,9 @@ async def run_agent(
         if not turn.tool_calls:
             content = turn.content or ""
             served_list = list(served.values())
-            failure = _grounding_failure(content, served_list, tool_names, message)
+            failure = _grounding_failure(
+                content, served_list, tool_names, message, visuals=visuals
+            )
             if failure in ("no_citation", "invalid_citation") and served:
                 retry_messages = [
                     *messages,
@@ -1013,7 +1042,7 @@ async def run_agent(
                         break
                     candidate = retry_turn.content or ""
                     retry_failure = _grounding_failure(
-                        candidate, served_list, tool_names, message
+                        candidate, served_list, tool_names, message, visuals=visuals
                     )
                     if retry_failure is None:
                         content = candidate

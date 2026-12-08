@@ -23,13 +23,13 @@ function totalBytes(): number {
   return total
 }
 
-function evictUntilWithinBudget(): void {
-  while (entries.size > MAX_ENTRIES || totalBytes() > MAX_TOTAL_BYTES) {
-    const oldest = entries.keys().next()
-    if (oldest.done === true) return
-    const entry = entries.get(oldest.value)
+function evictUntilWithinBudget(protectedKey?: string): void {
+  for (const key of entries.keys()) {
+    if (entries.size <= MAX_ENTRIES && totalBytes() <= MAX_TOTAL_BYTES) return
+    if (key === protectedKey) continue
+    const entry = entries.get(key)
     if (entry !== undefined) URL.revokeObjectURL(entry.url)
-    entries.delete(oldest.value)
+    entries.delete(key)
   }
 }
 
@@ -56,7 +56,7 @@ export async function loadDocument(
     .then((blob) => {
       const url = URL.createObjectURL(blob)
       entries.set(document.sha256, { url, blob, sizeBytes: blob.size })
-      evictUntilWithinBudget()
+      evictUntilWithinBudget(document.sha256)
       return { url, blob }
     })
     .finally(() => {

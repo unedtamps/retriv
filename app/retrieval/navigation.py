@@ -239,8 +239,10 @@ class DocumentNavigator:
                             DocumentWorkspace.workspace_id.in_(workspace_ids),
                             DocumentWorkspace.deleted_at.is_(None),
                         )
+                        .order_by(DocumentWorkspace.workspace_id.asc())
+                        .limit(1)
                     )
-                ).one_or_none()
+                ).first()
                 if row is None:
                     raise DocumentNotFound("No readable document matches that id in this scope.")
                 document, filename = row

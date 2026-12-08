@@ -26,31 +26,40 @@ export function DocumentSheetPreview({
   const [preview, setPreview] = useState<SheetPreview | null>(null)
   const [tooLarge, setTooLarge] = useState<number | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [sheet, setSheet] = useState<string | null>(null)
+  const [sheetSelection, setSheetSelection] = useState<{ docKey: string; name: string } | null>(null)
   const hostRef = useRef<HTMLDivElement | null>(null)
+  const blobRef = useRef<{ docKey: string; blob: Blob } | null>(null)
 
   const format = document.detected_media_type === 'text/csv' ? 'csv' : 'xlsx'
+  const docKey = `${document.id}:${format}`
+  const requestedSheet = sheetSelection?.docKey === docKey ? sheetSelection.name : undefined
 
   useEffect(() => {
-    const cached = cachedSheetMarkup(`${document.id}:${format}`)
+    const cached = cachedSheetMarkup(docKey, requestedSheet)
     if (cached !== null) {
       setPreview(cached)
-      setSheet(cached.activeSheet)
+      setTooLarge(null)
+      setError(null)
       return
     }
     let mounted = true
-    const file = cachedDocument(document)
     const load = async (): Promise<SheetPreview> => {
-      const blob =
-        file?.blob ??
-        (await api.fetchDocumentBlob(workspace.id, document.id))
-      return renderSheetPreview(`${document.id}:${format}`, blob, format)
+      let blob: Blob
+      if (blobRef.current?.docKey === docKey) {
+        blob = blobRef.current.blob
+      } else {
+        const file = cachedDocument(document)
+        blob = file?.blob ?? (await api.fetchDocumentBlob(workspace.id, document.id))
+        blobRef.current = { docKey, blob }
+      }
+      return renderSheetPreview(docKey, blob, format, requestedSheet)
     }
     load()
       .then((next) => {
         if (!mounted) return
         setPreview(next)
-        setSheet(next.activeSheet)
+        setTooLarge(null)
+        setError(null)
       })
       .catch((caught: unknown) => {
         if (!mounted) return
@@ -64,9 +73,9 @@ export function DocumentSheetPreview({
     return () => {
       mounted = false
     }
-  }, [document, workspace.id, format, onUnauthorized])
+  }, [document, workspace.id, format, docKey, requestedSheet, onUnauthorized])
 
-  const activeSheet = sheet ?? preview?.activeSheet ?? null
+  const activeSheet = requestedSheet ?? preview?.activeSheet ?? null
   const markup =
     preview === null || activeSheet === null
       ? null
@@ -125,7 +134,7 @@ export function DocumentSheetPreview({
                   : 'rounded-control px-2.5 py-1 text-xs font-medium text-ink-muted hover:bg-paper'
               }
               aria-pressed={name === activeSheet}
-              onClick={() => setSheet(name)}
+              onClick={() => setSheetSelection({ docKey, name })}
             >
               {name}
             </button>

@@ -88,10 +88,15 @@ def _normalize_color(value: str | None) -> str | None:
     )
 
 
+_MAX_ABS_NUMERIC = 1e15
+
+
 def _check_finite(value: float | int) -> float:
     number = float(value)
     if not math.isfinite(number):
         raise ValueError("Numeric values must be finite (no NaN or Infinity).")
+    if abs(number) > _MAX_ABS_NUMERIC:
+        raise ValueError(f"Numeric values must be within ±{_MAX_ABS_NUMERIC:g}.")
     return number
 
 

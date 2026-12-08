@@ -94,7 +94,7 @@ def markdown_table_cells(table_text: str) -> tuple[list[str], list[list[str]]] |
     if len(lines) < 2 or not all(line.startswith("|") for line in lines):
         return None
     rows = [split_markdown_row(line) for line in lines]
-    rows = [row for index, row in enumerate(rows) if index != 1 or is_separator_row(lines[1])]
+    rows = [row for index, row in enumerate(rows) if index != 1 or not is_separator_row(lines[1])]
     if len(rows) < 2:
         return None
     header, body = rows[0], rows[1:]
@@ -126,8 +126,12 @@ def split_markdown_row(line: str) -> list[str]:
 
 def is_separator_row(line: str) -> bool:
     """Whether a markdown table line is the dashes separator under a header."""
-    stripped = line.strip().strip("|").strip()
-    return bool(stripped) and set(stripped) <= set("-: ")
+    cells = split_markdown_row(line)
+    return (
+        bool(cells)
+        and any("-" in cell for cell in cells)
+        and all(set(cell) <= set("-: ") for cell in cells)
+    )
 
 
 def split_header_and_body(table_text: str) -> tuple[list[str], list[str]]:

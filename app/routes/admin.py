@@ -40,6 +40,7 @@ from app.core.config import Settings, get_settings
 from app.core.errors import AppError
 from app.db.models import (
     AgentModelSetting,
+    ApiKey,
     Document,
     DocumentWorkspace,
     RetrievalSetting,
@@ -141,6 +142,11 @@ async def reset_user_password(
     initial_password = secrets.token_urlsafe(24)
     user.password_hash = await to_thread.run_sync(hash_password, initial_password)
     user.auth_version += 1
+    await session.execute(
+        update(ApiKey)
+        .where(ApiKey.user_id == user.id, ApiKey.revoked_at.is_(None))
+        .values(revoked_at=datetime.now(UTC))
+    )
     await session.commit()
 
     response.headers["Cache-Control"] = "no-store"
@@ -630,6 +636,7 @@ async def set_agent_model(
 @router.post("/agent-model/test", response_model=AgentModelTestResult)
 async def test_agent_model(
     payload: AgentModelSettingsUpdate,
+    _admin: PlatformAdmin,
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> AgentModelTestResult:
     """Try a candidate configuration without saving anything.
@@ -843,6 +850,7 @@ async def set_retrieval(
 @router.post("/retrieval/test", response_model=RetrievalTestResult)
 async def test_retrieval(
     payload: RetrievalSettingsUpdate,
+    _admin: PlatformAdmin,
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> RetrievalTestResult:
     return await _test_rerank(settings, payload.rerank_provider, payload.rerank_model)

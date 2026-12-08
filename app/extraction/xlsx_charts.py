@@ -287,30 +287,54 @@ def _draw_axes_chart(axes: Any, chart: ChartData) -> None:
         for index, series in enumerate(chart.series):
             label = series.name or f"series {index + 1}"
             x = series.x_values or list(range(1, len(series.values) + 1))
-            axes.scatter(x, series.values, s=18, label=label, color=f"C{index % 10}")
+            width = min(len(x), len(series.values))
+            axes.scatter(
+                x[:width],
+                series.values[:width],
+                s=18,
+                label=label,
+                color=f"C{index % 10}",
+            )
         axes.legend(fontsize=8)
         return
-    categories = chart.series[0].categories
+    width = max((len(series.values) for series in chart.series), default=0)
+    categories = list(chart.series[0].categories[:width])
+    if len(categories) < width:
+        categories.extend(str(position + 1) for position in range(len(categories), width))
     horizontal = chart.kind == "barChart" and chart.horizontal
+    aligned_values = [
+        list(series.values[:width]) + [0.0] * max(0, width - len(series.values))
+        for series in chart.series
+    ]
     for index, series in enumerate(chart.series):
         label = series.name or f"series {index + 1}"
-        bottom = _stack_bottom(chart, index) if chart.stacked else None
-        if horizontal:
-            axes.barh(categories, series.values, label=label, bottom=bottom)
-        elif chart.kind == "lineChart":
-            axes.plot(categories, series.values, marker="o", markersize=3, label=label)
-        elif chart.kind == "areaChart":
-            axes.plot(categories, series.values, label=label)
-            axes.fill_between(range(len(categories)), series.values, alpha=0.35)
+        if chart.stacked and chart.kind == "barChart":
+            values = aligned_values[index]
+            offset = _stack_bottom(aligned_values, index, width)
+            if horizontal:
+                axes.barh(categories, values, label=label, left=offset)
+            else:
+                axes.bar(categories, values, label=label, bottom=offset)
         else:
-            axes.bar(categories, series.values, label=label, bottom=bottom)
+            series_width = min(len(categories), len(series.values))
+            series_cats = categories[:series_width]
+            series_vals = series.values[:series_width]
+            if horizontal:
+                axes.barh(series_cats, series_vals, label=label)
+            elif chart.kind == "lineChart":
+                axes.plot(series_cats, series_vals, marker="o", markersize=3, label=label)
+            elif chart.kind == "areaChart":
+                axes.plot(series_cats, series_vals, label=label)
+                axes.fill_between(range(series_width), series_vals, alpha=0.35)
+            else:
+                axes.bar(series_cats, series_vals, label=label)
     axes.legend(fontsize=8)
     if len(categories) > 12:
         axes.tick_params(axis="x", labelsize=7, rotation=45)
 
 
-def _stack_bottom(chart: ChartData, index: int) -> list[float]:
+def _stack_bottom(aligned_values: list[list[float]], index: int, width: int) -> list[float]:
     return [
-        sum(series.values[position] for series in chart.series[:index])
-        for position in range(len(chart.series[index].values))
+        sum(aligned_values[prior][position] for prior in range(index))
+        for position in range(width)
     ]

@@ -84,9 +84,37 @@ def escape_like(value: str) -> str:
     return value
 
 
-_TABLE_REFERENCE = re.compile(r"\b(?:from|join)\s+([A-Za-z_][A-Za-z0-9_.]*)", re.IGNORECASE)
-_CTE_NAME = re.compile(r"(?:\bwith\b|,)\s*([A-Za-z_][A-Za-z0-9_]*)\s+as\s*\(", re.IGNORECASE)
+_SQL_COMMENT_OR_STRING = re.compile(
+    r"--[^\n]*|/\*.*?\*/|'(?:''|[^'])*'",
+    re.DOTALL,
+)
+_IDENT = r'(?:"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_$]*)'
+_IDENT_PART = re.compile(_IDENT)
+_QUALIFIED_IDENT = rf"{_IDENT}(?:\s*\.\s*{_IDENT})*"
+_TABLE_REFERENCE = re.compile(
+    rf"\b(?:from|join)\s+(?:only\s+)?({_QUALIFIED_IDENT})",
+    re.IGNORECASE,
+)
+_CTE_NAME = re.compile(
+    rf"(?:\bwith(?:\s+recursive)?\b|,)\s*({_IDENT})\s*(?:\([^)]*\))?\s+as\s*(?:(?:not\s+)?materialized\s+)?\(",
+    re.IGNORECASE,
+)
 _STATEMENT_END = re.compile(r";\s*\S")
+
+
+def _strip_comments_and_strings(sql: str) -> str:
+    def _replace(match: re.Match[str]) -> str:
+        text = match.group(0)
+        return "''" if text.startswith("'") else " "
+
+    return _SQL_COMMENT_OR_STRING.sub(_replace, sql).strip()
+
+
+def _unquote_ident(ident: str) -> str:
+    cleaned = ident.strip()
+    if len(cleaned) >= 2 and cleaned.startswith('"') and cleaned.endswith('"'):
+        cleaned = cleaned[1:-1].replace('""', '"')
+    return cleaned.lower()
 
 
 class RowQueryError(Exception):
@@ -453,16 +481,21 @@ class RowQuery:
         return chosen
 
     def _validate(self, sql: str) -> None:
-        statement = sql.strip()
+        statement = _strip_comments_and_strings(sql)
         if not statement:
             raise RowQueryError("The query is empty")
         if _STATEMENT_END.search(statement):
             raise RowQueryError("Only a single statement may be run")
         if not statement.lower().startswith(("select", "with")):
             raise RowQueryError("Only SELECT queries may be run")
-        permitted = _ALLOWED_TABLES | {name.lower() for name in _CTE_NAME.findall(statement)}
+        permitted = _ALLOWED_TABLES | {
+            _unquote_ident(name) for name in _CTE_NAME.findall(statement)
+        }
         for table in _TABLE_REFERENCE.findall(statement):
-            name = table.split(".")[-1].lower()
+            parts = _IDENT_PART.findall(table)
+            if not parts:
+                raise RowQueryError(f"Queries may only read {_sorted_names()}")
+            name = _unquote_ident(parts[-1])
             if name not in permitted:
                 raise RowQueryError(f"Queries may only read {_sorted_names()}")
 
@@ -472,6 +505,15 @@ class RowQuery:
         keys: tuple[str, ...],
         link_scope: dict[UUID, UUID] | None = None,
     ) -> RowQueryResult:
+        if all(column in keys for column in _REQUIRED_COLUMNS):
+            duplicates = sorted(column for column in _REQUIRED_COLUMNS if keys.count(column) > 1)
+            if duplicates:
+                raise RowQueryError(
+                    "Duplicate column names ("
+                    + ", ".join(duplicates)
+                    + ") make row identity ambiguous. Select explicit columns such as "
+                    "document_rows.* instead of SELECT * across a join."
+                )
         sources: list[RowResult] = []
         values: list[dict[str, Any]] = []
         for row in rows:

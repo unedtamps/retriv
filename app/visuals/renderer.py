@@ -92,7 +92,7 @@ def _format_cell(cell: TableCell, fmt: str, unit: str | None = None) -> str:
         return "Yes" if cell else "No"
     if isinstance(cell, (int, float)):
         if fmt == "percent":
-            return f"{cell:,.2f}%".rstrip("0").rstrip(".")
+            return f"{cell:,.2f}".rstrip("0").rstrip(".") + "%"
         if fmt == "currency":
             prefix = f"{unit} " if unit and unit != "%" else ""
             return f"{prefix}{cell:,.2f}" if isinstance(cell, float) else f"{prefix}{cell:,}"
@@ -114,9 +114,14 @@ def _nice_ticks(
         min_val -= pad
         max_val += pad
     span = max_val - min_val
+    if not math.isfinite(span) or span <= 0:
+        return 0.0, 1.0, [0.0, 0.25, 0.5, 0.75, 1.0]
     raw_step = span / max(target_ticks - 1, 1)
     exponent = math.floor(math.log10(abs(raw_step))) if raw_step > 0 else 0
-    fraction = raw_step / (10**exponent) if raw_step > 0 else 1.0
+    scale = 10.0**exponent
+    if not math.isfinite(scale) or scale <= 0:
+        return min_val, max_val, [min_val, max_val]
+    fraction = raw_step / scale if raw_step > 0 else 1.0
     if fraction <= 1.0:
         nice_frac = 1.0
     elif fraction <= 2.0:
@@ -127,9 +132,13 @@ def _nice_ticks(
         nice_frac = 5.0
     else:
         nice_frac = 10.0
-    step = nice_frac * (10**exponent)
+    step = nice_frac * scale
+    if not math.isfinite(step) or step <= 0:
+        return min_val, max_val, [min_val, max_val]
     nice_min = math.floor(min_val / step) * step
     nice_max = math.ceil(max_val / step) * step
+    if not (math.isfinite(nice_min) and math.isfinite(nice_max)):
+        return min_val, max_val, [min_val, max_val]
     ticks: list[float] = []
     cur = nice_min
     guard = 0

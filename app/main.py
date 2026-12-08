@@ -75,6 +75,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         )
         run_manager = AgentRunManager(session_factory)
+        await run_manager.reconcile_orphaned_runs()
         application.state.agent_runs = run_manager
         try:
             async with application.state.mcp_server.session_manager.run():

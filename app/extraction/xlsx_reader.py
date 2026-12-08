@@ -19,6 +19,7 @@ can show what was read and what was passed over instead of guessing.
 """
 
 import io
+import logging
 import posixpath
 import re
 import zipfile
@@ -34,6 +35,8 @@ from openpyxl import load_workbook
 from app.documents.validation import uniquify_columns
 from app.extraction.base import ExtractedImage
 from app.extraction.xlsx_charts import parse_chart, render_chart, resolve_chart
+
+logger = logging.getLogger(__name__)
 
 MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -575,14 +578,24 @@ def _draw_charts(
     pictures: list[SheetPicture] = []
     skipped = 0
     for ordinal, (sheet_name, xml) in enumerate(pending, start=1):
-        chart = parse_chart(xml)
+        try:
+            chart = parse_chart(xml)
 
-        def fetch(reference: str, sheet: str = sheet_name) -> list[object]:
-            return _read_range(workbook, sheet, reference)
+            def fetch(reference: str, sheet: str = sheet_name) -> list[object]:
+                return _read_range(workbook, sheet, reference)
 
-        if chart is not None:
-            chart = resolve_chart(chart, fetch)
-        if chart is None:
+            if chart is not None:
+                chart = resolve_chart(chart, fetch)
+            if chart is None:
+                skipped += 1
+                continue
+            rendered = render_chart(chart)
+        except Exception:
+            logger.warning(
+                "Skipping unrenderable workbook chart",
+                extra={"sheet": sheet_name, "ordinal": ordinal},
+                exc_info=True,
+            )
             skipped += 1
             continue
         pictures.append(
@@ -591,7 +604,7 @@ def _draw_charts(
                     ref=f"chart-{ordinal}",
                     page_number=ordinal,
                     media_type="image/png",
-                    data=render_chart(chart),
+                    data=rendered,
                     caption=chart.title,
                     describe_hint="picture",
                 ),
