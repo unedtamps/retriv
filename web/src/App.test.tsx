@@ -1507,6 +1507,44 @@ describe('dashboard application', () => {
     expect(screen.getAllByText('first conversation question').length).toBeGreaterThan(0)
   })
 
+  it('reloads the previous session when clicked immediately after New chat', async () => {
+    window.history.replaceState(null, '', '/dashboard?view=chat')
+    writeSessionToken('member-token')
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: query === '(min-width: 1024px)',
+      media: query,
+      onchange: null,
+      addListener: () => undefined,
+      removeListener: () => undefined,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+      dispatchEvent: () => false,
+    }))
+    installApi()
+    const user = userEvent.setup()
+    render(<App />)
+
+    const input = await screen.findByPlaceholderText('Ask this workspace…')
+    await user.type(input, 'previous session question')
+    await user.keyboard('{Enter}')
+    await screen.findByText('The workspace holds one report.')
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 450))
+    })
+
+    await user.click(screen.getByRole('button', { name: 'New chat' }))
+    expect(await screen.findByText('Ask this workspace')).toBeInTheDocument()
+    expect(screen.queryByText('The workspace holds one report.')).not.toBeInTheDocument()
+
+    const sidebar = screen.getByRole('list', { name: 'Chat sessions' })
+    const prevButton = within(sidebar).getByRole('button', { name: 'previous session question' })
+    expect(prevButton).not.toHaveAttribute('aria-current', 'page')
+
+    await user.click(prevButton)
+    expect(await screen.findByText('The workspace holds one report.')).toBeInTheDocument()
+    expect(prevButton).toHaveAttribute('aria-current', 'page')
+  })
+
   it('deletes a session from the sidebar and clears it when active', async () => {
     window.history.replaceState(null, '', '/dashboard?view=chat')
     installApi()

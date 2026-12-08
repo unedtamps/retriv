@@ -439,10 +439,11 @@ export function useAgentConversation(onUnauthorized: () => void, ownerId?: strin
   }
 
   const rememberToolContext = () => {
-    const context = toolContextOf(itemsRef.current)
+    const snapshot = itemsRef.current
+    const context = toolContextOf(snapshot)
     if (context === undefined) return
+    const id = sessionIdRef.current
     setHistory((current) => {
-      const id = sessionIdRef.current
       const existing = current.conversations.find((entry) => entry.id === id)
       return {
         ...current,
@@ -453,8 +454,8 @@ export function useAgentConversation(onUnauthorized: () => void, ownerId?: strin
           : [
               {
                 id,
-                title: titleOf(itemsRef.current),
-                items: itemsRef.current,
+                title: titleOf(snapshot),
+                items: snapshot,
                 updatedAt: new Date().toISOString(),
                 resumeContext: context,
               },
@@ -612,13 +613,14 @@ export function useAgentConversation(onUnauthorized: () => void, ownerId?: strin
     rememberToolContext()
     abortRef.current?.abort()
     commitTranscript(false)
+    setHistory((current) => (current.activeId === null ? current : { ...current, activeId: null }))
     epochRef.current += 1
     loadDraft()
     setDraft('')
   }
 
   const selectSession = (id: string) => {
-    if (id === history.activeId) return
+    if (id === history.activeId && id === sessionIdRef.current) return
     rememberToolContext()
     commitTranscript(false)
     epochRef.current += 1
