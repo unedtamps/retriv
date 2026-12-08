@@ -117,6 +117,7 @@ export function useAgentConversation(onUnauthorized: () => void, ownerId?: strin
   const [items, setItems] = useState<ChatItem[]>([])
   const [draft, setDraft] = useState('')
   const [busy, setBusy] = useState(false)
+  const [serverReady, setServerReady] = useState(false)
   const abortRef = useRef<AbortController | null>(null)
   const sessionIdRef = useRef<string>(crypto.randomUUID())
   const serverModeRef = useRef(false)
@@ -124,6 +125,8 @@ export function useAgentConversation(onUnauthorized: () => void, ownerId?: strin
   const activeRunIdRef = useRef<string | null>(null)
   const streamingRef = useRef(false)
   const epochRef = useRef(0)
+  const busyRef = useRef(busy)
+  busyRef.current = busy
   const itemsRef = useRef(items)
   itemsRef.current = items
   const onUnauthorizedRef = useRef(onUnauthorized)
@@ -301,9 +304,11 @@ export function useAgentConversation(onUnauthorized: () => void, ownerId?: strin
 
   const attachToRun = useCallback(
     async (runId: string, afterSeq: number, activityId: string) => {
+      const runEpoch = epochRef.current
       const controller = new AbortController()
       abortRef.current = controller
       activeRunIdRef.current = runId
+      busyRef.current = true
       setBusy(true)
       const { onEvent, settleStreaming } = buildEventHandler(activityId)
       try {
@@ -311,9 +316,13 @@ export function useAgentConversation(onUnauthorized: () => void, ownerId?: strin
           runId,
           afterSeq,
           signal: controller.signal,
-          onEvent,
+          onEvent: (event) => {
+            if (epochRef.current !== runEpoch) return
+            onEvent(event)
+          },
         })
       } catch (caught) {
+        if (epochRef.current !== runEpoch) return
         if (isUnauthorized(caught)) {
           onUnauthorized()
         } else if ((caught as Error).name !== 'AbortError') {
@@ -321,10 +330,12 @@ export function useAgentConversation(onUnauthorized: () => void, ownerId?: strin
           setItems((current) => [...current, { kind: 'error', text: detail }])
         }
       } finally {
-        settleStreaming()
         if (abortRef.current === controller) abortRef.current = null
         if (activeRunIdRef.current === runId) activeRunIdRef.current = null
-        setBusy(false)
+        if (epochRef.current === runEpoch) {
+          settleStreaming()
+          setBusy(false)
+        }
       }
     },
     [buildEventHandler, onUnauthorized],
@@ -397,6 +408,7 @@ export function useAgentConversation(onUnauthorized: () => void, ownerId?: strin
             conversations: merged,
           }
         })
+        setServerReady(true)
       })
       .catch((caught: unknown) => {
         if ((caught as Error).name === 'AbortError') return
@@ -433,6 +445,7 @@ export function useAgentConversation(onUnauthorized: () => void, ownerId?: strin
     sessionIdRef.current = crypto.randomUUID()
     activeRunIdRef.current = null
     streamingRef.current = false
+    busyRef.current = false
     itemsRef.current = []
     setItems([])
     setBusy(false)
@@ -473,6 +486,7 @@ export function useAgentConversation(onUnauthorized: () => void, ownerId?: strin
     activeRunIdRef.current = null
     epochRef.current += 1
     streamingRef.current = false
+    busyRef.current = false
     setBusy(false)
     if (active === null) {
       loadDraft()
@@ -480,13 +494,17 @@ export function useAgentConversation(onUnauthorized: () => void, ownerId?: strin
     }
     sessionIdRef.current = active.id
     setItems(active.items)
-    if (serverModeRef.current && serverSessionIdsRef.current.has(active.id)) {
-      const controller = new AbortController()
-      void hydrateServerSession(active.id, controller.signal)
-      return () => controller.abort()
-    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [history.activeId])
+
+  useEffect(() => {
+    if (!serverReady || history.activeId === null) return
+    if (!serverSessionIdsRef.current.has(history.activeId)) return
+    if (busyRef.current) return
+    const controller = new AbortController()
+    void hydrateServerSession(history.activeId, controller.signal)
+    return () => controller.abort()
+  }, [history.activeId, serverReady, hydrateServerSession])
 
   useEffect(() => {
     const timer = setTimeout(() => commitTranscript(true), 300)
@@ -504,6 +522,7 @@ export function useAgentConversation(onUnauthorized: () => void, ownerId?: strin
     const message = draft.trim()
     if (message === '' || busy) return
     setDraft('')
+    busyRef.current = true
     setBusy(true)
     const withQuestion: ChatItem[] = [...items, { kind: 'user', text: message }]
     const activityId = crypto.randomUUID()
@@ -511,10 +530,12 @@ export function useAgentConversation(onUnauthorized: () => void, ownerId?: strin
     setItems([...withQuestion, activity])
 
     if (serverModeRef.current) {
+      const sendEpoch = epochRef.current
       try {
         let targetSessionId = sessionIdRef.current
         if (!serverSessionIdsRef.current.has(targetSessionId)) {
           const created = await api.createAgentSession()
+          if (epochRef.current !== sendEpoch) return
           targetSessionId = created.id
           sessionIdRef.current = created.id
           serverSessionIdsRef.current.add(created.id)
@@ -544,9 +565,11 @@ export function useAgentConversation(onUnauthorized: () => void, ownerId?: strin
         }
 
         const started = await api.startAgentMessage(targetSessionId, message)
+        if (epochRef.current !== sendEpoch) return
         await attachToRun(started.run.id, 0, activityId)
         return
       } catch (caught) {
+        if (epochRef.current !== sendEpoch) return
         if (isUnauthorized(caught)) {
           onUnauthorized()
         } else if ((caught as Error).name !== 'AbortError') {

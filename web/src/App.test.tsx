@@ -1545,6 +1545,87 @@ describe('dashboard application', () => {
     expect(prevButton).toHaveAttribute('aria-current', 'page')
   })
 
+  it('reloads a server-backed session when clicked after New chat', async () => {
+    window.history.replaceState(null, '', '/dashboard?view=chat')
+    writeSessionToken('member-token')
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: query === '(min-width: 1024px)',
+      media: query,
+      onchange: null,
+      addListener: () => undefined,
+      removeListener: () => undefined,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+      dispatchEvent: () => false,
+    }))
+    const baseFetch = installApi()
+    const now = '2026-12-08T10:00:00Z'
+    let getSessionCalls = 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        if (url.startsWith('/v1/agent/sessions?')) {
+          return json({
+            items: [
+              {
+                id: 'server-sess-1',
+                title: 'Server stored thread',
+                created_at: now,
+                updated_at: now,
+                has_active_run: false,
+              },
+            ],
+            total: 1,
+          })
+        }
+        if (url === '/v1/agent/sessions/server-sess-1' && (!init?.method || init.method === 'GET')) {
+          getSessionCalls += 1
+          return json({
+            id: 'server-sess-1',
+            title: 'Server stored thread',
+            created_at: now,
+            updated_at: now,
+            active_run: null,
+            messages: [
+              { id: 'm1', role: 'user', content: 'What was Q4 revenue?', created_at: now },
+              {
+                id: 'm2',
+                role: 'assistant',
+                content: 'Q4 revenue reached $42.5M.',
+                created_at: now,
+                sources: [],
+                tool_calls: [],
+                visuals: [],
+              },
+            ],
+          })
+        }
+        return baseFetch(input, init)
+      }),
+    )
+
+    const user = userEvent.setup()
+    render(<App />)
+
+    const sidebar = await screen.findByRole('list', { name: 'Chat sessions' })
+    const sessionBtn = within(sidebar).getByRole('button', { name: 'Server stored thread' })
+
+    await user.click(sessionBtn)
+    expect(await screen.findByText('Q4 revenue reached $42.5M.')).toBeInTheDocument()
+    expect(sessionBtn).toHaveAttribute('aria-current', 'page')
+
+    await user.click(screen.getByRole('button', { name: 'New chat' }))
+    expect(await screen.findByText('Ask this workspace')).toBeInTheDocument()
+    expect(screen.queryByText('Q4 revenue reached $42.5M.')).not.toBeInTheDocument()
+    expect(sessionBtn).not.toHaveAttribute('aria-current', 'page')
+
+    await user.click(sessionBtn)
+    expect(await screen.findByText('Q4 revenue reached $42.5M.')).toBeInTheDocument()
+    expect(sessionBtn).toHaveAttribute('aria-current', 'page')
+    expect(getSessionCalls).toBeGreaterThanOrEqual(2)
+  })
+
   it('deletes a session from the sidebar and clears it when active', async () => {
     window.history.replaceState(null, '', '/dashboard?view=chat')
     installApi()
