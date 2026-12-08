@@ -1,11 +1,3 @@
-"""Reading a document in order, as opposed to searching it.
-
-These drive ``DocumentNavigator`` over the real ORM models on an in-memory
-SQLite, the same database ``tests/conftest.py`` builds. Hand-written table
-definitions would drift from the models the navigator actually queries, so the
-schema under test is the shipping one.
-"""
-
 import hashlib
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -75,11 +67,6 @@ async def seed(
     corrupt_text_at: int | None = None,
     section_paths: Sequence[Sequence[str]] | None = None,
 ) -> Seeded:
-    """A document with ``count`` chunks in reading order, indexed by default.
-
-    Insert order follows the foreign keys: the document before its run, chunks
-    before the embedding rows keyed by chunk id.
-    """
     workspace_id = uuid4()
     document_id = uuid4()
     async with factory() as session:
@@ -173,7 +160,6 @@ class Env:
     engine: AsyncEngine
 
     async def read(self, **kwargs: Any) -> Any:
-        """Read with the seeded document's own scope, unless one is given."""
         options: dict[str, Any] = {
             "document_id": self.seeded.document_id,
             "workspace_ids": [self.seeded.workspace_id],
@@ -222,7 +208,6 @@ async def test_a_truncated_window_reports_where_to_resume() -> None:
 
 
 async def test_the_token_budget_bounds_the_window_not_the_count() -> None:
-    """Chunk sizes vary far more than the count, so tokens are the right unit."""
     settings = make_settings().model_copy(update={"navigation_token_budget": 100})
     env = await seeded_navigator(settings, count=20, tokens=30)
 
@@ -234,7 +219,6 @@ async def test_the_token_budget_bounds_the_window_not_the_count() -> None:
 
 
 async def test_a_window_always_advances_even_over_budget() -> None:
-    """Trimming the only chunk would return nothing, and the caller would loop."""
     settings = make_settings().model_copy(update={"navigation_token_budget": 500})
     env = await seeded_navigator(settings, count=4, tokens=900)
 
@@ -260,7 +244,6 @@ async def test_a_deleted_document_is_not_readable() -> None:
 
 
 async def test_a_csv_is_refused_with_the_tool_that_can_read_it() -> None:
-    """CSV rows are not chunks, so the failure has to name query_rows."""
     env = await seeded_navigator(make_settings(), media_type="text/csv", filename="ledger.csv")
 
     with pytest.raises(DocumentNotNavigable, match="query_rows"):
@@ -268,7 +251,6 @@ async def test_a_csv_is_refused_with_the_tool_that_can_read_it() -> None:
 
 
 async def test_an_unindexed_embedding_is_not_returned_as_text() -> None:
-    """Rows here carry no vector match, so the embedding ledger is the only guard."""
     env = await seeded_navigator(make_settings(), count=4, indexed=False)
 
     window = await env.read()
@@ -277,7 +259,6 @@ async def test_an_unindexed_embedding_is_not_returned_as_text() -> None:
 
 
 async def test_a_chunk_whose_text_was_edited_is_refused() -> None:
-    """The ledger can agree with a stored hash that no longer describes the text."""
     env = await seeded_navigator(make_settings(), count=4, corrupt_text_at=1)
 
     with pytest.raises(DocumentNotFound):
@@ -285,7 +266,6 @@ async def test_a_chunk_whose_text_was_edited_is_refused() -> None:
 
 
 async def test_a_stale_embedding_hash_filters_the_chunk_out() -> None:
-    """A ledger that disagrees with the chunk is not an error, it is just not current."""
     env = await seeded_navigator(make_settings(), count=4, mismatched_embedding_hash_at=1)
 
     window = await env.read()
@@ -294,7 +274,6 @@ async def test_a_stale_embedding_hash_filters_the_chunk_out() -> None:
 
 
 async def test_a_superseded_run_is_not_read() -> None:
-    """Chunks from a run the document no longer points at are not its text."""
     env = await seeded_navigator(make_settings(), count=4)
     async with env.factory() as session:
         document = await session.get(Document, env.seeded.document_id)
@@ -324,7 +303,6 @@ async def test_a_duplicated_scope_is_refused() -> None:
 
 
 async def test_a_window_preserves_heading_flags_and_section_paths() -> None:
-    """The flags are what tell a reader that a chunk is a title, not text."""
     env = await seeded_navigator(make_settings(), count=6)
 
     window = await env.read()
@@ -379,7 +357,6 @@ async def test_an_outline_lists_sections_with_their_first_ordinal_and_page() -> 
 
 
 async def test_an_outline_says_when_a_document_has_no_headings() -> None:
-    """A headingless document is not an error; it is a document read in order."""
     env = await seeded_navigator(make_settings(), count=3, section_paths=[[], [], []])
 
     outline = await env.navigator.outline(

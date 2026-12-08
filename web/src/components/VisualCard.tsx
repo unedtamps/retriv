@@ -843,7 +843,6 @@ function InteractiveSvgChart({
     )
   }
 
-  // Vertical bar, stacked_bar, line, area
   const nCats = labels.length
   const nSer = Math.max(1, visibleSeries.length)
   const rotateX = nCats > 7 || labels.some((l) => l.length > 11)

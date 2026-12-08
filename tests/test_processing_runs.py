@@ -139,7 +139,6 @@ async def test_a_viewer_sees_only_their_own_workspace(
     db_session_factory: async_sessionmaker[AsyncSession],
     entities: SeededEntities,
 ) -> None:
-    """Bob is a viewer of legal only, so finance runs are not his to see."""
     await seed_run(
         db_session_factory,
         workspace_id=entities.legal.id,
@@ -158,9 +157,7 @@ async def test_a_viewer_sees_only_their_own_workspace(
 
     assert response.status_code == 200
     assert response.json()["total"] == 1
-    assert [item["workspace_id"] for item in response.json()["items"]] == [
-        str(entities.legal.id)
-    ]
+    assert [item["workspace_id"] for item in response.json()["items"]] == [str(entities.legal.id)]
 
 
 async def test_a_run_outside_the_callers_scope_is_never_returned(
@@ -168,8 +165,6 @@ async def test_a_run_outside_the_callers_scope_is_never_returned(
     db_session_factory: async_sessionmaker[AsyncSession],
     entities: SeededEntities,
 ) -> None:
-    """The filter is in the query, so there is no window where a
-    cross-workspace row is fetched and only then rejected."""
     await seed_run(
         db_session_factory,
         workspace_id=entities.finance.id,
@@ -222,8 +217,6 @@ async def test_queued_runs_are_reported_as_in_flight(
     auth_headers: dict[str, str],
     entities: SeededEntities,
 ) -> None:
-    """A run is visible as in-flight from the moment it is enqueued, which
-    is what lets the UI show progress straight after a 202."""
     await seed_run(
         db_session_factory,
         workspace_id=entities.finance.id,

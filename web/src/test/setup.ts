@@ -15,11 +15,6 @@ if (!HTMLDialogElement.prototype.close) {
   }
 }
 
-/**
- * jsdom ships no matchMedia, and both the theme hook and the desktop-width
- * hook ask for it. This stub answers "light" and "wide" by default; a test
- * that cares overrides it with vi.stubGlobal.
- */
 if (typeof window.matchMedia !== 'function') {
   window.matchMedia = ((query: string) => ({
     matches: false,

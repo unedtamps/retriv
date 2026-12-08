@@ -26,17 +26,7 @@ async def list_processing_activity(
     session: Annotated[AsyncSession, Depends(get_session)],
     today: bool = False,
 ) -> ProcessingActivityResponse:
-    """The caller's runs, across every readable workspace.
-
-    The default feed is the in-flight set: a run belongs to it while it is
-    non-terminal, which is exactly when its document is not yet ready -- the
-    bell and the pipeline view live on this. The `today` scope widens to
-    every run started since midnight UTC, terminal ones included, which is
-    what a day's activity register needs. The scope is derived from the
-    caller's own memberships, so there is no upstream service to trust and
-    no revalidation of its answer: the filter and the returned rows are
-    built from the same set.
-    """
+    """The caller's runs, across every readable workspace."""
     workspace_ids = await readable_workspace_ids(session, current_user.id)
     if not workspace_ids:
         return ProcessingActivityResponse(items=[], total=0)
@@ -44,9 +34,7 @@ async def list_processing_activity(
     link_workspace, link_filename = _link_columns(workspace_ids)
     filters: list[Any] = [link_workspace.is_not(None)]
     if today:
-        day_start = datetime.now(UTC).replace(
-            hour=0, minute=0, second=0, microsecond=0
-        )
+        day_start = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
         filters.append(ProcessingRun.created_at >= day_start)
     else:
         filters.append(ProcessingRun.status.in_(NON_TERMINAL_RUN_STATUSES))
@@ -64,12 +52,6 @@ async def list_processing_activity(
 
 
 def _link_columns(workspace_ids: list[UUID]) -> tuple[Any, Any]:
-    """One deterministic workspace link per document, for run labels.
-
-    A canonical document may be linked to several of the caller's
-    workspaces. The run is still one row; picking the lowest workspace id
-    keeps the label stable without duplicating the run in the feed.
-    """
     workspace = (
         select(DocumentWorkspace.workspace_id)
         .where(

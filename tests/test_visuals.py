@@ -1,16 +1,7 @@
-"""Unit and end-to-end tests for the declarative visuals pipeline.
-
-Covers:
-- Pydantic spec validation across all 10 visual kinds and error guardrails.
-- Pure-Python SVG builder + PyMuPDF PNG rasterizer (including XML escaping).
-- Agent harness ``create_visual`` tool streaming ``visual`` events and
-  persisting ``visuals`` onto ``AgentMessage`` across session reloads.
-"""
-
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from httpx import AsyncClient
@@ -21,8 +12,11 @@ from app.agents.harness import run_agent
 from app.agents.runner import AgentRunManager
 from app.agents.toolkit import AgentToolKit
 from app.core.config import Settings
+from app.infrastructure.storage import ArtifactStorage, ObjectStorage
 from app.mcp.auth import McpPrincipal
 from app.mcp.runtime import McpRuntime
+from app.retrieval.navigation import DocumentNavigator
+from app.retrieval.sql import CatalogueReader
 from app.visuals import (
     VisualValidationError,
     render_visual_png,
@@ -277,11 +271,11 @@ def _test_runtime(
         settings=settings,
         session_factory=db_session_factory,
         retriever=retriever,
-        navigator=None,  # type: ignore[arg-type]
+        navigator=cast(DocumentNavigator, None),
         row_query=None,
-        catalogue_reader=None,  # type: ignore[arg-type]
-        storage=None,  # type: ignore[arg-type]
-        artifact_storage=None,  # type: ignore[arg-type]
+        catalogue_reader=cast(CatalogueReader, None),
+        storage=cast(ObjectStorage, None),
+        artifact_storage=cast(ArtifactStorage, None),
     )
 
 
@@ -331,7 +325,7 @@ async def test_agent_harness_streams_visual_event_and_cleans_citations(
     events = [
         event
         async for event in run_agent(
-            provider=provider,  # type: ignore[arg-type]
+            provider=provider,
             kit=kit,
             history=[],
             message="Plot quarterly revenue from the Q4 report.",
@@ -398,7 +392,7 @@ async def test_agent_harness_recovers_when_create_visual_args_are_invalid(
     events = [
         event
         async for event in run_agent(
-            provider=provider,  # type: ignore[arg-type]
+            provider=provider,
             kit=kit,
             history=[],
             message="Make a bar chart",
@@ -457,7 +451,7 @@ async def test_persistent_agent_session_stores_and_reloads_visuals(
     )
     app.state.agent_runs = AgentRunManager(
         db_session_factory,
-        provider_factory=lambda _cfg, _sid: fake_provider,  # type: ignore[arg-type,return-value]
+        provider_factory=lambda _cfg, _sid: fake_provider,
     )
 
     headers = await _login(client, entities.user.username, OWNER_PASSWORD)

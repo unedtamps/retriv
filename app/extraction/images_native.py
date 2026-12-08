@@ -1,36 +1,3 @@
-"""Lifting pictures out of the source, without a layout model.
-
-A raster picture embedded in a PDF is found by where it sits and how large
-it is. Two things are deliberately not pictures: a region covering almost
-the whole page -- that is a scanned page, whose words the OCR path reads --
-and a region too small to describe. A letterhead logo repeated on every
-page of a scan never reaches the vision model as forty-five separate
-"pictures"; the full-page image it lives in is excluded, and its page is
-handed over once as a whole for the model to judge whether anything worth
-describing is on it.
-
-A third kind of picture exists and leaves no raster behind: a chart drawn as
-vector line-art. A 10-K's stock-performance graph is paths and rules, not an
-image, so nothing in the source marks it as a picture and ``get_image_info``
-cannot see it. Its axis labels are real text and survive regardless, but the
-shape of the curve -- which series leads, when one crosses another, how
-steep the rise is -- lives only in the geometry, and a reader without the
-picture cannot state it.
-
-Those are found by clustering the page's line-art and keeping the clusters
-that look like a chart. The test is shaped by measurement rather than
-intuition: clustering alone returns a table's rules as readily as a chart's
-curves, and on a 1,824-page corpus the unfiltered result was almost entirely
-table grids and text boxes. What separates them is that a trend line is
-neither horizontal nor vertical, a series is often dashed, and a chart's
-interior holds far less text than a table's cells do. Scored on those three
-signals, the same corpus yielded 17 clusters of which 15 were data charts.
-
-The trade deliberately favours precision. A chart missed here is missed
-silently -- its numbers may still be in a table or in the surrounding prose
--- whereas a table admitted costs one vision call and one misleading line.
-"""
-
 import hashlib
 import logging
 import re
@@ -46,12 +13,6 @@ logger = logging.getLogger(__name__)
 
 _FULL_PAGE_AREA_RATIO = 0.8
 _SCAN_FIGURE_SCALE = OCR_DPI / 72.0
-"""The scale a scanned page's figure is cropped at.
-
-It is the resolution OCR read the page at, so the crop carries the same
-pixels the reader saw: a chart's axis labels were legible enough to
-recognise, and they stay legible enough to describe.
-"""
 
 _CHART_MIN_WIDTH = 100.0
 _CHART_MIN_HEIGHT = 70.0
@@ -60,6 +21,9 @@ _CHART_MAX_AREA_RATIO = 0.85
 _CHART_MIN_SCORE = 6
 _CHART_TEXT_DENSITY_CEILING = 2.0
 _CHART_SPARSE_TEXT_DENSITY = 1.0
+_CHART_DENSITY_BONUS = 2
+_CHART_SPARSE_DENSITY_BONUS = 1
+_CHART_MAX_TEXT_SCORE = _CHART_DENSITY_BONUS + _CHART_SPARSE_DENSITY_BONUS
 _CHART_BAR_BONUS = 3
 _CHART_MIN_BARS = 5
 
@@ -76,7 +40,6 @@ def crop_scan_figure_from_bgr(
     *,
     max_image_bytes: int,
 ) -> tuple[bytes, int, int] | None:
-    """Crop a detected figure directly from the already-rendered 200-DPI BGR page."""
     if not hasattr(bgr, "shape") or getattr(bgr, "ndim", 0) < 2:
         return None
     img_height, img_width = int(bgr.shape[0]), int(bgr.shape[1])
@@ -238,9 +201,7 @@ def collect_pdf_images(
                     caption=_page_caption(page.markdown),
                     width=width,
                     height=height,
-                    bbox=_normalized_page_bbox(
-                        pdf, page.page_no, info["bbox"]
-                    ),
+                    bbox=_normalized_page_bbox(pdf, page.page_no, info["bbox"]),
                 )
             )
             refs.append(ref)
@@ -349,14 +310,6 @@ class _PreparedDrawing:
 
 
 def _chart_regions(pdf: pymupdf.Document, page_no: int) -> list[pymupdf.Rect]:
-    """The regions on one page that score as charts, in reading order.
-
-    Background fills are dropped before clustering. A page painted with a
-    full-bleed colour -- the prospectuses on the corpus are -- has hundreds of
-    page-sized rectangles that merge into one cluster covering everything, and
-    that cluster is then discarded for its size; without this the whole page
-    is invisible to the search below.
-    """
     page = pdf[page_no - 1]
     page_area = page.rect.width * page.rect.height
     if not page_area:
@@ -393,14 +346,7 @@ def _chart_regions(pdf: pymupdf.Document, page_no: int) -> list[pymupdf.Rect]:
         )
     if not drawings:
         return []
-    # Without at least one geometry signal (diagonals, dashes, or bars), the
-    # maximum non-geometry score is 5 (text density +3, drawings +1, area +1),
-    # which cannot reach _CHART_MIN_SCORE (6) -- skip expensive clustering.
-    if (
-        total_diagonals < 2
-        and total_dashed == 0
-        and total_filled < _CHART_MIN_BARS
-    ):
+    if total_diagonals < 2 and total_dashed == 0 and total_filled < _CHART_MIN_BARS:
         return []
     try:
         clusters = page.cluster_drawings(drawings=drawings)
@@ -432,7 +378,6 @@ def _chart_score(
     drawing_count: int,
     page_area: float,
 ) -> int:
-    """How much a cluster looks like a chart rather than a table or a text box."""
     score = 0
     diagonals = 0
     dashed = 0
@@ -463,9 +408,7 @@ def _chart_score(
     if clip.get_area() / max(page_area, 1.0) >= 0.05:
         score += 1
 
-    # Max remaining points from text density is 3; skip clipped text extraction
-    # if the cluster already cannot reach _CHART_MIN_SCORE.
-    if score + 3 < _CHART_MIN_SCORE:
+    if score + _CHART_MAX_TEXT_SCORE < _CHART_MIN_SCORE:
         return score
 
     text = page.get_text("dict", clip=clip)
@@ -477,21 +420,13 @@ def _chart_score(
     )
     density = characters / max(clip.get_area() / 1000, 1)
     if density < _CHART_TEXT_DENSITY_CEILING:
-        score += 2
+        score += _CHART_DENSITY_BONUS
     if density < _CHART_SPARSE_TEXT_DENSITY:
-        score += 1
+        score += _CHART_SPARSE_DENSITY_BONUS
     return score
 
 
 def _bars(filled: list[pymupdf.Rect]) -> int:
-    """The longest run of filled rectangles that share a width and differ in height.
-
-    A bar chart's bars are all one width and all different heights. A table's
-    cells share their width too -- they share their height as well, which is
-    what this excludes. Zebra striping is the remaining risk: a shaded table
-    whose rows alternate both width and height can pass, which is why the
-    score this feeds is one signal and not a decision on its own.
-    """
     best = 0
     for width in {round(rect.width) for rect in filled}:
         same = [rect for rect in filled if abs(rect.width - width) <= 2]
@@ -548,9 +483,6 @@ def _render_region(
     )
     if clipped.is_empty or clipped.width <= 0 or clipped.height <= 0:
         return None
-    # A crop that lands over the byte cap is re-rendered smaller rather than
-    # dropped: the same figure at a lower scale carries everything a model
-    # reads, and dropping it would leave no picture, no marker and no row.
     effective = scale
     while True:
         pixmap = page.get_pixmap(
@@ -565,7 +497,6 @@ def _render_region(
 
 
 def _page_caption(markdown: str) -> str:
-    """The nearest thing on the page that reads like a picture caption."""
     for line in markdown.splitlines():
         match = _CAPTION_PATTERN.match(line.strip())
         if match:

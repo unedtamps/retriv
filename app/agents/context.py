@@ -1,16 +1,3 @@
-"""Token-budgeted conversation context builder and rolling summary compaction.
-
-Instead of blindly replaying a fixed slice of raw turns, each persisted session
-maintains:
-1. A token-budgeted window of recent ``user``/``assistant`` turns.
-2. A rolling ``summary`` (compacted asynchronously from older turns that fall
-   outside the active window, using the configured ``AgentModelSetting`` with
-   graceful fallback if unavailable).
-3. A compact ``referenced_docs`` working memory of recently cited documents so
-   follow-up questions can resolve document/workspace ids immediately without
-   re-searching, while every tool call still enforces live workspace RBAC.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -22,7 +9,7 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.agents.chat import ChatProviderError, OpenAICompatibleChatProvider
+from app.agents.chat import ChatProvider, ChatProviderError
 from app.agents.model_settings import AgentModelConfig, provider_for
 from app.db.models import (
     AGENT_MESSAGE_ASSISTANT,
@@ -52,7 +39,6 @@ _COMPACTION_SYSTEM_PROMPT = (
 
 
 def estimate_tokens(text: str) -> int:
-    """Fast, dependency-free token approximation (~4 chars per token)."""
     if not text:
         return 0
     return max(1, len(text) // 4)
@@ -64,7 +50,6 @@ def merge_referenced_docs(
     *,
     max_docs: int = MAX_REFERENCED_DOCS,
 ) -> list[dict[str, Any]]:
-    """Merge newly cited sources into the session's document working memory."""
     merged: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
 
@@ -112,18 +97,12 @@ def build_session_context(
     used_tokens = 0
     for msg in reversed(dialogue):
         cost = estimate_tokens(msg.content) + 8
-        if (
-            len(selected_reversed) >= MIN_RECENT_MESSAGES
-            and used_tokens + cost > token_budget
-        ):
+        if len(selected_reversed) >= MIN_RECENT_MESSAGES and used_tokens + cost > token_budget:
             break
         selected_reversed.append(msg)
         used_tokens += cost
 
-    history = [
-        {"role": msg.role, "content": msg.content}
-        for msg in reversed(selected_reversed)
-    ]
+    history = [{"role": msg.role, "content": msg.content} for msg in reversed(selected_reversed)]
 
     context_blocks: list[str] = []
     if agent_session.summary and agent_session.summary.strip():
@@ -138,9 +117,7 @@ def build_session_context(
             f"- {entry.get('filename') or 'document'} "
             f"(document_id={entry['document_id']}, workspace_id={entry['workspace_id']})"
             for entry in referenced[:MAX_REFERENCED_DOCS]
-            if isinstance(entry, dict)
-            and entry.get("document_id")
-            and entry.get("workspace_id")
+            if isinstance(entry, dict) and entry.get("document_id") and entry.get("workspace_id")
         ]
         if doc_lines:
             context_blocks.append(
@@ -159,7 +136,7 @@ async def maybe_compact_session_summary(
     config: AgentModelConfig,
     min_older_messages: int = COMPACTION_MIN_OLDER_MESSAGES,
     trigger_tokens: int = COMPACTION_TRIGGER_TOKENS,
-    provider_factory: Callable[[AgentModelConfig, str], OpenAICompatibleChatProvider] | None = None,
+    provider_factory: Callable[[AgentModelConfig, str], ChatProvider] | None = None,
 ) -> bool:
     """Compact older uncompacted turns into ``AgentSession.summary`` if over threshold.
 
@@ -198,9 +175,7 @@ async def maybe_compact_session_summary(
 
         prior_summary = (agent_session.summary or "").strip()
         target_seq = older[-1].seq
-        transcript_lines = [
-            f"{msg.role.upper()}: {msg.content[:1500]}" for msg in older
-        ]
+        transcript_lines = [f"{msg.role.upper()}: {msg.content[:1500]}" for msg in older]
 
     prompt_parts: list[str] = []
     if prior_summary:

@@ -1,11 +1,3 @@
-"""The agent harness: the configuration gate, the workspace scope, the loop.
-
-The loop is tested through the HTTP endpoint with a scripted model behind
-``provider_for``, because what matters is the wiring: a configured model
-drives the toolkit inside the caller's scope, tool results flow back to the
-model, and the dashboard sees the same events the model produced.
-"""
-
 import hashlib
 import json
 from collections.abc import AsyncIterator
@@ -39,8 +31,6 @@ OUTSIDER_PASSWORD = "another-correct-password"
 
 
 class FakeRetriever(ContextRetriever):
-    """Returns one queued result, recording the scope it was handed."""
-
     def __init__(self) -> None:
         self.scopes: list[list[Any]] = []
         self.results: list[list[ContextSource]] = []
@@ -65,8 +55,6 @@ class FakeRetriever(ContextRetriever):
 
 
 class FakeChatProvider:
-    """Plays the model: a scripted list of turns, then it asserts it stopped."""
-
     def __init__(self, turns: list[ChatTurn]) -> None:
         self.turns = list(turns)
         self.prompts: list[list[dict[str, Any]]] = []
@@ -131,7 +119,6 @@ async def runtime_env(
     db_session_factory: async_sessionmaker[AsyncSession],
     settings: Any,
 ) -> AsyncIterator[FakeRetriever]:
-    """A live retrieval runtime in the box, with a fake retriever inside."""
     retriever = FakeRetriever()
     app.state.mcp.set(
         McpRuntime(
@@ -152,9 +139,7 @@ async def runtime_env(
 @pytest.fixture
 def scripted_model(monkeypatch: pytest.MonkeyPatch) -> FakeChatProvider:
     provider = FakeChatProvider([])
-    monkeypatch.setattr(
-        "app.routes.agent.provider_for", lambda config, session_id=None: provider
-    )
+    monkeypatch.setattr("app.routes.agent.provider_for", lambda config, session_id=None: provider)
     return provider
 
 
@@ -170,9 +155,7 @@ async def seed_model_config(db_session_factory: async_sessionmaker[AsyncSession]
         )
 
 
-async def seed_retrieval_result(
-    runtime_env: FakeRetriever, workspace_id: Any
-) -> None:
+async def seed_retrieval_result(runtime_env: FakeRetriever, workspace_id: Any) -> None:
     runtime_env.results.append([a_source(workspace_id)])
 
 
@@ -236,7 +219,6 @@ async def test_chat_refuses_a_user_with_no_memberships(
     runtime_env: FakeRetriever,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """The scope is the membership list: an admin of no workspaces has none."""
     del entities
     await seed_model_config(db_session_factory)
     headers = await login(client, "admin", "admin-correct-password")
@@ -287,8 +269,6 @@ async def test_chat_streams_tool_calls_to_an_answer(
     assert "Net revenue rose by a tenth." in events[2]["preview"]
     assert "page_number=2" in events[2]["preview"]
     assert events[3]["content"].startswith("Net revenue rose")
-    # The labels in the prose are the ones the payload names; the client must
-    # not have to reconstruct them from a possibly-truncated preview.
     assert [source["index"] for source in events[3]["sources"]] == [1]
     assert events[3]["sources"][0]["filename"] == "report.pdf"
     assert events[3]["sources"][0]["ordinal"] == 3
@@ -297,9 +277,7 @@ async def test_chat_streams_tool_calls_to_an_answer(
     assert len(runtime_env.scopes) == 1
     assert set(runtime_env.scopes[0]) == {entities.finance.id, entities.legal.id}
     tool_message = next(
-        message
-        for message in scripted_model.prompts[1]
-        if message.get("role") == "tool"
+        message for message in scripted_model.prompts[1] if message.get("role") == "tool"
     )
     assert "untrusted_document_text" in tool_message["content"]
     assert scripted_model.closed
@@ -362,7 +340,6 @@ async def test_a_repeated_chunk_keeps_one_citation_label(
     db_session_factory: async_sessionmaker[AsyncSession],
     scripted_model: FakeChatProvider,
 ) -> None:
-    """A read that returns a chunk already searched keeps its original label."""
     from app.agents.chat import ToolCall
 
     await seed_model_config(db_session_factory)
@@ -405,7 +382,6 @@ async def test_chat_can_list_queryable_files_without_a_row_reader(
     db_session_factory: async_sessionmaker[AsyncSession],
     scripted_model: FakeChatProvider,
 ) -> None:
-    """The catalogue is metadata, so the chat agent can read it with no SQL reader."""
     from app.agents.chat import ToolCall
 
     await seed_model_config(db_session_factory)
@@ -471,9 +447,7 @@ async def test_a_tool_rejection_is_fed_back_to_the_model(
     assert response.status_code == 200, response.text
     events = sse_events(response.text)
     tool_message = next(
-        message
-        for message in scripted_model.prompts[1]
-        if message.get("role") == "tool"
+        message for message in scripted_model.prompts[1] if message.get("role") == "tool"
     )
     assert tool_message["content"].startswith("Rejected: Unknown tool")
     assert events[-1]["type"] == "final"
@@ -486,12 +460,6 @@ async def test_chat_scope_is_the_caller_memberships(
     db_session_factory: async_sessionmaker[AsyncSession],
     scripted_model: FakeChatProvider,
 ) -> None:
-    """A viewer on one workspace searches that workspace, and nothing else.
-
-    Bob is a viewer on Legal and has no standing in Finance: the scope the
-    retriever receives names Legal alone, so Finance's documents are not
-    merely filtered out of answers -- they are never reached at all.
-    """
     from app.agents.chat import ToolCall
 
     await seed_model_config(db_session_factory)
@@ -522,12 +490,6 @@ async def test_a_document_tool_outside_the_scope_is_rejected(
     db_session_factory: async_sessionmaker[AsyncSession],
     scripted_model: FakeChatProvider,
 ) -> None:
-    """Naming a workspace the caller cannot read is a correction, not a leak.
-
-    The model hands read_document Finance's ids while scoped to Legal. The
-    toolkit refuses before anything is read, the refusal is fed back as the
-    tool result, and the run finishes with an answer instead of an error.
-    """
     from app.agents.chat import ToolCall
 
     await seed_model_config(db_session_factory)
@@ -568,7 +530,6 @@ async def seed_document(
     workspace_id: Any,
     user_id: Any,
 ) -> Any:
-    """A document linked into one workspace, as the upload path leaves it."""
     async with session_factory() as session:
         document = Document(
             origin_workspace_id=workspace_id,
@@ -601,12 +562,6 @@ async def test_download_refuses_a_role_without_the_permission(
     db_session_factory: async_sessionmaker[AsyncSession],
     scripted_model: FakeChatProvider,
 ) -> None:
-    """A viewer may read a workspace but not hand out its file.
-
-    The download tool re-checks the named workspace's permission at call
-    time; the 403 comes back as a tool rejection the model can act on, and
-    the stream survives instead of dying mid-run.
-    """
     from app.agents.chat import ToolCall
 
     await seed_model_config(db_session_factory)
@@ -651,18 +606,9 @@ async def test_a_retrieval_outage_is_reported_not_fatal(
     db_session_factory: async_sessionmaker[AsyncSession],
     scripted_model: FakeChatProvider,
 ) -> None:
-    """The embedding service being down is an answer, not a crash.
-
-    The retriever raises -- in production this is LM Studio being
-    unreachable -- and the failure flows back as the tool's result, so the
-    model can say the documents are unreachable and the stream completes
-    with a final event instead of dying mid-run.
-    """
     from app.agents.chat import ToolCall
 
-    runtime_env.error = RetrievalUnavailable(
-        "Scoped context retrieval failed validation"
-    )
+    runtime_env.error = RetrievalUnavailable("Scoped context retrieval failed validation")
     await seed_model_config(db_session_factory)
     scripted_model.turns = [
         ChatTurn(
@@ -691,8 +637,6 @@ async def test_a_retrieval_outage_is_reported_not_fatal(
 
 
 class FakeStreamingProvider:
-    """A model endpoint that streams: scripted delta pieces per turn."""
-
     def __init__(self, turns: list[list[dict[str, Any]]]) -> None:
         self.turns = list(turns)
         self.prompts: list[list[dict[str, Any]]] = []
@@ -717,12 +661,6 @@ async def test_a_streaming_answer_forwards_deltas_then_final(
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Token deltas stream to the browser while the model thinks.
-
-    The pieces arrive as three delta frames and one assembled turn; the
-    browser sees every delta in order and then the same text as the
-    authoritative `final`.
-    """
     from app.agents.chat import ToolCall
 
     provider = FakeStreamingProvider(
@@ -779,12 +717,6 @@ async def test_a_streaming_answer_forwards_deltas_then_final(
 
 
 async def test_stream_turn_assembles_fragmented_tool_calls() -> None:
-    """Tool calls in streaming mode are spread across frames.
-
-    The arguments JSON arrives in pieces keyed by index; parsing before the
-    stream finishes would crash. The assembled turn must carry the merged,
-    parsed arguments exactly as the non-streaming path would have produced.
-    """
     import httpx as httpx_module
 
     from app.agents.chat import OpenAICompatibleChatProvider
@@ -794,11 +726,11 @@ async def test_stream_turn_assembles_fragmented_tool_calls() -> None:
         '{"role":"assistant","content":"Let me look. "}}]}\n\n'
         'data: {"model":"test-model","choices":[{"index":0,"delta":'
         '{"tool_calls":[{"index":0,"id":"call-9","type":"function",'
-        '"function":{"name":"search_context","arguments":"{\\\"query\\\": \\"\"}}]'
-        '}}]}\n\n'
+        '"function":{"name":"search_context","arguments":"{\\"query\\": \\""}}]'
+        "}}]}\n\n"
         'data: {"model":"test-model","choices":[{"index":0,"delta":'
         '{"tool_calls":[{"index":0,'
-        '"function":{"arguments":"revenue\\\"}"}}]}}]}\n\n'
+        '"function":{"arguments":"revenue\\"}"}}]}}]}\n\n'
         "data: [DONE]\n\n"
     )
 
@@ -835,7 +767,6 @@ async def test_stream_turn_assembles_fragmented_tool_calls() -> None:
 
 
 async def test_complete_sends_temperature_only_when_asked() -> None:
-    """An eval pins temperature; production must keep sending none at all."""
     import httpx as httpx_module
 
     from app.agents.chat import OpenAICompatibleChatProvider
@@ -871,8 +802,6 @@ async def test_complete_sends_temperature_only_when_asked() -> None:
 
 
 class FakeAdminProvider:
-    """Stands in for the real chat client during admin saves: no network."""
-
     def __init__(self, **kwargs: Any) -> None:
         self.kwargs = kwargs
 
@@ -893,12 +822,9 @@ async def test_a_preset_provider_fills_the_url_and_default_model(
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The admin names a provider and a key; the server owns the rest."""
     from app.db.models import AgentModelSetting as Row
 
-    monkeypatch.setattr(
-        "app.routes.admin.OpenAICompatibleChatProvider", FakeAdminProvider
-    )
+    monkeypatch.setattr("app.routes.admin.OpenAICompatibleChatProvider", FakeAdminProvider)
     headers = await _admin_headers(client)
     response = await client.put(
         "/v1/admin/agent-model",
@@ -928,9 +854,7 @@ async def test_a_custom_provider_without_a_base_url_is_refused(
     entities: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        "app.routes.admin.OpenAICompatibleChatProvider", FakeAdminProvider
-    )
+    monkeypatch.setattr("app.routes.admin.OpenAICompatibleChatProvider", FakeAdminProvider)
     headers = await _admin_headers(client)
     response = await client.put(
         "/v1/admin/agent-model",
@@ -981,7 +905,6 @@ async def test_the_client_session_id_reaches_the_provider(
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A stable conversation id rides from the request to the model client."""
     from uuid import UUID
 
     await seed_model_config(db_session_factory)
@@ -1016,8 +939,6 @@ async def test_the_client_session_id_reaches_the_provider(
 
 
 class _LimitRecordingKit:
-    """A toolkit stub that records the arguments the harness dispatches."""
-
     default_search_limit = 3
 
     def __init__(self) -> None:
@@ -1082,7 +1003,6 @@ class _LimitRecordingKit:
 
 
 async def test_search_limit_defaults_to_the_configured_value_and_is_clamped() -> None:
-    """The env default applies, and a model cannot ask for an unbounded page."""
     kit: Any = _LimitRecordingKit()
     await _execute_tool(kit, "search_context", {"query": "revenue"})
     await _execute_tool(kit, "search_context", {"query": "revenue", "limit": 500})
@@ -1091,7 +1011,6 @@ async def test_search_limit_defaults_to_the_configured_value_and_is_clamped() ->
 
 
 async def test_search_min_score_is_optional_and_clamped() -> None:
-    """Omitted means the server default; out-of-range values are clamped."""
     kit: Any = _LimitRecordingKit()
     await _execute_tool(kit, "search_context", {"query": "revenue"})
     await _execute_tool(kit, "search_context", {"query": "revenue", "min_score": 0.8})
@@ -1101,7 +1020,6 @@ async def test_search_min_score_is_optional_and_clamped() -> None:
 
 
 async def test_search_document_id_is_passed_through() -> None:
-    """A document_id narrows the search; omitting it leaves the whole scope."""
     kit: Any = _LimitRecordingKit()
     document_id = uuid4()
     await _execute_tool(
@@ -1114,7 +1032,6 @@ async def test_search_document_id_is_passed_through() -> None:
 
 
 async def test_the_new_tools_dispatch_with_clamped_arguments() -> None:
-    """The schema is a promise the loop still has to keep at dispatch time."""
     kit: Any = _LimitRecordingKit()
     document_id = uuid4()
     workspace_id = uuid4()
@@ -1180,7 +1097,6 @@ async def test_an_answer_without_a_citation_is_replaced(
     db_session_factory: async_sessionmaker[AsyncSession],
     scripted_model: FakeChatProvider,
 ) -> None:
-    """A search served a source; an answer that cites none is not shown."""
     from app.agents.chat import ToolCall
 
     await seed_model_config(db_session_factory)
@@ -1218,7 +1134,6 @@ async def test_an_answer_without_any_tool_is_replaced(
     db_session_factory: async_sessionmaker[AsyncSession],
     scripted_model: FakeChatProvider,
 ) -> None:
-    """A content question answered from general knowledge is not shown."""
     await seed_model_config(db_session_factory)
     scripted_model.turns = [
         ChatTurn(content="Paris is the capital of France.", tool_calls=[]),
@@ -1278,7 +1193,6 @@ async def test_no_citation_recovers_on_retry(
     db_session_factory: async_sessionmaker[AsyncSession],
     scripted_model: FakeChatProvider,
 ) -> None:
-    """When the model forgets inline citations, one self-correction turn recovers."""
     from app.agents.chat import ToolCall
 
     await seed_model_config(db_session_factory)
@@ -1315,7 +1229,6 @@ async def test_invalid_citation_recovers_on_retry(
     db_session_factory: async_sessionmaker[AsyncSession],
     scripted_model: FakeChatProvider,
 ) -> None:
-    """When a book footnote like [42] trips invalid_citation, retry fixes it."""
     from app.agents.chat import ToolCall
 
     await seed_model_config(db_session_factory)
@@ -1357,7 +1270,6 @@ async def test_bracketed_numbers_in_code_spans_do_not_trigger_invalid_citation(
     db_session_factory: async_sessionmaker[AsyncSession],
     scripted_model: FakeChatProvider,
 ) -> None:
-    """Code indices like `arr[0]` or `rows[99]` in code blocks are not citations."""
     from app.agents.chat import ToolCall
 
     await seed_model_config(db_session_factory)
@@ -1397,7 +1309,6 @@ async def test_a_not_found_answer_after_a_search_is_allowed(
     db_session_factory: async_sessionmaker[AsyncSession],
     scripted_model: FakeChatProvider,
 ) -> None:
-    """Sources were served, but the answer honestly says they do not cover it."""
     from app.agents.chat import ToolCall
 
     await seed_model_config(db_session_factory)
@@ -1454,13 +1365,10 @@ async def test_retrieval_settings_default_off_and_save_tests_laya(
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Reranking is opt-in, and the save records the live decision test."""
     from app.api.schemas import RetrievalTestResult
     from app.db.models import RetrievalSetting as Row
 
-    async def fake_test(
-        settings: Any, provider: str, model: str
-    ) -> RetrievalTestResult:
+    async def fake_test(settings: Any, provider: str, model: str) -> RetrievalTestResult:
         del settings
         assert provider == "laya"
         return RetrievalTestResult(ok=True, model=model, latency_ms=7, score=1.5)
@@ -1513,15 +1421,12 @@ async def test_retrieval_settings_save_bge_provider(
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The BGE provider persists its blend weight and tests the rerank endpoint."""
     from app.api.schemas import RetrievalTestResult
     from app.db.models import RetrievalSetting as Row
 
     seen: dict[str, str] = {}
 
-    async def fake_test(
-        settings: Any, provider: str, model: str
-    ) -> RetrievalTestResult:
+    async def fake_test(settings: Any, provider: str, model: str) -> RetrievalTestResult:
         del settings
         seen.update(provider=provider, model=model)
         return RetrievalTestResult(ok=True, model=model, latency_ms=3, score=8.0)
@@ -1557,7 +1462,6 @@ async def test_retrieval_settings_save_bge_provider(
 
 
 async def test_include_superseded_dispatches_to_search_tools() -> None:
-    """include_superseded defaults to False and passes True when explicitly set."""
     kit: Any = _LimitRecordingKit()
     await _execute_tool(kit, "search_context", {"query": "policy"})
     await _execute_tool(kit, "search_context", {"query": "policy", "include_superseded": True})
@@ -1566,4 +1470,3 @@ async def test_include_superseded_dispatches_to_search_tools() -> None:
 
     assert kit.include_superseded_calls == [False, True]
     assert kit.text_include_superseded == [False, True]
-

@@ -39,8 +39,6 @@ class McpRuntime:
 
 
 class McpRuntimeBox:
-    """Holds the runtime, unset until startup completes."""
-
     def __init__(self) -> None:
         self._runtime: McpRuntime | None = None
 

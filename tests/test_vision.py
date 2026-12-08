@@ -1,11 +1,3 @@
-"""Describing a picture, and putting the description back in the chunk.
-
-Two things are tested here that the rest of the pipeline depends on: that the
-vision client asks the model the right question and refuses an answer that
-came from a different model, and that a description lands on the line the
-picture was on rather than somewhere else in the document.
-"""
-
 import json
 from typing import Any
 
@@ -77,10 +69,6 @@ def an_answer(content: str, model: str = "vendor/vision-model") -> dict[str, Any
 
 
 def an_answer_that_ran_out_of_budget() -> dict[str, Any]:
-    """What a reasoning model returns when it thinks for the whole budget.
-
-    The answer never starts, so there is nothing to read.
-    """
     return {
         "model": "vendor/vision-model",
         "choices": [
@@ -121,6 +109,7 @@ async def test_the_client_sends_the_picture_and_returns_the_description() -> Non
 
 async def test_an_answer_from_another_model_is_refused() -> None:
     calls = 0
+
     def handler(_: httpx.Request) -> httpx.Response:
         nonlocal calls
         calls += 1
@@ -221,13 +210,6 @@ async def test_an_empty_answer_is_refused() -> None:
 
 
 async def test_a_model_that_thinks_for_the_whole_budget_is_asked_again() -> None:
-    """A reasoning model spends the budget thinking before it writes.
-
-    When the budget runs out first the answer never starts, and the model
-    was not finished describing the picture -- it was cut off. So the
-    budget goes up and the same picture is asked again, rather than the
-    document being failed over a picture the model was still working on.
-    """
     budgets: list[int] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -247,13 +229,6 @@ async def test_a_model_that_thinks_for_the_whole_budget_is_asked_again() -> None
 
 
 async def test_a_model_that_never_finishes_is_reported() -> None:
-    """When even the ceiling is not enough, the run is told so.
-
-    The picture is not wrong and the model is not broken; the ceiling is
-    simply lower than what this picture takes, and only the operator can
-    raise it.
-    """
-
     def handler(_: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=an_answer_that_ran_out_of_budget())
 
@@ -365,8 +340,6 @@ def test_a_chunk_without_a_picture_is_left_alone() -> None:
 
 
 def test_a_bigger_budget_is_given_more_time_on_the_wire() -> None:
-    """A client that gives up while the model is still thinking looks
-    exactly like a model that failed."""
     provider = a_provider(
         lambda _: httpx.Response(200, json=an_answer("A chart.")),
         max_tokens=1024,
@@ -455,9 +428,7 @@ def test_a_scan_page_with_a_figure_keeps_the_description() -> None:
 
     assert len(merged) == 1
     assert "[Image description: A pie chart of the expense breakdown.]" in merged[0].text
-    assert merged[0].provenance["images"] == [
-        {"ref": "scan-page-4", "described": True}
-    ]
+    assert merged[0].provenance["images"] == [{"ref": "scan-page-4", "described": True}]
 
 
 async def test_a_gateway_session_header_is_sent_when_configured() -> None:
@@ -472,9 +443,7 @@ async def test_a_gateway_session_header_is_sent_when_configured() -> None:
         seen.append(request.headers)
         return httpx.Response(200, json=an_answer("A solid blue rectangle."))
 
-    provider = a_provider(
-        handler, session_header="x-opencode-session", session_id="retriv-worker"
-    )
+    provider = a_provider(handler, session_header="x-opencode-session", session_id="retriv-worker")
     await provider.describe(an_image())
     await provider.aclose()
 

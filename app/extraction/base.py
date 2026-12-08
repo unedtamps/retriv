@@ -5,19 +5,11 @@ from typing import Any, Protocol
 
 
 class ExtractionError(Exception):
-    """Document extraction failed."""
+    pass
 
 
 class ExtractionResourceError(ExtractionError):
-    """Extraction died because the parser ran out of memory.
-
-    Kept apart from ``ExtractionError`` because the two mean opposite things
-    to the caller. A malformed document fails the same way twice, and a retry
-    only burns another parser run. Running out of room is a property of the
-    sandbox's configured limit, so the operator can act on it -- but retrying
-    under the same limit fails identically, which is why the worker treats it
-    as a deterministic failure rather than a transient one.
-    """
+    pass
 
 
 ALLOCATION_FAILURE_MARKERS = (
@@ -96,13 +88,7 @@ class ExtractionResult:
     source_text_chars: int = 0
     page_count: int = 0
     images: list[ExtractedImage] = field(default_factory=list)
-    image_descriptions: dict[str, str] | None = None
-    """Per-picture description the vision stage produced, ref-keyed.
-
-    The chunk text carries the words inline, but it cannot say which ref
-    they belonged to once the markers are replaced; the persistence stage
-    needs the mapping to store each picture's description beside it.
-    """
+    image_descriptions_by_ref: dict[str, str] | None = None
 
 
 class DocumentExtractor(Protocol):

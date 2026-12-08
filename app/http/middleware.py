@@ -9,8 +9,6 @@ from app.security.auth import decode_access_token
 
 
 class UploadSizeLimitMiddleware:
-    """Authenticate uploads and bound request bodies before multipart parsing."""
-
     _multipart_overhead_bytes = 1024 * 1024
     _auth_request_limit_bytes = 16 * 1024
 
@@ -19,8 +17,7 @@ class UploadSizeLimitMiddleware:
         self.settings = settings
         self.max_upload_request_bytes = settings.max_upload_bytes + self._multipart_overhead_bytes
         self.max_json_request_bytes = (
-            min(settings.max_upload_bytes, settings.max_json_bytes)
-            + self._multipart_overhead_bytes
+            min(settings.max_upload_bytes, settings.max_json_bytes) + self._multipart_overhead_bytes
         )
         self.upload_slots = asyncio.Semaphore(settings.max_concurrent_uploads)
 

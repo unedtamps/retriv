@@ -1,29 +1,3 @@
-"""The MCP server: read tools and a download link over a workspace.
-
-Everything a tool does, an HTTP route already does behind a JWT. The tools
-are not a second implementation of those routes: they share the retrieval,
-the row readers, and the permission checks -- now literally, through
-``app.agents.toolkit`` -- and differ only in how the caller is authenticated
-and how the answer is shaped.
-
-There is no write tool here. Upload, status and deletion live in the HTTP API
-and the dashboard, because they are operations a person decides to take, not
-ones a model should reach for unprompted. An agent that needs the original
-file gets its address from ``get_document_link`` and fetches it itself.
-
-Two rules shape every tool here:
-
-* The caller is re-derived from the request headers on every call, and the
-  toolkit is built fresh around that principal. Tool handlers run in the
-  session manager's task group rather than in the HTTP request that carried
-  them, so an identity set by the endpoint middleware cannot reach them.
-  Re-authenticating is also what makes revoking a key bite on the next call
-  instead of at the end of a session.
-* Failures the caller could act on are raised as ``ToolError`` so they reach
-  the model. Anything else is left alone: the SDK turns it into a crash, which
-  deliberately withholds the text of an unexpected failure.
-"""
-
 import base64
 from collections.abc import Awaitable, Callable, Mapping
 from functools import wraps
@@ -49,12 +23,6 @@ from app.visuals import VisualKind
 
 
 def _instructions(*, row_queries: bool) -> str:
-    """Server-level guidance, shaped by what this deployment can do.
-
-    Pointing a model at a tool the server does not have sends it looking for
-    an answer it will never get, so the row-query sentence is only added when
-    the tool is.
-    """
     lead = (
         "This server answers questions about the documents in a workspace. "
         "It authenticates with an API key in the Authorization header; the "
@@ -114,19 +82,17 @@ def _instructions(*, row_queries: bool) -> str:
     if not row_queries:
         return lead + extra + tail
     return (
-        lead + " Pass that document_id to query_rows, run one query per file:"
-        " the cells are text inside the JSONB column `data`, so cast before"
-        " comparing and guard the empty cell, `nullif(data->>'Amount','')::numeric`."
-    ) + extra + tail
+        (
+            lead + " Pass that document_id to query_rows, run one query per file:"
+            " the cells are text inside the JSONB column `data`, so cast before"
+            " comparing and guard the empty cell, `nullif(data->>'Amount','')::numeric`."
+        )
+        + extra
+        + tail
+    )
 
 
 def _guarded[**P, R](fn: Callable[P, Awaitable[R]]) -> Callable[P, Awaitable[R]]:
-    """Turn the failures a caller could fix into a message it can read.
-
-    A plain exception reaches the client as a crash with the text withheld,
-    which is right for a bug and wrong for "that key was revoked".
-    """
-
     @wraps(fn)
     async def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
         try:
@@ -160,12 +126,6 @@ async def _kit(runtime: McpRuntime, headers: Mapping[str, str] | None) -> AgentT
 
 
 def build_mcp_server(settings: Settings, box: McpRuntimeBox) -> tuple[MCPServer, Starlette]:
-    """Build the MCP server and its ASGI application.
-
-    The application is returned alongside the server because
-    ``streamable_http_app()`` has to be called before the session manager can
-    start, and its call is what decides the mount path.
-    """
     mcp = MCPServer(
         name="retriv",
         instructions=_instructions(row_queries=bool(settings.sql_database_url)),
@@ -216,14 +176,16 @@ def build_mcp_server(settings: Settings, box: McpRuntimeBox) -> tuple[MCPServer,
         Superseded versions are excluded by default unless `include_superseded`
         is true or `document_id` is explicitly provided.
         """
-        return (await (await _kit(box.runtime, ctx.headers)).search_context(
-            query=query,
-            limit=limit,
-            workspace_id=workspace_id,
-            document_id=document_id,
-            min_score=min_score,
-            include_superseded=include_superseded,
-        )).text
+        return (
+            await (await _kit(box.runtime, ctx.headers)).search_context(
+                query=query,
+                limit=limit,
+                workspace_id=workspace_id,
+                document_id=document_id,
+                min_score=min_score,
+                include_superseded=include_superseded,
+            )
+        ).text
 
     @mcp.tool()
     @_guarded
@@ -256,13 +218,15 @@ def build_mcp_server(settings: Settings, box: McpRuntimeBox) -> tuple[MCPServer,
         every document in scope. Superseded versions are excluded by default
         unless `include_superseded` is true or `document_id` is provided.
         """
-        return (await (await _kit(box.runtime, ctx.headers)).search_text(
-            query=query,
-            limit=limit,
-            workspace_id=workspace_id,
-            document_id=document_id,
-            include_superseded=include_superseded,
-        )).text
+        return (
+            await (await _kit(box.runtime, ctx.headers)).search_text(
+                query=query,
+                limit=limit,
+                workspace_id=workspace_id,
+                document_id=document_id,
+                include_superseded=include_superseded,
+            )
+        ).text
 
     @mcp.tool()
     @_guarded
@@ -292,12 +256,14 @@ def build_mcp_server(settings: Settings, box: McpRuntimeBox) -> tuple[MCPServer,
         Omit `workspace_id` to read the document from whichever workspace in
         scope holds it.
         """
-        return (await (await _kit(box.runtime, ctx.headers)).read_document(
-            document_id=document_id,
-            workspace_id=workspace_id,
-            start_ordinal=start_ordinal,
-            limit=limit,
-        )).text
+        return (
+            await (await _kit(box.runtime, ctx.headers)).read_document(
+                document_id=document_id,
+                workspace_id=workspace_id,
+                start_ordinal=start_ordinal,
+                limit=limit,
+            )
+        ).text
 
     @mcp.tool()
     @_guarded
@@ -486,9 +452,7 @@ def build_mcp_server(settings: Settings, box: McpRuntimeBox) -> tuple[MCPServer,
 
     @mcp.tool()
     @_guarded
-    async def list_images(
-        ctx: Context, document_id: UUID, workspace_id: UUID | None = None
-    ) -> str:
+    async def list_images(ctx: Context, document_id: UUID, workspace_id: UUID | None = None) -> str:
         """List the pictures extracted from a document, by ref.
 
         The document text names a picture by ref wherever the prose sat next

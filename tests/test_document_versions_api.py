@@ -1,5 +1,3 @@
-"""HTTP API tests for document intelligence profiles and manual-confirmed versioning."""
-
 from __future__ import annotations
 
 import hashlib
@@ -123,7 +121,6 @@ async def test_version_suggestions_confirm_dismiss_patch_and_list_enrichment(
             session, document_id=doc_2025, workspace_id=ws_id, commit=True
         )
 
-    # Suggestions route is not shadowed by /{document_id}
     sug_resp = await client.get(
         f"/v1/workspaces/{ws_id}/documents/version-suggestions",
         headers=auth_headers,
@@ -134,7 +131,6 @@ async def test_version_suggestions_confirm_dismiss_patch_and_list_enrichment(
     suggestion_id = suggestions["items"][0]["id"]
     assert suggestions["items"][0]["suggested_newer_document_id"] == str(doc_2025)
 
-    # Document list exposes profile + pending_version_suggestions before confirmation
     list_resp = await client.get(f"/v1/workspaces/{ws_id}/documents", headers=auth_headers)
     assert list_resp.status_code == 200
     by_id = {item["id"]: item for item in list_resp.json()["items"]}
@@ -142,7 +138,6 @@ async def test_version_suggestions_confirm_dismiss_patch_and_list_enrichment(
     assert by_id[str(doc_2025)]["pending_version_suggestions"] == 1
     assert by_id[str(doc_2025)]["version"] is None
 
-    # Confirm suggestion as supersedes
     confirm_resp = await client.post(
         f"/v1/workspaces/{ws_id}/documents/version-suggestions/{suggestion_id}/confirm",
         headers=auth_headers,
@@ -155,7 +150,6 @@ async def test_version_suggestions_confirm_dismiss_patch_and_list_enrichment(
     assert [m["document_id"] for m in group["members"]] == [str(doc_2024), str(doc_2025)]
     assert group["members"][-1]["is_latest"] is True
 
-    # Document metadata & search now carry confirmed version signals
     meta_resp = await client.get(
         f"/v1/workspaces/{ws_id}/documents/{doc_2024}",
         headers=auth_headers,
@@ -178,7 +172,6 @@ async def test_version_suggestions_confirm_dismiss_patch_and_list_enrichment(
     assert hits[0]["primary_entities"] == ["Apple Inc."]
     assert hits[0]["version"]["is_superseded"] is True
 
-    # Patch group relation kind to periodic_series and rename
     patch_resp = await client.patch(
         f"/v1/workspaces/{ws_id}/documents/version-groups/{group_id}",
         headers=auth_headers,
@@ -189,7 +182,6 @@ async def test_version_suggestions_confirm_dismiss_patch_and_list_enrichment(
     assert patched["name"] == "Apple Annual Reports"
     assert patched["relation_kind"] == "periodic_series"
 
-    # Detail endpoint returns profile, group, and empty pending_suggestions
     detail_resp = await client.get(
         f"/v1/workspaces/{ws_id}/documents/{doc_2025}/versions",
         headers=auth_headers,
@@ -200,7 +192,6 @@ async def test_version_suggestions_confirm_dismiss_patch_and_list_enrichment(
     assert detail["profile"]["doc_subtype"] == "10-K"
     assert detail["pending_suggestions"] == []
 
-    # Unlink removes the group since only 1 doc remains
     unlink_resp = await client.delete(
         f"/v1/workspaces/{ws_id}/documents/{doc_2025}/versions",
         headers=auth_headers,
@@ -220,7 +211,6 @@ async def test_viewer_cannot_mutate_versions_or_enrich(
     entities: SeededEntities,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """Bob is a viewer in Legal: he can read suggestions/versions, but gets 403 on mutations."""
     ws_id = entities.legal.id
     doc_a = await _upload_pdf(client, auth_headers, ws_id, "Policy-v1.pdf", "Policy v1")
     doc_b = await _upload_pdf(client, auth_headers, ws_id, "Policy-v2.pdf", "Policy v2")
@@ -251,7 +241,6 @@ async def test_viewer_cannot_mutate_versions_or_enrich(
 
     viewer_headers = await _login(client, "bob", "another-correct-password")
 
-    # Read endpoints succeed for viewer
     assert (
         await client.get(
             f"/v1/workspaces/{ws_id}/documents/version-suggestions",
@@ -265,7 +254,6 @@ async def test_viewer_cannot_mutate_versions_or_enrich(
         )
     ).status_code == 200
 
-    # Mutation endpoints return 403 for viewer
     assert (
         await client.post(
             f"/v1/workspaces/{ws_id}/documents/version-suggestions/{suggestion_id}/confirm",
@@ -299,7 +287,6 @@ async def test_viewer_cannot_mutate_versions_or_enrich(
         )
     ).status_code == 403
 
-    # Owner can dismiss and manually link
     dismiss_resp = await client.post(
         f"/v1/workspaces/{ws_id}/documents/version-suggestions/{suggestion_id}/dismiss",
         headers=auth_headers,
@@ -319,7 +306,6 @@ async def test_viewer_cannot_mutate_versions_or_enrich(
     assert link_resp.status_code == 200, link_resp.text
     group_id = link_resp.json()["group"]["group_id"]
 
-    # Viewer cannot PATCH group either
     assert (
         await client.patch(
             f"/v1/workspaces/{ws_id}/documents/version-groups/{group_id}",
@@ -340,14 +326,12 @@ async def test_manual_enrich_endpoint_refreshes_profile_and_rejects_unprocessed(
         client, auth_headers, ws_id, "HR_Leave_Policy_v2.pdf", "Annual leave policy"
     )
 
-    # Without an active processing run, enrich returns 409
     not_ready = await client.post(
         f"/v1/workspaces/{ws_id}/documents/{doc_id}/enrich",
         headers=auth_headers,
     )
     assert not_ready.status_code == 409
 
-    # Seed an active run + chunk so enrich can build a basic profile (no model configured)
     async with db_session_factory() as session, session.begin():
         run = ProcessingRun(
             document_id=doc_id,

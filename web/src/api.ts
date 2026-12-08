@@ -52,13 +52,6 @@ import {
 const configuredBaseUrl = import.meta.env.VITE_API_BASE_URL?.trim() ?? ''
 const API_BASE_URL = configuredBaseUrl.replace(/\/$/, '')
 
-/**
- * How early to renew, as a fraction of the access token's lifetime.
- *
- * Renewing at 80% means a token that lives an hour is replaced with twelve
- * minutes to spare, so a request made just before the deadline still uses a
- * token that is valid on arrival.
- */
 const REFRESH_AT_FRACTION = 0.8
 
 export class ApiError extends Error {
@@ -77,7 +70,6 @@ export class ApiError extends Error {
 
 interface RequestOptions extends Omit<RequestInit, 'headers'> {
   headers?: Record<string, string>
-  /** Send no Authorization header at all, for the endpoints that mint tokens. */
   anonymous?: boolean
 }
 
@@ -91,14 +83,6 @@ interface UserPageOptions extends PageOptions {
   search?: string
 }
 
-/**
- * The two tokens, held for the whole app.
- *
- * They live here rather than in React state because every request needs them
- * and a refresh can happen in the middle of any of them. Threading the token
- * through props meant a component could keep a copy that a refresh had already
- * replaced; with one holder there is nothing to go stale.
- */
 let accessToken: string | null = null
 let refreshToken: string | null = null
 let sessionLostHandler: (() => void) | null = null
@@ -118,7 +102,6 @@ export function restoreSession(): boolean {
   return true
 }
 
-/** Whether the app currently holds a credential. */
 export function hasSession(): boolean {
   return accessToken !== null
 }
@@ -143,8 +126,6 @@ export function setSessionLostHandler(handler: (() => void) | null): void {
 export function applyTokens(access: string, refresh: string | null, expiresIn?: number): void {
   accessToken = access
   refreshToken = refresh
-  // The server's own count, not a decoded claim: the browser may not share the
-  // server's clock, and this only has to be good enough to renew early.
   accessLifetimeMs = expiresIn === undefined ? 0 : expiresIn * 1_000
   accessExpiresAt = accessLifetimeMs === 0 ? 0 : Date.now() + accessLifetimeMs
   if (refresh === null) clearSession()
@@ -177,15 +158,6 @@ function scheduleRefresh(expiresIn: number | undefined): void {
   }, delayMs)
 }
 
-/**
- * Renew before a request is sent, if the token is already close to expiring.
- *
- * The timer covers the normal case, but a background tab has its timers
- * throttled and a sleeping machine stops them entirely, so the timer alone
- * would let a stale token reach the server. Checking on the way out of every
- * request costs a comparison and makes the timer an optimisation rather than
- * the mechanism.
- */
 async function ensureFreshToken(): Promise<void> {
   if (refreshToken === null || accessExpiresAt === 0 || accessLifetimeMs === 0) return
   const remainingMs = accessExpiresAt - Date.now()
@@ -200,17 +172,6 @@ function cancelRefresh(): void {
   }
 }
 
-/**
- * Exchange the refresh token for a new pair, at most once at a time.
- *
- * Several requests can be refused within the same second -- a page that loads
- * three resources, say. They must all wait on one exchange, because the server
- * rotates: the second caller would present a token the first already spent,
- * and that looks exactly like a stolen token being replayed.
- *
- * Resolves whether the session is now usable. A failure clears the session,
- * once, and tells the app.
- */
 function adoptStoredSession(session: StoredSession): void {
   accessToken = session.accessToken
   refreshToken = session.refreshToken
@@ -303,13 +264,6 @@ async function readProblem(response: Response): Promise<ProblemDetail | null> {
   }
 }
 
-/**
- * One request, with renewal and a single retry.
- *
- * The retry is safe for every verb the app uses, including the multipart
- * upload: the body is a `FormData` built once and handed to fetch again, not a
- * stream that has already been consumed.
- */
 async function send(path: string, options: RequestOptions): Promise<Response> {
   const { anonymous = false, headers: extraHeaders, ...rest } = options
   const build = (token: string | null) => {
@@ -326,11 +280,6 @@ async function send(path: string, options: RequestOptions): Promise<Response> {
   let response = await fetch(`${API_BASE_URL}${path}`, build(presented))
   if (response.status !== 401 || anonymous) return response
 
-  // Another request may have renewed the session while this one was in
-  // flight. Its token is already replaced, so presenting the old one again
-  // would either waste a rotation or -- worse -- look like a replayed token
-  // and end the whole session. Retry with what is current; refresh only when
-  // nothing has moved.
   if (accessToken !== null && accessToken !== presented) {
     return fetch(`${API_BASE_URL}${path}`, build(accessToken))
   }
@@ -463,12 +412,6 @@ export const api = {
     )
   },
 
-  /**
-   * One document's metadata.
-   *
-   * Used when a chat citation names a document the current documents page has
-   * not loaded, so the source chip can still open the viewer.
-   */
   getDocument(
     workspaceId: string,
     documentId: string,
@@ -902,7 +845,6 @@ async function consumeAgentEventStream(
         try {
           onEvent(JSON.parse(payload) as AgentChatEvent)
         } catch {
-          // A malformed frame is skipped, not fatal: the next one carries on.
         }
       }
       boundary = buffer.indexOf('\n\n')

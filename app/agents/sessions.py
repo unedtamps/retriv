@@ -1,5 +1,3 @@
-"""Persistence helpers for server-side agent sessions and messages."""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime

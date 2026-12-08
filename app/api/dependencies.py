@@ -32,20 +32,6 @@ async def get_bearer_user(
     session: Annotated[AsyncSession, Depends(get_session)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> User:
-    """Resolve either credential kind to the user behind it.
-
-    Two credentials exist and both are bearer tokens in one header: the
-    dashboard's short-lived JWT, and the long-lived ``rk_`` API key an MCP
-    client holds. They are told apart by shape -- ``looks_like_api_key`` is a
-    prefix and length check, so no JWT can be mistaken for a key -- and both
-    paths end at the same 401, so a caller cannot use the response to learn
-    which one was wrong.
-
-    This is deliberately narrower than ``get_current_user``. Only the document
-    download route accepts both, because it is the one operation a tool hands
-    out as a URL for the agent to fetch with the same header. Every other
-    route stays JWT-only, so an API key cannot reach the write endpoints.
-    """
     if not authorization:
         raise authentication_error()
     try:
@@ -148,11 +134,6 @@ async def get_owner_workspace(
     current_user: CurrentUser,
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> Workspace:
-    """The workspace with the caller holding the owner role on it.
-
-    The first true role check in this file: reindexing re-runs a whole
-    pipeline for a document, which is an owner's lever, not an editor's.
-    """
     access = await load_workspace_access(
         session,
         workspace_id=workspace_id,
@@ -166,8 +147,6 @@ async def get_owner_workspace(
 
 @dataclass(frozen=True)
 class ScopedDocument:
-    """A canonical document as seen through one workspace link."""
-
     document: Document
     link: DocumentWorkspace
 

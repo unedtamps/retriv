@@ -155,7 +155,6 @@ export function ChatAnswerCard({
     ]),
   )
 
-  // Fallback disclosure when a citation has no openable document target.
   const revealCitation = (index: number) => {
     setSourcesOpen(true)
     window.setTimeout(() => {
@@ -169,8 +168,6 @@ export function ChatAnswerCard({
     }, 0)
   }
 
-  // Clicking an inline [n] marker opens the cited document at its page
-  // directly rather than scrolling to the footer chip.
   const openOrRevealCitation = (index: number) => {
     const source = sources.find((entry) => entry.index === index)
     const target = source === undefined ? null : citationTarget(source)

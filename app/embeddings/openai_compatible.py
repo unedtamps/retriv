@@ -103,8 +103,7 @@ class OpenAICompatibleEmbeddingProvider:
                 )
             if not isinstance(raw_vector, list) or len(raw_vector) < self._dimensions:
                 raise EmbeddingProviderError(
-                    f"Embedding response must contain at least "
-                    f"{self._dimensions} dimensions",
+                    f"Embedding response must contain at least {self._dimensions} dimensions",
                     retryable=False,
                 )
             vector: list[float] = []
@@ -128,9 +127,7 @@ class OpenAICompatibleEmbeddingProvider:
                 "Embedding response count does not match the request", retryable=False
             )
         return [
-            truncate_normalize(vector, self._dimensions)
-            for vector in ordered
-            if vector is not None
+            truncate_normalize(vector, self._dimensions) for vector in ordered if vector is not None
         ]
 
     async def aclose(self) -> None:

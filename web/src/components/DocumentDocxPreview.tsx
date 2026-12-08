@@ -24,13 +24,8 @@ export function DocumentDocxPreview({
   const hostRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
-    // Already rendered in this tab: the markup is in hand and the file does
-    // not need to be fetched again at all.
     const alreadyRendered = cachedDocxMarkup(document.sha256)
     if (alreadyRendered !== null) return
-    // Deliberately not abortable, for the same reason as the PDF path: the
-    // fetch belongs to the document cache and is shared, so StrictMode's
-    // mount-then-cleanup would cancel a load the reopened drawer still needs.
     let mounted = true
     loadDocument(document, () => api.fetchDocumentBlob(workspace.id, document.id))
       .then(({ blob }) => renderDocxMarkup(document.sha256, blob))

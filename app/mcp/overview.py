@@ -1,12 +1,3 @@
-"""Workspace and document overviews for the read tools.
-
-``find_documents`` answers "which file is that". These two answer the questions
-before and after it: which workspaces exist at all, and what a document
-actually turned into once the pipeline had it. Both are metadata, not content,
-so they are rendered as labelled lines rather than JSON -- the same shape the
-catalogue and the document list use, and the one a model reads most reliably.
-"""
-
 from dataclasses import dataclass, field
 from datetime import datetime
 from uuid import UUID
@@ -14,8 +5,6 @@ from uuid import UUID
 
 @dataclass(frozen=True)
 class WorkspaceSummary:
-    """One workspace the caller may read, and how much is in it."""
-
     workspace_id: UUID
     slug: str
     name: str
@@ -25,13 +14,6 @@ class WorkspaceSummary:
 
 
 def format_workspaces(entries: list[WorkspaceSummary]) -> str:
-    """Render the workspaces a credential can search.
-
-    Without this the model only ever sees a workspace_id on a document line, so
-    "which workspace has the procurement files" is a question it can describe
-    but not answer. The slug is shown next to the name because users tend to
-    say the short one.
-    """
     if not entries:
         return "No workspaces are in scope for this API key."
     lines = [f"Workspaces ({len(entries)}):"]
@@ -48,8 +30,6 @@ def format_workspaces(entries: list[WorkspaceSummary]) -> str:
 
 @dataclass(frozen=True)
 class DocumentReport:
-    """What the pipeline made of one document, for the model to reason about."""
-
     filename: str
     document_id: UUID
     workspace_name: str
@@ -88,7 +68,6 @@ class DocumentReport:
 
 
 def format_document_report(report: DocumentReport) -> str:
-    """Render extraction health, intelligence metadata, and version links."""
     lines = [
         f"filename: {report.filename}",
         f"document_id: {report.document_id}",
@@ -127,8 +106,10 @@ def format_document_report(report: DocumentReport) -> str:
         lines.append(f"summary: {report.summary}")
 
     if report.version_group_name:
-        state = "latest" if report.version_is_latest else (
-            "superseded" if report.version_relation == "supersedes" else "historical"
+        state = (
+            "latest"
+            if report.version_is_latest
+            else ("superseded" if report.version_relation == "supersedes" else "historical")
         )
         lines.append(
             f"version_group: {report.version_group_name} "

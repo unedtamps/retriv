@@ -7,8 +7,6 @@ import { buildDocx, DOCX_MEDIA_TYPE } from './test/docxFixture'
 import { loadChatHistory } from './lib/chatHistoryStore'
 import type { AgentChatSource, CurrentUser, Workspace } from './types'
 
-// jsdom has no canvas/PDF.js worker. The viewer's shell, page controls and
-// citation page target are still exercised against this small fake document.
 vi.mock('./lib/pdf', () => ({
   loadPdf: vi.fn(async () => ({
     pdf: { numPages: 3 },
@@ -86,7 +84,6 @@ function installApi(
     deleted?: string[]
     search?: unknown
     download?: 'ok' | 'forbidden'
-    /** Serve these bytes instead of the PDF fixture, for the Word preview path. */
     downloadBlob?: Blob
   } = {},
   members: { list?: unknown } = {},
@@ -153,7 +150,6 @@ function installApi(
             try {
               controller.error(new DOMException('The request was aborted.', 'AbortError'))
             } catch {
-              // the stream was already closed
             }
           })
           const toolCalls = chat.toolCalls ?? [
@@ -1091,7 +1087,6 @@ describe('dashboard application', () => {
     const sourcesToggle = screen.getByRole('button', { name: /1 source/ })
     expect(sourcesToggle).toHaveAttribute('aria-expanded', 'true')
 
-    // Clicking the inline [1] opens the cited document page directly.
     await user.click(marker)
     const viewer = await screen.findByRole('dialog', { name: 'report.pdf' })
     expect(await within(viewer).findByLabelText('Page number')).toHaveValue(2)
@@ -1264,8 +1259,6 @@ describe('dashboard application', () => {
     await user.type(input, 'What is in this workspace?')
     await user.keyboard('{Enter}')
 
-    // the debounced save promotes the draft into a stored session 300ms into
-    // the request; the promotion must not kill the stream it just started
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 450))
     })
@@ -1364,7 +1357,6 @@ describe('dashboard application', () => {
     await user.type(input, 'What is in this workspace?')
     await user.keyboard('{Enter}')
     await screen.findByText('The workspace holds one report.')
-    // the debounced save fires 300ms after the last change
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 450))
     })

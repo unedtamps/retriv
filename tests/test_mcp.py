@@ -1,12 +1,3 @@
-"""The MCP endpoint: authentication, scope, and the read tools.
-
-The tests drive the real streamable-HTTP transport over ASGI rather than a
-mocked server, because the two properties worth protecting here are
-transport-level: an unauthenticated call must be refused before it reaches a
-handler, and the workspace scope must follow the key of the individual
-request rather than the session it happens to ride in.
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -70,8 +61,6 @@ SEED_BYTES = b"name,amount\na,1\n"
 
 
 class FakeRetriever(ContextRetriever):
-    """Records the scope each search was given, returns what it is queued."""
-
     def __init__(self) -> None:
         self.calls: list[list[UUID]] = []
         self.budgets: list[int | None] = []
@@ -136,8 +125,6 @@ class FakeRowQuery(RowQuery):
 
 
 class McpSession:
-    """A raw JSON-RPC client, so a test can send any header it likes."""
-
     def __init__(self, client: httpx.AsyncClient) -> None:
         self._client = client
         self._session_id: str | None = None
@@ -383,13 +370,6 @@ async def test_search_context_returns_labelled_sources(mcp: McpEnv) -> None:
 
 
 async def test_search_context_grants_room_for_section_completion(mcp: McpEnv) -> None:
-    """The tool must pass a budget, or section completion can never run.
-
-    ``retrieve`` collapses its cap onto ``limit`` when no budget is given, so a search
-    that filled its quota had nowhere to put a completed section. Every recorded
-    baseline showed zero completed-only hits for exactly this reason. The tool, not
-    the retriever default, is where the room has to come from.
-    """
     await mcp.session.call(mcp.alice_key, "search_context", query="revenue")
 
     assert mcp.retriever.budgets == [mcp.settings.max_context_sources]
@@ -397,7 +377,6 @@ async def test_search_context_grants_room_for_section_completion(mcp: McpEnv) ->
 
 
 async def test_search_context_passes_a_per_call_score_floor(mcp: McpEnv) -> None:
-    """A caller can raise or lower the floor; omitting it keeps the server's."""
     await mcp.session.call(mcp.alice_key, "search_context", query="revenue")
     await mcp.session.call(mcp.alice_key, "search_context", query="revenue", min_score=0.8)
 
@@ -405,7 +384,6 @@ async def test_search_context_passes_a_per_call_score_floor(mcp: McpEnv) -> None
 
 
 async def test_search_context_can_stay_inside_one_document(mcp: McpEnv) -> None:
-    """document_id narrows the search; omitting it keeps the whole scope."""
     document_id = uuid4()
 
     await mcp.session.call(
@@ -420,7 +398,6 @@ async def test_search_context_can_stay_inside_one_document(mcp: McpEnv) -> None:
 
 
 async def test_search_context_labels_each_source_with_its_section(mcp: McpEnv) -> None:
-    """The model is told which section a passage came from, not just which page."""
     source = make_source(mcp.entities.finance.id, text="net revenue")
     object.__setattr__(source, "section_path", ["PMK", "Pasal 16"])
     mcp.retriever.results = [[source]]
@@ -433,7 +410,6 @@ async def test_search_context_labels_each_source_with_its_section(mcp: McpEnv) -
 
 
 async def test_search_context_marks_a_bare_heading_as_such(mcp: McpEnv) -> None:
-    """A source that reads like a title says so, so it is not read as an empty answer."""
     source = make_source(mcp.entities.finance.id, text="Pasal 16")
     object.__setattr__(source, "section_path", ["PMK", "Pasal 16"])
     object.__setattr__(source, "is_heading_only", True)
@@ -445,7 +421,6 @@ async def test_search_context_marks_a_bare_heading_as_such(mcp: McpEnv) -> None:
 
 
 async def test_search_context_omits_section_for_sources_without_one(mcp: McpEnv) -> None:
-    """CSV rows have no section; the label must not claim an empty breadcrumb."""
     mcp.retriever.results = [[make_source(mcp.entities.finance.id, text="a,b,c")]]
 
     result = await mcp.session.call(mcp.alice_key, "search_context", query="revenue")
@@ -503,7 +478,6 @@ async def test_search_context_reports_an_empty_scope(mcp: McpEnv) -> None:
 
 
 async def test_search_context_translates_a_retrieval_outage(mcp: McpEnv) -> None:
-    """An embedding/SQL outage is a tool error, not an MCP crash."""
     mcp.retriever.error = RetrievalUnavailable("embedding endpoint is down")
 
     result = await mcp.session.call(mcp.alice_key, "search_context", query="revenue")
@@ -554,13 +528,6 @@ async def test_query_rows_states_the_jsonb_shape_before_any_failure(
 
 
 def test_the_csv_note_appears_only_when_the_row_tool_does() -> None:
-    """Instructions already vary by deployment, and the note has to vary too.
-
-    ``_instructions`` warns that pointing a model at a tool the server does
-    not have sends it looking for an answer it will never get. A deployment
-    without the reader has no query_rows, so describing the JSONB column
-    would be describing a table no tool can read.
-    """
     assert "JSONB" in _instructions(row_queries=True)
     assert "JSONB" not in _instructions(row_queries=False)
 
@@ -735,12 +702,6 @@ async def test_find_documents_shows_that_a_csv_is_queryable(
 async def test_find_documents_shows_that_a_workbook_is_queryable(
     mcp: McpEnv,
 ) -> None:
-    """A workbook is stored as rows, so the listing offers it like a CSV.
-
-    Keyed on the detected media type rather than the filename: the catalogue
-    already lists both, and a listing that stayed silent about the workbook
-    sent a model looking for rows it was never told about.
-    """
     await _seed_document(mcp, filename="Accounts-Receivable.xlsx")
     result = await mcp.session.call(mcp.alice_key, "find_documents")
 
@@ -778,11 +739,6 @@ async def test_describe_document_shows_json_tables(
 async def test_find_documents_keeps_two_revisions_of_one_name_apart(
     mcp: McpEnv,
 ) -> None:
-    """Filenames are not unique -- only content is, per workspace.
-
-    Two revisions of a document therefore both appear, and without the size
-    and date beside the name they would be two indistinguishable lines.
-    """
     old = await _seed_document(mcp, filename="Peraturan.pdf")
     new = await _seed_document(mcp, filename="Peraturan.pdf")
     result = await mcp.session.call(mcp.alice_key, "find_documents", pattern="Peraturan.pdf")
@@ -833,10 +789,6 @@ async def test_find_documents_says_so_when_nothing_matches(
 async def test_find_documents_does_not_leave_the_key_scope(
     mcp: McpEnv,
 ) -> None:
-    """The admin key holds no membership, so it sees nothing at all.
-
-    A name that exists somewhere must not be confirmable from outside scope.
-    """
     await _seed_document(mcp, filename="secret.pdf")
     result = await mcp.session.call(mcp.admin_key, "find_documents", pattern="secret")
     assert result["isError"] is False
@@ -970,11 +922,6 @@ async def test_get_document_link_returns_no_bytes(mcp: McpEnv) -> None:
 async def test_get_document_link_falls_back_to_the_url_when_signing_fails(
     mcp: McpEnv,
 ) -> None:
-    """A store that cannot sign must not cost the caller the file.
-
-    The API route does not depend on signing, so the tool reports the route
-    instead of failing outright.
-    """
     seeded = await _seed_document(mcp, filename="ledger.csv")
     mcp.storage.presign_error = True
     result = await mcp.session.call(
@@ -1053,7 +1000,6 @@ async def test_get_document_link_refuses_an_unknown_document(mcp: McpEnv) -> Non
 async def test_get_document_link_reports_a_document_whose_object_is_gone(
     mcp: McpEnv,
 ) -> None:
-    """Metadata can outlive the object it points at; that must be a message."""
     seeded = await _seed_document(mcp, filename="ledger.csv")
     mcp.storage.objects.pop(("raw-documents", seeded.object_key))
     result = await mcp.session.call(
@@ -1117,7 +1063,6 @@ def _media_type_of(filename: str) -> str:
 
 
 async def _seed_document(mcp: McpEnv, *, filename: str, workspace: str = "legal") -> SeededDocument:
-    """A document row and its stored object, as the upload path leaves both."""
     workspace_id = getattr(mcp.entities, workspace).id
     object_key = f"raw-documents/{workspace_id}/{uuid4()}"
     async with mcp.session_factory() as session:
@@ -1149,7 +1094,6 @@ async def _seed_document(mcp: McpEnv, *, filename: str, workspace: str = "legal"
 
 
 async def _seed_picture(mcp: McpEnv, *, described: bool = True) -> tuple[UUID, UUID, str]:
-    """A processed document with one stored picture, as the worker leaves all three."""
     seeded = await _seed_document(mcp, filename="report.pdf")
     import pymupdf
 
@@ -1387,12 +1331,7 @@ async def test_a_document_tool_works_without_a_workspace_argument(mcp: McpEnv) -
     assert described["isError"] is False
     assert "status: ready" in text_of(described)
 
-    read = await mcp.session.call(
-        mcp.alice_key, "read_document", document_id=str(document_id)
-    )
-    # The seeded chunks carry no embedding row, so the window comes back empty
-    # -- but an empty window means the document was found and scoped: an id
-    # that resolves nowhere is a rejection instead.
+    read = await mcp.session.call(mcp.alice_key, "read_document", document_id=str(document_id))
     assert read["isError"] is False
     assert "chunks" in text_of(read)
 
@@ -1508,7 +1447,6 @@ async def _seed_processed_document(
     filename: str = "manual.pdf",
     entries: list[tuple[str, list[str], int]] | None = None,
 ) -> UUID:
-    """A document with an active run and the chunks the worker would write."""
     seeded = await _seed_document(mcp, filename=filename)
     workspace_id = mcp.entities.legal.id
     chunks = entries or []
@@ -1548,7 +1486,6 @@ async def _seed_processed_document(
 async def test_mcp_intelligence_discovery_version_signals_and_include_superseded(
     mcp: McpEnv,
 ) -> None:
-    """MCP find_documents, describe_document, and search tools expose intelligence & versions."""
     from app.db.models import PROFILE_STATUS_ENRICHED, DocumentProfile
     from app.documents.intelligence import build_search_text
     from app.documents.versions import link_document_versions
@@ -1630,9 +1567,7 @@ async def test_mcp_intelligence_discovery_version_signals_and_include_superseded
     await mcp.session.call(
         mcp.alice_key, "search_context", query="net sales", include_superseded=True
     )
-    await mcp.session.call(
-        mcp.alice_key, "search_text", query="net sales", include_superseded=True
-    )
+    await mcp.session.call(mcp.alice_key, "search_text", query="net sales", include_superseded=True)
     assert mcp.retriever.include_superseded_flags[-1] is True
     assert mcp.retriever.text_include_superseded[-1] is True
 
@@ -1673,5 +1608,3 @@ async def test_mcp_create_visual_rejects_mismatched_series_length(mcp: McpEnv) -
     )
     assert result["isError"] is True
     assert "Invalid visual specification" in text_of(result)
-
-

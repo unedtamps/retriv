@@ -1,6 +1,5 @@
-"""The optional Laya and BGE rerankers: ordering, blending and fail-open."""
-
 import json
+from typing import Any
 from uuid import uuid4
 
 import httpx
@@ -28,7 +27,7 @@ def source(text: str, score: float = 0.5) -> ContextSource:
 
 
 def config(**overrides: object) -> RerankConfig:
-    values: dict[str, object] = {
+    values: dict[str, Any] = {
         "model": "laya",
         "candidates": 30,
         "concurrency": 2,
@@ -36,7 +35,7 @@ def config(**overrides: object) -> RerankConfig:
         "timeout_ms": 1_000,
     }
     values.update(overrides)
-    return RerankConfig(**values)  # type: ignore[arg-type]
+    return RerankConfig(**values)
 
 
 def client(handler: httpx.MockTransport) -> httpx.AsyncClient:
@@ -138,9 +137,9 @@ async def test_bge_scores_the_pool_and_orders_by_relevance() -> None:
     second = source("second")
     third = source("third")
     async with bge_client(httpx.MockTransport(handle)) as http:
-        result = await BgeReranker(
-            http, config(model="bge-reranker-v2-m3", blend=1.0)
-        ).rerank("query", [first, second, third], limit=3)
+        result = await BgeReranker(http, config(model="bge-reranker-v2-m3", blend=1.0)).rerank(
+            "query", [first, second, third], limit=3
+        )
 
     assert [entry.text for entry in result.sources] == ["second", "first", "third"]
     assert result.fallback is False
@@ -167,12 +166,10 @@ async def test_bge_blend_balances_cosine_and_reranker_scores() -> None:
     second = source("second", score=0.8)
     third = source("third", score=0.1)
     async with bge_client(httpx.MockTransport(handle)) as http:
-        result = await BgeReranker(
-            http, config(model="bge", blend=0.3)
-        ).rerank("query", [first, second, third], limit=2)
+        result = await BgeReranker(http, config(model="bge", blend=0.3)).rerank(
+            "query", [first, second, third], limit=2
+        )
 
-    # cosine: [1.0, 0.875, 0.0]; bge: [0.0, 1.0, 0.5]
-    # blend:  [0.70, 0.9125, 0.15]
     assert [entry.text for entry in result.sources] == ["second", "first"]
 
 
@@ -193,9 +190,9 @@ async def test_bge_blend_zero_keeps_cosine_order() -> None:
     first = source("first", score=0.9)
     second = source("second", score=0.1)
     async with bge_client(httpx.MockTransport(handle)) as http:
-        result = await BgeReranker(
-            http, config(model="bge", blend=0.0)
-        ).rerank("query", [first, second], limit=2)
+        result = await BgeReranker(http, config(model="bge", blend=0.0)).rerank(
+            "query", [first, second], limit=2
+        )
 
     assert [entry.text for entry in result.sources] == ["first", "second"]
 
@@ -212,9 +209,9 @@ async def test_bge_falls_back_when_a_candidate_is_missing() -> None:
     first = source("first")
     second = source("second")
     async with bge_client(httpx.MockTransport(handle)) as http:
-        result = await BgeReranker(
-            http, config(model="bge", blend=1.0)
-        ).rerank("query", [first, second], limit=2)
+        result = await BgeReranker(http, config(model="bge", blend=1.0)).rerank(
+            "query", [first, second], limit=2
+        )
 
     assert result.fallback is True
     assert result.sources == [first, second]
@@ -229,9 +226,9 @@ async def test_bge_falls_back_to_cosine_order_on_failure() -> None:
     first = source("first")
     second = source("second")
     async with bge_client(httpx.MockTransport(handle)) as http:
-        result = await BgeReranker(
-            http, config(model="bge", blend=0.3)
-        ).rerank("query", [first, second], limit=2)
+        result = await BgeReranker(http, config(model="bge", blend=0.3)).rerank(
+            "query", [first, second], limit=2
+        )
 
     assert result.fallback is True
     assert result.sources == [first, second]

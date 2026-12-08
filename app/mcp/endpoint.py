@@ -23,8 +23,6 @@ _PROBLEM_MEDIA_TYPE = "application/problem+json"
 
 
 class McpEndpointMiddleware:
-    """Authenticate ``/mcp`` traffic and hand it to the MCP application."""
-
     def __init__(
         self,
         app: ASGIApp,

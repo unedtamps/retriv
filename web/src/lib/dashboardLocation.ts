@@ -10,10 +10,8 @@ export const WORKSPACE_VIEWS: DashboardView[] = ['overview', 'documents', 'membe
 /**
  * Where a dashboard deep link points.
  *
- * The dashboard view and the selected workspace live in the URL so a browser
- * refresh or a shared link lands on the same spot instead of the default
- * landing page. Reading is defensive: anything the current user could not
- * have navigated to themselves is ignored.
+ * Reading is defensive: anything the current user could not have navigated to
+ * themselves is ignored.
  */
 export function readDashboardView(
   search: string,

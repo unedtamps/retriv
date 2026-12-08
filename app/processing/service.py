@@ -43,11 +43,6 @@ def initial_extract_status(media_type: str) -> str:
 async def enqueue_extract(
     session: AsyncSession, document: Document, settings: Settings
 ) -> ProcessingRun:
-    """Queue a document for extraction and indexing.
-
-    The document must already be flushed so the run's foreign key
-    resolves. Re-enqueueing a document that already has a run is a no-op.
-    """
     existing_run = await session.scalar(
         select(ProcessingRun).where(
             ProcessingRun.document_id == document.id,
@@ -80,14 +75,6 @@ async def enqueue_extract(
 async def enqueue_reextract(
     session: AsyncSession, document: Document, settings: Settings
 ) -> ProcessingRun:
-    """Queue a fresh extraction for an existing document.
-
-    Unlike ``enqueue_extract`` this never no-ops: every call creates a new
-    run, which is how an owner refreshes a document onto the current
-    pipeline -- new extractor, new vision stage -- without deleting and
-    re-uploading the file. The raw object stays where it is; the worker
-    fetches it again.
-    """
     run = ProcessingRun(
         id=uuid4(),
         document_id=document.id,
@@ -104,12 +91,6 @@ async def enqueue_reextract(
 async def enqueue_delete(
     session: AsyncSession, document: Document, settings: Settings
 ) -> ProcessingRun | None:
-    """Mark a document deleted and queue its cleanup.
-
-    The row is kept until the worker finishes because the artifact and
-    raw-object deletes order around it. It hard-deletes the document
-    last, which cascades to the chunks and their embedding vectors.
-    """
     if document.deleted_at is None:
         document.deleted_at = datetime.now(UTC)
     document.active_processing_run_id = None
@@ -153,12 +134,6 @@ async def enqueue_delete(
 
 
 def derived_document_status(document: Document, run: ProcessingRun | None) -> str:
-    """The document's state, derived from its active run.
-
-    There is no status column on the document: this is the single place
-    that decides what the API reports, so a document and its pipeline can
-    never disagree.
-    """
     if document.deleted_at is not None:
         return "deleting"
     if run is None:

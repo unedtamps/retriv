@@ -1,23 +1,3 @@
-"""Sequential reading of a document, as opposed to searching it.
-
-``ContextRetriever`` answers "which passage answers this question", which is a
-semantic question and it answers it with a vector search. It cannot answer "what
-comes after this chunk", because nothing in a vector search knows what comes after
-anything. This module holds that other axis: ``ordinal`` is a chunk's position in
-reading order within one processing run, so a window over it is a contiguous slice
-of the document.
-
-The two compose rather than compete. A search names the section that matters;
-navigation reads it. A heading retrieved on its own -- ``kind=heading`` -- names a
-section whose text is elsewhere in the document, and the ``ordinal`` in its label
-is where reading from would start.
-
-Every row here is loaded without a vector match behind it, exactly like the rows
-``ContextRetriever`` completes from, so every condition ``VALIDATE_CHUNKS``
-enforces is repeated: workspace scope, non-deleted document, active processing
-run, indexed embedding of the configured profile, and a recomputed content hash.
-"""
-
 import hashlib
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -70,8 +50,6 @@ metadata call into a memory problem.
 
 @dataclass(frozen=True)
 class OutlineSection:
-    """One heading's place in a document, and how much text sits under it."""
-
     section_key: str
     section_path: list[str]
     ordinal: int
@@ -81,13 +59,6 @@ class OutlineSection:
 
 @dataclass(frozen=True)
 class DocumentOutline:
-    """A document's section tree, as positions rather than prose.
-
-    ``sections`` is capped by the caller's limit; ``section_count`` is the
-    number that exists, so a caller can say "showing 20 of 140" without
-    counting the list it was handed.
-    """
-
     filename: str
     document_id: UUID
     sections: list[OutlineSection]
@@ -102,7 +73,6 @@ class DocumentOutline:
 
 
 def _embedding_join() -> Any:
-    """Pin a chunk to an embedding row belonging to the same run."""
     return and_(
         ChunkEmbedding.chunk_id == DocumentChunk.id,
         ChunkEmbedding.origin_workspace_id == DocumentChunk.origin_workspace_id,
@@ -128,14 +98,6 @@ class DocumentNavigator:
         start_ordinal: int = 0,
         limit: int = 20,
     ) -> NavigationWindow:
-        """Return up to ``limit`` chunks from ``start_ordinal`` forward.
-
-        Bounded twice: by ``limit`` from the caller and by
-        ``navigation_token_budget`` from the server. The token bound is what
-        keeps the response from becoming the problem ``get_document_link`` refuses
-        to create, so it is applied while rows are accumulated rather than by
-        trimming afterwards.
-        """
         if not workspace_ids:
             raise DocumentNotFound("No readable document is in scope.")
         if len(workspace_ids) != len(set(workspace_ids)):
@@ -207,17 +169,6 @@ class DocumentNavigator:
         workspace_ids: list[UUID],
         limit: int = 200,
     ) -> DocumentOutline:
-        """The document's headings, each with the ordinal and page it starts at.
-
-        Reading order is not a table of contents: it says where every chunk is,
-        not where a section begins. A caller that wants "Bab 3" needs the
-        latter, and the chunk rows already know it through ``section_key``.
-
-        The embedding ledger is not joined. A section exists whether or not its
-        chunks embedded, and an outline is metadata about the document rather
-        than a passage from it -- hiding unembedded sections would describe a
-        document that is not the one stored.
-        """
         if not workspace_ids:
             raise DocumentNotFound("No readable document is in scope.")
         if len(workspace_ids) != len(set(workspace_ids)):
@@ -312,8 +263,6 @@ class DocumentNavigator:
                 page_count = max(page_count, max(pages))
             path = list(section_path or [])
             if not path:
-                # A chunk with no heading is preamble, not a section; it still
-                # contributes to the page count but has no line in the outline.
                 continue
             key = str(section_key or "")
             counts[key] = counts.get(key, 0) + 1

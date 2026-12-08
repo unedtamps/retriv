@@ -75,9 +75,7 @@ def _load_chat(path: Path) -> list[Query]:
     queries: list[Query] = []
     for entry in payload.get("queries", []):
         relevant = {c["chunk_id"] for c in entry["citations"] if c.get("chunk_id")}
-        workspaces = {
-            UUID(c["workspace_id"]) for c in entry["citations"] if c.get("workspace_id")
-        }
+        workspaces = {UUID(c["workspace_id"]) for c in entry["citations"] if c.get("workspace_id")}
         if relevant and workspaces:
             queries.append(
                 Query(
@@ -108,9 +106,7 @@ def _load_golden(path: Path) -> list[Query]:
 
 def _ranks(relevant: set[str], ordered: list[ContextSource]) -> list[int]:
     return [
-        rank
-        for rank, source in enumerate(ordered, start=1)
-        if str(source.chunk_id) in relevant
+        rank for rank, source in enumerate(ordered, start=1) if str(source.chunk_id) in relevant
     ]
 
 
@@ -176,9 +172,7 @@ async def run(args: argparse.Namespace) -> int:
     retriever = ContextRetriever(settings, engine)
     client = httpx.AsyncClient(
         base_url=f"{settings.embedding_base_url.rstrip('/')}/",
-        headers={
-            "Authorization": f"Bearer {settings.embedding_api_key.get_secret_value()}"
-        },
+        headers={"Authorization": f"Bearer {settings.embedding_api_key.get_secret_value()}"},
         timeout=max(30.0, args.timeout_ms / 1000),
     )
 

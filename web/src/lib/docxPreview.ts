@@ -9,7 +9,6 @@ const RENDER_OPTIONS: Partial<Options> = {
   renderFooters: true,
   renderFootnotes: true,
   renderEndnotes: true,
-  // Comments and tracked changes are editing affordances, not document content.
   renderComments: false,
   renderChanges: false,
   // An altChunk is an embedded HTML part that the library mounts as an
@@ -75,7 +74,6 @@ export async function renderDocxMarkup(key: string, blob: Blob): Promise<string>
 export function cachedDocxMarkup(key: string): string | null {
   const markup = markupCache.get(key)
   if (markup === undefined) return null
-  // Touch: re-insert so the most recently used entry is last in insertion order.
   markupCache.delete(key)
   markupCache.set(key, markup)
   return markup

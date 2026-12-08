@@ -8,7 +8,6 @@ import { ChatAnswerCard, type CitationTarget } from './ChatAnswerCard'
 import { ChatHistoryDrawer } from './ChatHistoryDrawer'
 import { ChatProcessingBanner } from './ChatProcessingBanner'
 
-/** Distance from the bottom that still counts as "following the stream". */
 const FOLLOW_THRESHOLD_PX = 48
 
 const SUGGESTIONS_SINGLE = [
@@ -127,13 +126,9 @@ export function AgentChatPage({
   }, [])
 
   useEffect(() => {
-    // Streaming updates only follow the bottom while the user is already
-    // there. Scrolling up hands control back to the reader.
     if (followRef.current) scrollToBottom()
   }, [items, busy, scrollToBottom])
 
-  // The chat is its own viewport: the page around it stays put and only the
-  // transcript and composer scroll area move.
   useEffect(() => {
     document.body.classList.add('chat-viewport')
     return () => document.body.classList.remove('chat-viewport')

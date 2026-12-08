@@ -332,7 +332,6 @@ async def test_download_can_be_requested_inline_for_preview(
     auth_headers: dict[str, str],
     entities: SeededEntities,
 ) -> None:
-    """`inline` is what the preview needs: render, do not save."""
     content = pdf_bytes()
     created = await upload(client, auth_headers, entities.finance.id, "laporan 2026.pdf", content)
     document_id = created.json()["id"]
@@ -372,7 +371,6 @@ async def test_a_viewer_still_cannot_request_an_inline_download(
     auth_headers: dict[str, str],
     entities: SeededEntities,
 ) -> None:
-    """Inline is a disposition, not a permission: the role check is unchanged."""
     created = await upload(client, auth_headers, entities.legal.id, "report.pdf", pdf_bytes())
     viewer_login = await client.post(
         "/v1/auth/token",
@@ -416,12 +414,6 @@ async def test_download_accepts_an_api_key(
     entities: SeededEntities,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """The URL a get_document_link tool hands out is fetched with the same key.
-
-    This is the one route where an MCP credential is honoured, and it exists
-    so the agent can retrieve the bytes the tool pointed it at without the
-    file passing through the model.
-    """
     content = pdf_bytes()
     created = await upload(client, auth_headers, entities.finance.id, "report.pdf", content)
     async with db_session_factory() as session:
@@ -464,11 +456,6 @@ async def test_an_api_key_reaches_nothing_but_the_download(
     entities: SeededEntities,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """Widening one route must not widen the others.
-
-    The write endpoints stay JWT-only, so an agent key cannot upload or
-    delete even inside a workspace the same key can read from.
-    """
     created = await upload(client, auth_headers, entities.finance.id, "report.pdf", pdf_bytes())
     async with db_session_factory() as session:
         key = await mint_api_key(session, user_id=entities.user.id, name="agent")
@@ -510,12 +497,6 @@ async def test_reindex_queues_a_fresh_extract_run(
     entities: SeededEntities,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """The reindex creates a second extract run and moves the active pointer.
-
-    The original run is marked terminal first, because a document whose
-    upload is still queued refuses a reindex -- that is the conflict guard
-    doing its job.
-    """
     created = await upload(client, auth_headers, entities.finance.id, "report.pdf", pdf_bytes())
     document_id = UUID(created.json()["id"])
     url = f"/v1/workspaces/{entities.finance.id}/documents/{document_id}"
@@ -551,7 +532,6 @@ async def test_reindex_refuses_while_a_run_is_in_flight(
     auth_headers: dict[str, str],
     entities: SeededEntities,
 ) -> None:
-    """The upload's run is still queued, so the reindex must wait behind it."""
     created = await upload(client, auth_headers, entities.finance.id, "report.pdf", pdf_bytes())
     url = f"/v1/workspaces/{entities.finance.id}/documents/{created.json()['id']}"
 
@@ -566,7 +546,6 @@ async def test_reindex_is_owner_only(
     auth_headers: dict[str, str],
     entities: SeededEntities,
 ) -> None:
-    """A viewer of the workspace cannot re-run a whole pipeline."""
     created = await upload(client, auth_headers, entities.legal.id, "report.pdf", pdf_bytes())
     url = f"/v1/workspaces/{entities.legal.id}/documents/{created.json()['id']}/reindex"
     login = await client.post(
@@ -601,7 +580,6 @@ async def test_reindex_refuses_a_workspace_whose_link_is_deleted(
     entities: SeededEntities,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """A deleted link cannot re-run the canonical document for other workspaces."""
     content = pdf_bytes()
     finance = await upload(client, auth_headers, entities.finance.id, "report.pdf", content)
     await upload(client, auth_headers, entities.legal.id, "laporan.pdf", content)
@@ -625,7 +603,6 @@ async def test_reindex_refuses_a_workspace_whose_link_is_deleted(
     )
     assert refused.status_code == 404
 
-    # The live link in the other workspace is still allowed to reindex it.
     allowed = await client.post(
         f"/v1/workspaces/{entities.legal.id}/documents/{document_id}/reindex",
         headers=auth_headers,
@@ -640,12 +617,6 @@ async def test_delete_marks_the_document_and_queues_the_cleanup(
     object_storage: InMemoryObjectStorage,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """The row survives the request.
-
-    The worker needs the embedding ledger to remove the vectors, so the
-    document is only removed once that cleanup has happened. The raw object
-    goes immediately because nothing downstream needs it.
-    """
     content = pdf_bytes()
     created = await upload(client, auth_headers, entities.finance.id, "report.pdf", content)
     document_id = UUID(created.json()["id"])
@@ -973,13 +944,6 @@ async def test_document_list_excludes_a_document_being_deleted(
     entities: SeededEntities,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """The row outlives the delete call on purpose, so it has to be
-    filtered out of the list explicitly.
-
-    Without the filter the document reappears on the next refresh --
-    undownloadable and already unsearchable -- and stays there for as
-    long as the worker is not running to remove it.
-    """
     created = await upload(client, auth_headers, entities.finance.id, "report.pdf", pdf_bytes())
     document_id = created.json()["id"]
     url = f"/v1/workspaces/{entities.finance.id}/documents/{document_id}"
@@ -1024,11 +988,6 @@ async def test_viewer_can_list_documents_but_cannot_delete_one(
     client: httpx.AsyncClient,
     entities: SeededEntities,
 ) -> None:
-    """can_delete is false for a viewer, and the API agrees with it.
-
-    A client that ignored the capability and rendered the button anyway
-    would get this 403 rather than a partial success.
-    """
     owner_login = await client.post(
         "/v1/auth/token",
         data={"username": "alice", "password": "correct-horse-battery-staple"},
@@ -1196,7 +1155,6 @@ async def test_reuploading_to_a_workspace_reactivates_its_deleted_link(
 
 
 def test_a_deck_is_validated_like_the_other_office_packages(tmp_path: Path) -> None:
-    """The OOXML checks apply to a deck by naming its own main part."""
     from app.core.config import get_settings
     from app.documents.validation import PPTX_MEDIA_TYPE, validate_document
 
@@ -1216,13 +1174,12 @@ def test_a_deck_is_validated_like_the_other_office_packages(tmp_path: Path) -> N
 
 
 def test_a_renamed_zip_without_presentation_parts_is_refused(tmp_path: Path) -> None:
-    """An .pptx extension on something that is not a deck must not pass."""
     from app.core.config import get_settings
     from app.core.errors import AppError
     from app.documents.validation import validate_document
 
     path = tmp_path / "fake.pptx"
-    path.write_bytes(docx_bytes())  # a real OOXML package, wrong kind
+    path.write_bytes(docx_bytes())
     staged = StagedUpload(
         path=path,
         original_filename="fake.pptx",
@@ -1237,11 +1194,6 @@ def test_a_renamed_zip_without_presentation_parts_is_refused(tmp_path: Path) -> 
 
 
 def test_a_deck_over_the_slide_cap_is_refused_before_conversion(tmp_path: Path) -> None:
-    """The deck is measured by its own slide table, not by rendering it first.
-
-    Converting first and refusing after would spend a minute of LibreOffice on
-    a file that was never going to be accepted.
-    """
     from app.core.config import get_settings
     from app.core.errors import AppError
     from app.documents.validation import validate_document

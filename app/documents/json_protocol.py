@@ -43,8 +43,6 @@ _UNSAFE_NAME_CHARACTERS = frozenset("'\"\\;`")
 
 
 class JsonProtocolError(ValueError):
-    """The bytes do not follow the ``retriv-json`` protocol."""
-
     def __init__(self, code: str, detail: str) -> None:
         self.code = code
         self.detail = detail
@@ -53,8 +51,6 @@ class JsonProtocolError(ValueError):
 
 @dataclass(frozen=True)
 class JsonLimits:
-    """The caps one protocol parse must stay inside."""
-
     max_bytes: int
     max_depth: int
     max_nodes: int
@@ -81,12 +77,6 @@ class JsonLimits:
 
 @dataclass(frozen=True)
 class JsonTableRows:
-    """One validated table, with records already normalised to column order.
-
-    ``schema`` keeps the declared type/nullability beside the row data for the
-    run manifest; the row store itself only needs the names and values.
-    """
-
     name: str
     columns: list[str]
     rows: list[dict[str, Any]]
@@ -95,8 +85,6 @@ class JsonTableRows:
 
 @dataclass(frozen=True)
 class JsonData:
-    """The validated product of one JSON payload."""
-
     tables: list[JsonTableRows]
 
 
@@ -125,16 +113,12 @@ class JsonEnvelopeSchema(BaseModel):
 
 
 def json_schema() -> dict[str, Any]:
-    """The protocol's JSON Schema, generated from the same models we validate."""
-
     schema = JsonEnvelopeSchema.model_json_schema()
     schema["title"] = f"{JSON_PROTOCOL} v{JSON_PROTOCOL_VERSION}"
     return schema
 
 
 def validate_json_protocol(data: bytes, limits: JsonLimits) -> JsonData:
-    """Parse and validate one protocol payload, returning normalised rows."""
-
     text = _decode(data, limits)
     value = _parse(text, limits)
     _walk(value, limits)
@@ -232,8 +216,6 @@ def _limited_int(value: str, limits: JsonLimits) -> int:
 
 
 def _walk(value: Any, limits: JsonLimits) -> None:
-    """Bound depth, node count and string size before schema validation."""
-
     stack: list[tuple[Any, int]] = [(value, 0)]
     nodes = 0
     while stack:
@@ -469,7 +451,7 @@ def _check_column_type(value: Any, column_type: ColumnType, path: str) -> None:
         valid = isinstance(value, dict)
     elif column_type == "array":
         valid = isinstance(value, list)
-    else:  # null
+    else:
         valid = value is None
     if not valid:
         expected = "null" if column_type == "null" else column_type

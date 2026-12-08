@@ -202,7 +202,6 @@ SEARCH_VECTORS = (
 
 
 def _not_superseded_link_clause() -> Any:
-    """True when ``DocumentWorkspace`` is not a superseded member of a supersedes group."""
     return ~exists().where(
         DocumentVersionMember.workspace_id == DocumentWorkspace.workspace_id,
         DocumentVersionMember.document_id == DocumentWorkspace.document_id,
@@ -216,7 +215,6 @@ async def attach_version_signals(
     session: Any,
     sources: list[ContextSource],
 ) -> list[ContextSource]:
-    """Enrich retrieved/read ``ContextSource`` items with workspace version signals."""
     if not sources:
         return sources
     signals = await load_workspace_version_signals(
@@ -254,30 +252,6 @@ async def attach_version_signals(
 
 
 def section_anchors(sources: Sequence[ContextSource]) -> list[str]:
-    """Section keys worth completing, in the rank order of the chunks naming them.
-
-    A heading is topically concentrated, so against a vague query it outscores the
-    prose belonging to it: on a 57-page regulation document "Article 16: General
-    framework" retrieved at 0.81 while Regulation 16.01-16.06 did not appear at all,
-    and the agent reported the article's content as absent from a document that
-    contained it.
-
-    Reading order does not repair that, because the content is rarely adjacent. When
-    the extractor meets "Pasal 16" followed by numbered sub-provisions it files the
-    prose under paths that *end* in "16.01", "16.02" and so on -- none of which
-    equal the article's own key. Completing an anchor therefore means its own section plus
-    every section beneath it, which is a hierarchy question rather than a positional
-    one.
-
-    Every retrieved chunk anchors, not only the bare headings. A parent heading whose
-    intro was merged into one chunk with its lead paragraph is not marked as a
-    heading, yet it is exactly the chunk whose sub-sections went missing.
-
-    A chunk with no headings encodes to the empty array, which has no descendants, so
-    it anchors only itself. In a document that is entirely headingless -- a badly
-    scanned PDF, say -- that degrades to pulling the few chunks that share its key,
-    which is the preamble the match came from and no worse than returning it alone.
-    """
     anchors: list[str] = []
     seen: set[str] = set()
     for source in sources:
@@ -290,11 +264,6 @@ def section_anchors(sources: Sequence[ContextSource]) -> list[str]:
 
 
 def _section_clause(anchors: Sequence[str]) -> Any:
-    """Build ``(key = a OR key LIKE a's descendants) OR ...`` for a bounded anchor set.
-
-    Kept as an expression rather than interpolated SQL text so the values stay bound
-    parameters and cannot carry identifiers out of the statement.
-    """
     return or_(
         *(
             or_(
@@ -332,17 +301,11 @@ class ContextRetriever:
             timeout=settings.embedding_timeout_seconds,
         )
         self._bm25_available = False
-        self._query_cache: OrderedDict[
-            tuple[str, str, int, str], tuple[list[float], float]
-        ] = OrderedDict()
+        self._query_cache: OrderedDict[tuple[str, str, int, str], tuple[list[float], float]] = (
+            OrderedDict()
+        )
 
     async def _rerank_config(self) -> RerankConfig | None:
-        """The admin's optional rerank setting, or None when it is off.
-
-        The row is read per search so an admin's change applies to the next
-        tool call. A missing row is the normal default; a database error is
-        treated as "off" rather than turning a retrieval into a failure.
-        """
         try:
             async with self._sessions() as session:
                 row = await session.get(RetrievalSetting, 1)
@@ -390,26 +353,6 @@ class ContextRetriever:
         document_id: UUID | None = None,
         include_superseded: bool = False,
     ) -> list[ContextSource]:
-        """Return up to ``limit`` vector matches, plus the sections they belong to.
-
-        ``budget`` is how many sources the caller can accept overall. It is
-        distinct from ``limit`` because the two clamp different things: ``limit`` bounds
-        how many similarity matches one search may contribute, while ``budget`` bounds
-        the total. Without it, a full page of matches leaves no room to complete a
-        section -- which is exactly the case that matters, since a section named
-        without its content is only visible when the search returned its quota.
-
-        ``min_score`` overrides the deployment's relevance floor for this call
-        only; ``None`` keeps the configured ``min_relevance_score``.
-
-        ``document_id`` narrows the search to one document; it must still be
-        inside ``workspace_ids``. Section completion is narrowed with it, or a
-        same-named section in another document could leak into the answer.
-
-        By default, documents confirmed as superseded by a newer revision in the
-        same workspace are excluded unless ``include_superseded=True`` or the
-        caller explicitly targets that ``document_id``.
-        """
         if not workspace_ids:
             raise RetrievalUnavailable("A verified non-empty workspace scope is required")
         if len(workspace_ids) != len(set(workspace_ids)):
@@ -468,12 +411,6 @@ class ContextRetriever:
             return sources
 
     async def _has_bm25(self) -> bool:
-        """Whether the scoped database has a usable ParadeDB BM25 index.
-
-        The check is cached only once it succeeds: a migration that creates the
-        index after the retriever was constructed should still be picked up on
-        the next search.
-        """
         if not self._is_postgres or self._bm25_available:
             return self._bm25_available
         try:
@@ -490,10 +427,7 @@ class ContextRetriever:
         self._bm25_available = found is not None
         return self._bm25_available
 
-    def _text_select(
-        self, workspace_ids: list[UUID], *, include_superseded: bool = False
-    ) -> Any:
-        """The shared validated text-search row shape and scope."""
+    def _text_select(self, workspace_ids: list[UUID], *, include_superseded: bool = False) -> Any:
         link_conditions: list[Any] = [
             DocumentWorkspace.document_id == DocumentChunk.document_id,
             DocumentWorkspace.workspace_id.in_(workspace_ids),
@@ -549,13 +483,6 @@ class ContextRetriever:
         *,
         include_superseded: bool = False,
     ) -> list[ContextSource]:
-        """Rank chunks containing any of the query's terms with ParadeDB.
-
-        Called only when the exact substring query found nothing. The tool's
-        identifier behaviour is therefore unchanged: an exact hit always wins
-        outright, and BM25 is the fallback for a long keyword string whose
-        terms are spread across the chunk.
-        """
         bm25_query = " ".join(BM25_QUERY_RE.findall(query.lower()))
         if not bm25_query:
             return []
@@ -588,7 +515,6 @@ class ContextRetriever:
         document_id: UUID | None = None,
         include_superseded: bool = False,
     ) -> list[ContextSource]:
-        """Chunks matching ``query`` literally, then by its lexical terms."""
         if not workspace_ids:
             raise RetrievalUnavailable("A verified non-empty workspace scope is required")
         if len(workspace_ids) != len(set(workspace_ids)):
@@ -632,18 +558,6 @@ class ContextRetriever:
         return await self._attach_signals(sources)
 
     async def _embed_query(self, query: str) -> list[float]:
-        """The query's vector, reusing an identical recent embedding.
-
-        The embedding call is the largest share of a search (~67% in the
-        2026-11-09 measurements), and the same query arrives more than once:
-        an agent retrying a turn, a user re-asking, a follow-up built on the
-        same words. Identical text under the same model, profile and
-        dimensions always embeds to the same vector, so a short-lived cache
-        trades a bounded slice of memory for skipping that round trip.
-        Entries expire rather than being invalidated, because the key carries
-        the model, profile and dimensions: a settings change simply stops
-        hitting the old keys and the cap evicts them.
-        """
         key = (
             self._settings.embedding_model,
             self._settings.embedding_profile,
@@ -701,14 +615,6 @@ class ContextRetriever:
         document_id: UUID | None,
         include_superseded: bool = False,
     ) -> list[ContextSource]:
-        """The nearest ``limit`` indexed chunks, servable by construction.
-
-        The ordering is on raw cosine distance because that is what lets the
-        planner use the HNSW index. The relevance floor is applied after the
-        fetch, so the semantics match what Qdrant's were: the index returns
-        the nearest ``limit`` rows and anything under the floor is dropped
-        here. A match that falls below it costs a slot, exactly as before.
-        """
         rows = await self._fetch_vector_rows(
             vector,
             workspace_ids,
@@ -776,9 +682,7 @@ class ContextRetriever:
                 continue
             text_hash = hashlib.sha256(str(row["text"]).encode()).hexdigest()
             if text_hash != row["content_hash"]:
-                raise RetrievalUnavailable(
-                    "PostgreSQL chunk text does not match its content hash"
-                )
+                raise RetrievalUnavailable("PostgreSQL chunk text does not match its content hash")
             sources.append(
                 ContextSource(
                     workspace_id=UUID(str(row["workspace_id"])),
@@ -800,20 +704,11 @@ class ContextRetriever:
         return sources
 
     def _text_sources(self, rows: Sequence[Any]) -> list[ContextSource]:
-        """Text-search rows in the same shape a vector match produces.
-
-        The score is 1.0 rather than a similarity: text search is lexical and
-        the row order carries the ranking. Inventing a comparable number would
-        invite a caller to compare it against the vector relevance floor, which
-        does not apply here.
-        """
         sources: list[ContextSource] = []
         for row in rows:
             text_value = str(row[5])
             if hashlib.sha256(text_value.encode()).hexdigest() != row[7]:
-                raise RetrievalUnavailable(
-                    "PostgreSQL chunk text does not match its content hash"
-                )
+                raise RetrievalUnavailable("PostgreSQL chunk text does not match its content hash")
             sources.append(
                 ContextSource(
                     workspace_id=UUID(str(row[1])),
@@ -843,17 +738,6 @@ class ContextRetriever:
         document_id: UUID | None,
         include_superseded: bool = False,
     ) -> list[ContextSource]:
-        """Fill in the sections the matched chunks belong to, under the same validation.
-
-        Every condition the vector search's join enforces is repeated here -- workspace
-        scope, non-deleted document, active processing run, indexed embedding, matching
-        content hash -- because these rows are not backed by a match in this search and
-        would otherwise reach the model unvetted.
-
-        Each anchor takes at most ``section_expand_chunks``. A large section must not
-        starve the anchors ranked below it just because its own chunks come first in
-        reading order.
-        """
         anchors = section_anchors(sources)
         width = self._settings.section_expand_chunks
         if not anchors or width <= 0:

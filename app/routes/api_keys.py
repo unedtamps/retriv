@@ -43,11 +43,7 @@ async def create_api_key(
     session: Annotated[AsyncSession, Depends(get_session)],
     response: Response,
 ) -> ApiKeyCreatedResponse:
-    """Mint a key. The plaintext is in this response and nowhere else.
-
-    The row count cap exists so a runaway script cannot fill the table with
-    credentials nobody will ever use.
-    """
+    """Mint a key. The plaintext is in this response and nowhere else."""
     active_count = int(
         await session.scalar(
             select(func.count())

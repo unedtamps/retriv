@@ -29,14 +29,7 @@ async def readiness(
     storage: StorageDependency,
     scanner: ScannerDependency,
 ) -> dict[str, str]:
-    """Report ready only when every dependency can actually serve traffic.
-
-    The vector extension is checked because this process answers questions
-    from it: a process that reports ready and then 503s on the first chat is
-    worse than one that stays unready. The check is one SELECT against the
-    same session the query path uses, so it also proves the database is
-    migrated.
-    """
+    """Report ready only when every dependency can actually serve traffic."""
     try:
         await session.execute(text("SELECT 1"))
         await check_vector_extension(session)
@@ -48,9 +41,7 @@ async def readiness(
 
 
 async def check_vector_extension(session: AsyncSession) -> None:
-    installed = await session.scalar(
-        text("SELECT 1 FROM pg_extension WHERE extname = 'vector'")
-    )
+    installed = await session.scalar(text("SELECT 1 FROM pg_extension WHERE extname = 'vector'"))
     if installed != 1:
         raise SQLAlchemyError("The pgvector extension is not installed")
 

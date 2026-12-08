@@ -505,6 +505,7 @@ BEGIN
                     public.processing_runs TO retriv_reader;
 END $$;"""
 
+
 def split_statements(sql: str) -> list[str]:
     """Split the baseline into single statements for asyncpg.
 

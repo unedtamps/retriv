@@ -1,25 +1,3 @@
-"""Tables, serialized one grid row per line so a table can be split on rows.
-
-A table read as one line of text -- ``row, column = value`` for every cell,
-all run together -- carries a cell's row label and column label with its
-value, but gives a splitter no boundary to cut on. When a table is longer
-than the chunk budget the cut lands inside a cell, and chunks end with
-fragments like ``Page No. =``.
-
-A table is not a paragraph. Its rows are the natural unit, and a row is the
-unit a reader thinks in. So the table is serialized one row per line, and the
-chunker's line-based packer cuts on row boundaries instead. The header is
-repeated in every part: a part of a table that does not say which columns it
-holds is a table of anonymous numbers.
-
-Nothing here decides what a table *means*. The column labels are the ones
-the detector produced, so a table whose header was not detected keeps the
-positional labels it has rather than being given a header this module guessed
-at. The first column is taken as the row label because that is the shape the
-detectors produce, and a table whose first column is really a data column
-keeps that reading rather than being corrected here.
-"""
-
 HEADER_SEPARATOR = " | "
 """Between the cells of the header line. A body line never contains it."""
 
@@ -28,7 +6,6 @@ VALUE_SEPARATOR = " = "
 
 
 def clean_cell(value: object) -> str:
-    """One cell as flat text: newlines and markdown line breaks become spaces."""
     text = str(value if value is not None else "")
     return " ".join(text.replace("<br>", " ").split())
 
@@ -115,7 +92,6 @@ def markdown_table_cells(table_text: str) -> tuple[list[str], list[list[str]]] |
 
 
 def split_markdown_row(line: str) -> list[str]:
-    """One markdown table line as cells, without the outer pipes."""
     text = line.strip()
     if text.startswith("|"):
         text = text[1:]
@@ -125,7 +101,6 @@ def split_markdown_row(line: str) -> list[str]:
 
 
 def is_separator_row(line: str) -> bool:
-    """Whether a markdown table line is the dashes separator under a header."""
     cells = split_markdown_row(line)
     return (
         bool(cells)

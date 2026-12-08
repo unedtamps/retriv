@@ -56,14 +56,6 @@ def set_resource_limits(args: argparse.Namespace) -> None:
 
 
 def write_images(args: argparse.Namespace, images: list[ExtractedImage]) -> list[dict[str, object]]:
-    """Write the pictures out, and say which ones made it.
-
-    The pictures cross the process boundary as files rather than inside the
-    chunk payload: a base64 PNG in a JSON document is a third larger than
-    the PNG and is read, parsed and rewritten for every document that has
-    one. Files are also capped one by one, so one oversized picture cannot
-    take the whole payload with it.
-    """
     if not images:
         return []
     images_dir = args.output_dir / "images"

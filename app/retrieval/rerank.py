@@ -66,21 +66,10 @@ def _candidate_state(query: str, source: ContextSource) -> str:
     section = " / ".join(source.section_path)
     if section:
         location += f" [section: {section}]"
-    return (
-        f"Query: {query}\n\n"
-        f"Candidate 1{location}:\n{source.text[:MAX_CANDIDATE_CHARS]}"
-    )
+    return f"Query: {query}\n\nCandidate 1{location}:\n{source.text[:MAX_CANDIDATE_CHARS]}"
 
 
 class LayaReranker:
-    """Score passages with the local Laya decision model.
-
-    ``client`` is the embedding client: the same LM Studio instance serves
-    Qwen embeddings and Laya decisions, so the base URL and bearer token are
-    already on it. The relative ``systemone`` path keeps that assumption in
-    one place.
-    """
-
     def __init__(
         self,
         client: httpx.AsyncClient,
@@ -176,9 +165,7 @@ class LayaReranker:
                 "questions": {
                     "c1": {
                         "type": "score",
-                        "instructions": (
-                            "Rate candidate 1 for how directly it answers the query."
-                        ),
+                        "instructions": ("Rate candidate 1 for how directly it answers the query."),
                         "criteria": SCORE_CRITERIA,
                     }
                 },
@@ -205,13 +192,6 @@ class LayaReranker:
 
 
 def _normalize(values: list[float]) -> list[float]:
-    """Min-max scale one query's scores into [0, 1].
-
-    Cosine and cross-encoder scores live on different scales (cosine is
-    bounded near 1, BGE logits are unbounded), so blending them needs a
-    per-query scale. A constant list carries no ranking signal and becomes
-    neutral instead of dividing by zero.
-    """
     low, high = min(values), max(values)
     if high == low:
         return [0.5] * len(values)
@@ -219,14 +199,6 @@ def _normalize(values: list[float]) -> list[float]:
 
 
 class BgeReranker:
-    """Score and blend passages with a local llama.cpp cross-encoder.
-
-    The server exposes an OpenAI-shaped ``/v1/rerank`` endpoint when it is
-    started with ``--reranking``. One request carries the whole pool; the
-    response's ``relevance_score`` is a raw logit, so ``min_score`` (a Laya
-    rubric value) does not apply and is ignored.
-    """
-
     def __init__(
         self,
         client: httpx.AsyncClient,
@@ -285,8 +257,7 @@ class BgeReranker:
                 )
             ]
         ordered = [
-            candidates[index]
-            for _, index in sorted(keyed, key=lambda item: (-item[0], item[1]))
+            candidates[index] for _, index in sorted(keyed, key=lambda item: (-item[0], item[1]))
         ]
         logger.debug(
             "bge rerank: %d -> %d sources, blend %.2f, %d ms, %d tokens",
@@ -313,9 +284,7 @@ class BgeReranker:
             json={
                 "model": self._config.model,
                 "query": query,
-                "documents": [
-                    source.text[:MAX_CANDIDATE_CHARS] for source in candidates
-                ],
+                "documents": [source.text[:MAX_CANDIDATE_CHARS] for source in candidates],
             },
             timeout=self._config.timeout_ms / 1000,
         )

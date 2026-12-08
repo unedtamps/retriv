@@ -1,15 +1,3 @@
-"""Automatic document intelligence extraction and canonical profiling.
-
-When a document finishes extraction (prose or tabular), Retriv builds a compact
-digest of its opening pages, outline headings, and closing block (or sheet
-schema + sample rows for tabular files) and extracts structured metadata using
-the deployment's configured ``AgentModelSetting``.
-
-If no chat model is configured yet, or if the model call fails or returns
-malformed output, extraction falls back cleanly to a deterministic ``basic``
-heuristic profile so ingestion never breaks.
-"""
-
 from __future__ import annotations
 
 import json
@@ -25,7 +13,7 @@ from uuid import UUID
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agents.chat import ChatProviderError, OpenAICompatibleChatProvider
+from app.agents.chat import ChatProvider, ChatProviderError
 from app.agents.model_settings import (
     AgentModelConfig,
     fresh_session_id,
@@ -144,7 +132,6 @@ _SYSTEM_PROMPT = (
 
 
 def normalize_entity_name(name: str) -> str:
-    """Normalize an entity name for matching across filings and documents."""
     cleaned = re.sub(r"[^\w\s]", " ", name.lower(), flags=re.UNICODE)
     tokens = [token for token in cleaned.split() if token]
     if not tokens:
@@ -158,7 +145,6 @@ def normalize_entity_name(name: str) -> str:
 
 
 def normalize_entity_entries(raw: Any, *, max_items: int = 8) -> list[dict[str, Any]]:
-    """Validate and deduplicate LLM-extracted entity entries."""
     if not isinstance(raw, list):
         return []
     allowed_types = {"company", "org", "person", "product", "regulator"}
@@ -229,7 +215,6 @@ def build_search_text(
     topics: list[str],
     summary: str | None,
 ) -> str:
-    """Flatten structured profile fields into a lowercase search string."""
     parts: list[str] = []
     for value in (
         title,
@@ -259,7 +244,6 @@ def build_search_text(
     if summary and summary.strip():
         parts.append(summary.strip())
 
-    # Deduplicate consecutive / identical lowered fragments while preserving order.
     seen: set[str] = set()
     unique: list[str] = []
     for part in parts:
@@ -486,11 +470,6 @@ async def build_prose_digest(
     document: Document,
     run_id: UUID,
 ) -> tuple[str, str | None]:
-    """Assemble opening pages, document outline, and closing text for a prose run.
-
-    Uses bounded SQL queries so long multi-thousand-chunk documents never load
-    every chunk's text into worker memory just to build a compact digest.
-    """
     opening_rows = (
         await session.execute(
             select(
@@ -524,31 +503,39 @@ async def build_prose_digest(
         last_opening_ordinal = int(ordinal)
 
     heading_ordinals = (
-        await session.execute(
-            select(func.min(DocumentChunk.ordinal).label("first_ordinal"))
-            .where(
-                DocumentChunk.processing_run_id == run_id,
-                DocumentChunk.section_key.notin_(("", "[]")),
+        (
+            await session.execute(
+                select(func.min(DocumentChunk.ordinal).label("first_ordinal"))
+                .where(
+                    DocumentChunk.processing_run_id == run_id,
+                    DocumentChunk.section_key.notin_(("", "[]")),
+                )
+                .group_by(DocumentChunk.section_key)
+                .order_by(func.min(DocumentChunk.ordinal))
+                .limit(_MAX_HEADINGS)
             )
-            .group_by(DocumentChunk.section_key)
-            .order_by(func.min(DocumentChunk.ordinal))
-            .limit(_MAX_HEADINGS)
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
 
     headings: list[str] = []
     seen_headings: set[str] = set()
     if heading_ordinals:
         heading_paths = (
-            await session.execute(
-                select(DocumentChunk.section_path)
-                .where(
-                    DocumentChunk.processing_run_id == run_id,
-                    DocumentChunk.ordinal.in_(heading_ordinals),
+            (
+                await session.execute(
+                    select(DocumentChunk.section_path)
+                    .where(
+                        DocumentChunk.processing_run_id == run_id,
+                        DocumentChunk.ordinal.in_(heading_ordinals),
+                    )
+                    .order_by(DocumentChunk.ordinal)
                 )
-                .order_by(DocumentChunk.ordinal)
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
     else:
         heading_paths = [section_path for _, _, _, section_path in opening_rows]
 
@@ -565,16 +552,20 @@ async def build_prose_digest(
     closing_text = ""
     if last_opening_ordinal is not None:
         closing_rows = (
-            await session.execute(
-                select(DocumentChunk.text)
-                .where(
-                    DocumentChunk.processing_run_id == run_id,
-                    DocumentChunk.ordinal > last_opening_ordinal,
+            (
+                await session.execute(
+                    select(DocumentChunk.text)
+                    .where(
+                        DocumentChunk.processing_run_id == run_id,
+                        DocumentChunk.ordinal > last_opening_ordinal,
+                    )
+                    .order_by(DocumentChunk.ordinal.desc())
+                    .limit(5)
                 )
-                .order_by(DocumentChunk.ordinal.desc())
-                .limit(5)
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         for text in closing_rows:
             if text and text.strip():
                 closing_text = text.strip()[:_MAX_CLOSING_CHARS]
@@ -601,7 +592,6 @@ async def build_tabular_digest(
     document: Document,
     run: ProcessingRun,
 ) -> tuple[str, str | None]:
-    """Assemble sheet catalogue and sample rows for a tabular run."""
     catalogue = run.csv_columns if isinstance(run.csv_columns, list) else []
     sections: list[str] = [
         f"Filename: {document.original_filename}",
@@ -646,7 +636,6 @@ async def load_workspace_entity_vocabulary(
     document_id: UUID,
     limit: int = _MAX_WORKSPACE_ENTITIES,
 ) -> list[str]:
-    """Return top canonical entity names already used in this document's workspaces."""
     workspace_ids = list(
         (
             await session.scalars(
@@ -697,13 +686,8 @@ async def enrich_document(
     document_id: UUID,
     run_id: UUID | None = None,
     commit: bool = True,
-    provider_factory: Callable[[AgentModelConfig, str], OpenAICompatibleChatProvider] | None = None,
+    provider_factory: Callable[[AgentModelConfig, str], ChatProvider] | None = None,
 ) -> DocumentProfile | None:
-    """Build and persist the canonical ``DocumentProfile`` for one ready document.
-
-    Uses the singleton ``AgentModelSetting`` when configured, falling back to a
-    deterministic ``basic`` profile if unconfigured or on any model error.
-    """
     document = await session.get(Document, document_id)
     if document is None or document.deleted_at is not None:
         return None

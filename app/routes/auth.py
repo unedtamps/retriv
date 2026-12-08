@@ -98,11 +98,7 @@ async def refresh_access_token(
     session: Annotated[AsyncSession, Depends(get_session)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> RefreshTokenResponse:
-    """Exchange a refresh token for a fresh pair.
-
-    Rotating: the presented token dies here and a new one is returned. The
-    client must persist the replacement or the session ends.
-    """
+    """Exchange a refresh token for a fresh pair."""
     user, refresh = await rotate_refresh_token(session, payload.refresh_token, settings)
     token, expires_in = create_access_token(user, settings)
     response.headers.update(NO_STORE)
@@ -119,10 +115,6 @@ async def sign_out(
     payload: RefreshRequest,
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> Response:
-    """End the session the refresh token belongs to.
-
-    Always 204, including for a token the server has never seen: an error
-    here would be a way to test guesses against the token store.
-    """
+    """End the session the refresh token belongs to."""
     await revoke_refresh_token(session, payload.refresh_token)
     return Response(status_code=204, headers=NO_STORE)

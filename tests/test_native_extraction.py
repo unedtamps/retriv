@@ -1,11 +1,3 @@
-"""The native markdown extractor and the chunker behind it.
-
-The unit tests pin the packer's contract -- reading order, the section
-path, the page numbers, the token budget, the row-wise table split -- and
-the integration tests run real PDFs and a real DOCX through the extractor,
-including a scanned page read by OCR and the sandboxed subprocess.
-"""
-
 import re
 from io import BytesIO
 from pathlib import Path
@@ -110,9 +102,7 @@ def test_markdown_blocks_are_parsed_in_reading_order() -> None:
 
 
 def test_a_dead_column_is_dropped_from_a_markdown_table() -> None:
-    cells = markdown_table_cells(
-        "|Name||Age|\n|---|---|---|\n|Ada||36|\n|Alan||41|\n"
-    )
+    cells = markdown_table_cells("|Name||Age|\n|---|---|---|\n|Ada||36|\n|Alan||41|\n")
 
     assert cells == (["Name", "Age"], [["Ada", "36"], ["Alan", "41"]])
 
@@ -280,24 +270,19 @@ def test_ocr_lines_keep_normalized_boxes(
 def test_ocr_page_lines_reads_two_column_prose_in_column_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Scanned multi-column prose reads left column top-to-bottom, then right column."""
     import pymupdf
 
     class FakeOcr:
         def read(self, pixmap: pymupdf.Pixmap) -> list[tuple[float, float, float, float, str]]:
             w = float(pixmap.width)
             return [
-                # Full-width title banner
                 (w * 0.10, 20.0, w * 0.80, 24.0, "Annual Architecture Review 2026"),
-                # Left column prose (3 lines)
                 (w * 0.06, 90.0, w * 0.36, 18.0, "Left column first paragraph begins here."),
                 (w * 0.06, 120.0, w * 0.36, 18.0, "Left column second line continues cleanly."),
                 (w * 0.06, 150.0, w * 0.36, 18.0, "Left column third line finishes thought."),
-                # Right column prose at matching Y coordinates (3 lines)
                 (w * 0.56, 90.0, w * 0.36, 18.0, "Right column starts after left completes."),
                 (w * 0.56, 120.0, w * 0.36, 18.0, "Right column second line discusses scale."),
                 (w * 0.56, 150.0, w * 0.36, 18.0, "Right column third line concludes section."),
-                # Full-width footer
                 (
                     w * 0.10,
                     240.0,
@@ -326,7 +311,6 @@ def test_ocr_page_lines_reads_two_column_prose_in_column_order(
 def test_ocr_page_lines_keeps_financial_statement_rows_intact(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Two-column label/value financial statements stay row-by-row, not column-split."""
     import pymupdf
 
     class FakeOcr:
@@ -361,9 +345,7 @@ def test_an_image_block_becomes_a_marker_line() -> None:
 
 
 def test_a_single_line_longer_than_the_budget_is_cut_at_tokens() -> None:
-    chunks = a_chunker(chunk_max_tokens=24).chunk(
-        [block("text", "word " * 120)]
-    )
+    chunks = a_chunker(chunk_max_tokens=24).chunk([block("text", "word " * 120)])
 
     assert len(chunks) >= 2
     assert all(c.token_count <= 24 for c in chunks)
@@ -429,9 +411,7 @@ def an_expected_grid(**kwargs: Any) -> list[str]:
 def test_a_borderless_table_reaches_the_chunks_complete(
     tmp_path: Path, columns: int, header: bool, ragged: bool, empty_cells: bool
 ) -> None:
-    kwargs = dict(
-        columns=columns, header=header, rows=6, ragged=ragged, empty_cells=empty_cells
-    )
+    kwargs = dict(columns=columns, header=header, rows=6, ragged=ragged, empty_cells=empty_cells)
     result = a_borderless_result(tmp_path, **kwargs)
 
     blob = "\n".join(c.text for c in result.chunks)
@@ -442,9 +422,7 @@ def test_a_borderless_table_reaches_the_chunks_complete(
 def test_a_borderless_table_detected_as_a_table_repeats_the_header_in_every_part(
     tmp_path: Path,
 ) -> None:
-    result = a_borderless_result(
-        tmp_path, columns=3, header=True, rows=20, chunk_max_tokens=120
-    )
+    result = a_borderless_result(tmp_path, columns=3, header=True, rows=20, chunk_max_tokens=120)
 
     blob = "\n".join(c.text for c in result.chunks)
     if "Kolom1 |" not in blob:
@@ -460,8 +438,7 @@ def test_a_borderless_table_keeps_row_order_in_the_chunks(tmp_path: Path) -> Non
 
     chunks = result.chunks
     positions = [
-        next(i for i, c in enumerate(chunks) if f"R{row:02d}V1" in c.text)
-        for row in range(1, 13)
+        next(i for i, c in enumerate(chunks) if f"R{row:02d}V1" in c.text) for row in range(1, 13)
     ]
     assert positions == sorted(positions)
 
@@ -496,9 +473,7 @@ def test_when_table_detection_is_off_no_cell_value_is_lost(tmp_path: Path) -> No
 
 
 def test_a_single_column_table_flattens_to_values() -> None:
-    chunks = a_chunker().chunk(
-        [block("table", "|Total|\n|---|\n|Alpha|\n|Beta|")]
-    )
+    chunks = a_chunker().chunk([block("table", "|Total|\n|---|\n|Alpha|\n|Beta|")])
 
     joined = "\n".join(c.text for c in chunks)
     assert "Total" in joined
@@ -565,12 +540,6 @@ def test_the_image_caps_bound_what_is_collected(tmp_path: Path) -> None:
 
 
 def test_a_vector_chart_is_rendered_and_marked(tmp_path: Path) -> None:
-    """Line-art is a picture even though the source holds no image.
-
-    A 10-K's stock-performance graph is drawn as paths: nothing in the PDF
-    declares it an image, so ``get_image_info`` cannot see it and the curve's
-    shape never reaches a reader. Clustering the line-art is what recovers it.
-    """
     path = write_sample(tmp_path, vector_chart_pdf_bytes(), "chart.pdf")
     result = an_extractor(picture_images_enabled=True).extract(path, media_type=PDF_MEDIA_TYPE)
 
@@ -585,11 +554,6 @@ def test_a_vector_chart_is_rendered_and_marked(tmp_path: Path) -> None:
 
 
 def test_a_ruled_table_is_not_mistaken_for_a_chart(tmp_path: Path) -> None:
-    """A table's grid is line-art too, and admitting it is the expensive error.
-
-    Every cell holds text and no line runs diagonally, which is exactly the
-    combination the score exists to reject.
-    """
     path = write_sample(tmp_path, vector_table_pdf_bytes(), "table.pdf")
     result = an_extractor(picture_images_enabled=True).extract(path, media_type=PDF_MEDIA_TYPE)
 
@@ -605,7 +569,6 @@ def test_vector_chart_detection_is_off_with_image_processing(tmp_path: Path) -> 
 
 
 def test_a_page_with_a_lifted_picture_is_not_searched_for_charts(tmp_path: Path) -> None:
-    """One picture per shape: a bitmap page is not re-drawn as line-art."""
     path = write_sample(tmp_path, image_pdf_bytes(), "image.pdf")
     result = an_extractor(picture_images_enabled=True).extract(path, media_type=PDF_MEDIA_TYPE)
 
@@ -724,19 +687,13 @@ def test_a_picture_inside_a_table_cell_is_lifted_after_the_table(tmp_path: Path)
 
     assert len(result.images) == 1
     assert result.images[0].describe_hint == "picture"
-    marker_index = next(
-        i for i, c in enumerate(result.chunks) if picture_refs(c.text)
-    )
-    table_index = next(
-        i for i, c in enumerate(result.chunks) if "Metrik | Visual" in c.text
-    )
+    marker_index = next(i for i, c in enumerate(result.chunks) if picture_refs(c.text))
+    table_index = next(i for i, c in enumerate(result.chunks) if "Metrik | Visual" in c.text)
     assert marker_index >= table_index
     if marker_index == table_index:
         text = result.chunks[marker_index].text
         assert text.index("Metrik | Visual") < text.index("[[PICTURE:")
-    note_index = next(
-        i for i, c in enumerate(result.chunks) if "Catatan" in c.text
-    )
+    note_index = next(i for i, c in enumerate(result.chunks) if "Catatan" in c.text)
     assert note_index >= marker_index
 
 
@@ -774,11 +731,7 @@ def test_docx_blocks_carry_order_anchors_into_chunks(tmp_path: Path) -> None:
     ]
 
     result = an_extractor().extract(path, media_type=DOCX_MEDIA_TYPE)
-    regions = [
-        region
-        for chunk in result.chunks
-        for region in chunk.provenance.get("regions", [])
-    ]
+    regions = [region for chunk in result.chunks for region in chunk.provenance.get("regions", [])]
     assert regions == [
         {
             "page_no": None,
@@ -920,9 +873,7 @@ def test_an_unknown_docx_style_stays_a_text_block(tmp_path: Path) -> None:
     path = write_sample(tmp_path, buffer.getvalue(), "custom-style.docx")
     result = an_extractor().extract(path, media_type=DOCX_MEDIA_TYPE)
 
-    assert all(
-        c.section_path == [] or not c.is_heading_only for c in result.chunks
-    )
+    assert all(c.section_path == [] or not c.is_heading_only for c in result.chunks)
     blob = "\n".join(c.text for c in result.chunks)
     assert "Ini Heading palsu" in blob
     assert not any(c.is_heading_only for c in result.chunks)
@@ -1025,14 +976,13 @@ def test_a_scanned_page_is_read_by_ocr(tmp_path: Path) -> None:
 
 
 def test_ocr_noise_never_becomes_a_heading() -> None:
-    """OCR mangles words in ways the landmark patterns must not forgive."""
     promoted = promote_landmarks(
         [
-            "pasal 16",  # clean: the one shape that earns promotion
-            "p a sal 16 arsip",  # split letters fail the pattern
-            "arsip wajib disimpan di Item 7",  # landmark not at line start
-            "Item untuk rapat",  # no number after the keyword
-            "x" * 200 + " Pasal 1",  # too long to be a heading
+            "pasal 16",
+            "p a sal 16 arsip",
+            "arsip wajib disimpan di Item 7",
+            "Item untuk rapat",
+            "x" * 200 + " Pasal 1",
         ]
     )
 
@@ -1079,9 +1029,7 @@ def a_large_jpeg_photo(width: int = 3000, height: int = 2000) -> bytes:
 
     rng = np.random.default_rng(13)
     pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, width, height), False)
-    pix.samples_mv[:] = rng.integers(
-        0, 256, size=(height, width, 3), dtype=np.uint8
-    ).tobytes()
+    pix.samples_mv[:] = rng.integers(0, 256, size=(height, width, 3), dtype=np.uint8).tobytes()
     return pix.tobytes("jpeg", jpg_quality=95)
 
 
@@ -1144,7 +1092,6 @@ def test_the_shared_resizer_leaves_a_small_picture_untouched() -> None:
 
 
 def test_an_oversized_pdf_crop_is_shrunk_not_dropped(tmp_path: Path) -> None:
-    """The PDF path re-renders smaller instead of discarding the figure."""
     path = write_sample(tmp_path, image_pdf_bytes(), "image.pdf")
 
     result = an_extractor(
@@ -1157,7 +1104,6 @@ def test_an_oversized_pdf_crop_is_shrunk_not_dropped(tmp_path: Path) -> None:
 
 
 def test_repeated_raster_image_across_pages_is_deduplicated(tmp_path: Path) -> None:
-    """Identical logos/headers repeated on every page are extracted once."""
     import pymupdf
 
     logo = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 120, 80), False)
@@ -1185,7 +1131,6 @@ def test_repeated_raster_image_across_pages_is_deduplicated(tmp_path: Path) -> N
 
 
 def test_vector_charts_respect_remaining_max_images_cap(tmp_path: Path) -> None:
-    """Vector charts share the max_images budget with lifted raster pictures."""
     import pymupdf
 
     with (
@@ -1210,7 +1155,6 @@ def test_vector_charts_respect_remaining_max_images_cap(tmp_path: Path) -> None:
 def test_scanned_page_uses_single_bgr_pipeline_for_ocr_layout_and_crop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A scanned page passes BGR arrays directly to OCR, layout, and figure crop."""
     import numpy as np
 
     from app.extraction import layout as layout_module
@@ -1257,12 +1201,6 @@ def test_scanned_page_uses_single_bgr_pipeline_for_ocr_layout_and_crop(
 
 @pytest.mark.integration
 def test_a_deck_is_rendered_to_pdf_and_its_text_stays_text(tmp_path: Path) -> None:
-    """A slide deck reaches the pipeline as a PDF, and its words stay words.
-
-    Rendering is what turns a native chart from a recipe into a picture the
-    PDF path can find and describe; the text layer survives the conversion,
-    so a deck is still searchable rather than one image per slide.
-    """
     import shutil as _shutil
 
     from app.documents.conversion import convert_to_pdf

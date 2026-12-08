@@ -152,7 +152,6 @@ _IMAGE_SIGNATURES: tuple[tuple[bytes, bytes], ...] = (
 
 
 def _image_format_of(data: bytes) -> bytes | None:
-    """The picture's own format, read from its signature bytes."""
     for signature, name in _IMAGE_SIGNATURES:
         if data.startswith(signature):
             return name
@@ -200,9 +199,6 @@ def _jpeg_pixel_size(data: bytes) -> tuple[int, int] | None:
 
 
 def image_object_keys(ref: str, media_type: str, images_prefix: str) -> str:
-    """The artifact key a picture is stored under: a render within the edge
-    a vision model reads at, or the untouched bytes when it cannot be
-    re-read."""
     suffix = IMAGE_SUFFIXES.get(media_type, ".bin")
     return f"{images_prefix}/images/{ref}{suffix}"
 
@@ -217,7 +213,6 @@ class LeaseLostError(Exception):
 
 def utcnow() -> datetime:
     return datetime.now(UTC)
-
 
 
 class ProcessingWorker:
@@ -254,12 +249,6 @@ class ProcessingWorker:
         return True
 
     async def _process_claimed(self, run: ProcessingRun) -> None:
-        """Carry one claimed run through its whole pipeline.
-
-        The umbrella heartbeat covers stages with no heartbeat of their own,
-        including the wait for an extraction slot. It only extends
-        ``lease_until``, like the stage heartbeats, so two writers are one.
-        """
         with _tracer.start_as_current_span(
             "process.run",
             attributes={
@@ -311,24 +300,10 @@ class ProcessingWorker:
     async def run(
         self, stop_event: asyncio.Event, *, shutdown_grace_seconds: float | None = None
     ) -> None:
-        """Claim and carry runs concurrently until asked to stop.
-
-        The sweeps run only here, on the loop: the reconciliation
-        timestamps they advance are not safe to touch from two places.
-
-        Stopping drains -- no new claims. With ``shutdown_grace_seconds`` unset
-        the loop waits for every in-flight run, which is what a test or a
-        deliberate stop wants. The container passes a number, because Docker
-        stops waiting after its own grace period: anything still running then
-        is abandoned and its lease handed back, instead of dying with the lease
-        still written to the row.
-        """
         abandoned = False
         while not stop_event.is_set() or (self._in_flight and not abandoned):
             if stop_event.is_set() and self._in_flight and not abandoned:
-                pending = asyncio.shield(
-                    asyncio.gather(*self._in_flight, return_exceptions=True)
-                )
+                pending = asyncio.shield(asyncio.gather(*self._in_flight, return_exceptions=True))
                 try:
                     if shutdown_grace_seconds is None:
                         await pending
@@ -381,20 +356,6 @@ class ProcessingWorker:
                     )
 
     async def release_held_leases(self, *, held: dict[UUID, UUID] | None = None) -> int:
-        """Hand back every lease this process still holds, without finishing it.
-
-        A deployment restarts the worker, and Docker sends SIGTERM with a ten
-        second grace period before SIGKILL. An extraction sandbox runs far
-        longer than that, so the process dies mid-stage with the lease still
-        written to the row: the run sits in an active status for the full
-        ``processing_lease_seconds`` while no worker owns it -- half an hour
-        of a document that looks stuck in `fetching`.
-
-        Returning the row to the queue shortens that to however long the next
-        claim takes. The lease token is the guard: only the attempt that still
-        owns the row can release it, so a worker that lost its lease to a
-        recovery sweep cannot knock the new owner off.
-        """
         released = 0
         leases = dict(self._held_leases) if held is None else held
         for run_id, lease_token in leases.items():
@@ -515,15 +476,6 @@ class ProcessingWorker:
                 )
 
     async def _reconcile_deleted_artifacts(self) -> None:
-        """Repair whatever a lost or failed delete run left behind.
-
-        Every document carrying a tombstone is swept on each interval: the
-        artifact folder and the raw upload. Each step is
-        idempotent, so a document whose delete run is still queued is
-        merely cleaned early, and one whose run failed permanently is
-        cleaned here instead of leaking forever -- an object store delete
-        that succeeds on a missing key costs one list.
-        """
         now = utcnow()
         if now < self._next_artifact_reconciliation:
             return
@@ -612,6 +564,7 @@ class ProcessingWorker:
                     if active_runs:
                         continue
                     await session.delete(document)
+
     async def _queue_embedding_backfill(self) -> None:
         now = utcnow()
         if now < self._next_embedding_reconciliation:
@@ -711,13 +664,6 @@ class ProcessingWorker:
                 run.last_error = None
 
     async def _claim_one(self) -> ProcessingRun | None:
-        """Claim the next dispatchable run, deletes ahead of the queue.
-
-        A delete carries no parser work and serves a user request, while
-        the extracts it overtakes cost minutes of CPU: letting cleanup
-        wait behind a burst of uploads keeps a deleted document's
-        artifacts and queue rows alive for nothing.
-        """
         now = utcnow()
         lease_until = now + timedelta(seconds=self._settings.processing_lease_seconds)
         async with self._session_factory() as session, session.begin():
@@ -810,13 +756,9 @@ class ProcessingWorker:
                 )
             )
             if downloaded.size_bytes != document.size_bytes:
-                raise PermanentProcessingError(
-                    "Downloaded object size does not match the event"
-                )
+                raise PermanentProcessingError("Downloaded object size does not match the event")
             if downloaded.sha256 != document.sha256:
-                raise PermanentProcessingError(
-                    "Downloaded object hash does not match the event"
-                )
+                raise PermanentProcessingError("Downloaded object hash does not match the event")
 
             await self._set_phase(claimed_run.id, lease_token, RUN_AWAITING_PARSER)
             async with self._extraction_slots:
@@ -913,7 +855,7 @@ class ProcessingWorker:
                     claimed_run.id,
                     document,
                     extraction.images,
-                    extraction.image_descriptions or {},
+                    extraction.image_descriptions_by_ref or {},
                     artifact_prefix,
                 )
 
@@ -999,7 +941,6 @@ class ProcessingWorker:
         return list(await asyncio.gather(*(store_one(image) for image in images)))
 
     def _preview_png(self, data: bytes, media_type: str) -> tuple[bytes, str]:
-        """The picture, shrunk to the edge a vision model reads at."""
         import pymupdf
 
         image_format = _image_format_of(data)
@@ -1010,10 +951,6 @@ class ProcessingWorker:
             return data, media_type
         long_edge = max(size)
         if long_edge <= _IMAGE_PREVIEW_EDGE:
-            # Already inside the edge: send the picture untouched. Decoding and
-            # re-encoding only loses quality (a second lossy generation) or
-            # grows the file (a PNG re-packed by a different encoder), and there
-            # is nothing to gain because no pixels need discarding.
             return data, media_type
         factor = _IMAGE_PREVIEW_EDGE / long_edge
 
@@ -1036,9 +973,6 @@ class ProcessingWorker:
             else:
                 preview = rendered.tobytes("png")
                 preview_media_type = "image/png"
-            # A shrink that grew the file is not worth its quality loss: a
-            # chart of flat colours compresses better at full size than the
-            # antialiased edges a resample introduces.
             if len(preview) >= len(data):
                 return data, media_type
             return preview, preview_media_type
@@ -1050,7 +984,6 @@ class ProcessingWorker:
     async def _process_csv_extract(
         self, claimed_run: ProcessingRun, lease_token: UUID, document: Document
     ) -> None:
-        """Store a CSV as queryable rows instead of embedded chunks."""
         if document.bucket != self._settings.s3_raw_bucket:
             raise PermanentProcessingError("Document references an unapproved raw bucket")
         expected_key = (
@@ -1157,7 +1090,6 @@ class ProcessingWorker:
     async def _process_xlsx_extract(
         self, claimed_run: ProcessingRun, lease_token: UUID, document: Document
     ) -> None:
-        """Store a workbook's sheets as rows, and its pictures for the agent."""
         if document.bucket != self._settings.s3_raw_bucket:
             raise PermanentProcessingError("Document references an unapproved raw bucket")
         expected_key = (
@@ -1230,8 +1162,7 @@ class ProcessingWorker:
                         for table in reading.tables
                     ],
                     "skipped": [
-                        {"sheet": sheet.name, "reason": sheet.reason}
-                        for sheet in reading.skipped
+                        {"sheet": sheet.name, "reason": sheet.reason} for sheet in reading.skipped
                     ],
                     "visuals_skipped": reading.visuals_skipped,
                     "media_type": document.detected_media_type,
@@ -1297,14 +1228,6 @@ class ProcessingWorker:
     async def _process_json_extract(
         self, claimed_run: ProcessingRun, lease_token: UUID, document: Document
     ) -> None:
-        """Store a ``retriv-json`` v1 payload as rows, never as chunks.
-
-        The upload validator already refused a malformed envelope, but the
-        worker owns the bytes it actually downloaded, so it validates again
-        before writing. The protocol is explicit: there is no shape inference
-        here, only normalisation of the declared tables and records.
-        """
-
         if document.bucket != self._settings.s3_raw_bucket:
             raise PermanentProcessingError("Document references an unapproved raw bucket")
         expected_key = (
@@ -1354,8 +1277,7 @@ class ProcessingWorker:
                     )
                 except JsonProtocolError as exc:
                     raise PermanentProcessingError(
-                        "The JSON data does not follow the retriv-json v1 protocol: "
-                        f"{exc.detail}"
+                        f"The JSON data does not follow the retriv-json v1 protocol: {exc.detail}"
                     ) from exc
 
             artifact_prefix = (
@@ -1425,13 +1347,6 @@ class ProcessingWorker:
     async def _describe_xlsx_images(
         self, run_id: UUID, lease_token: UUID, pictures: list[SheetPicture]
     ) -> dict[str, str]:
-        """Describe a workbook's pictures and charts, a few at a time.
-
-        The concurrency cap and the failure posture are the document path's:
-        the budget belongs to the worker, not to a run, and a description
-        that cannot be produced fails the run rather than shipping a
-        picture nobody can read about.
-        """
         provider = self._vision_provider
         if provider is None:
             raise PermanentProcessingError(
@@ -1479,12 +1394,6 @@ class ProcessingWorker:
             await heartbeat
 
     def _decode_csv(self, path: Path) -> str:
-        """Decode the file to text using the same encodings the validator tried.
-
-        Running the decode separately keeps the file read off the event loop,
-        and sharing ``CSV_ENCODINGS`` keeps the worker from disagreeing with
-        validation about what the file contains.
-        """
         raw = path.read_bytes()
         for encoding in CSV_ENCODINGS:
             try:
@@ -1494,13 +1403,6 @@ class ProcessingWorker:
         raise PermanentProcessingError("CSV could not be decoded as UTF-8 text")
 
     def _inspect_csv(self, text: str) -> tuple[list[str], str]:
-        """Return the uniquified header and the delimiter both sides agreed on.
-
-        Reusing ``sniff_delimiter`` matters: if the worker sniffed a
-        different separator than the validator did, a file that passed the
-        field-count check would fail here with a row-count error naming
-        neither cause.
-        """
         delimiter = sniff_delimiter(text)
         try:
             header = next(csv.reader(io.StringIO(text, newline=""), delimiter=delimiter))
@@ -1529,17 +1431,6 @@ class ProcessingWorker:
         stored_images: list[DocumentImage],
         batch_bytes_limit: int | None = None,
     ) -> bool:
-        """Store one tabular document's rows, replacing whatever it had.
-
-        A CSV arrives as one unnamed table, a workbook as several named ones,
-        and a retriv-json payload as its declared tables; all land here because
-        the store, the caps and the citation contract are the same. The row id
-        seeds from the sheet name when there is one, and keeps the older seed
-        for a CSV so existing rows keep their identity. This is also the run's
-        activation gate: the document row is locked, so a delete that committed
-        meanwhile turns the run into a cancellation instead of a write over a
-        tombstone.
-        """
         stop_event = asyncio.Event()
         heartbeat = asyncio.create_task(self._heartbeat_lease(run_id, lease_token, stop_event))
         activated = False
@@ -1622,9 +1513,7 @@ class ProcessingWorker:
                     )
                 )
                 await session.execute(
-                    delete(DocumentImage).where(
-                        DocumentImage.document_id == stored_document.id
-                    )
+                    delete(DocumentImage).where(DocumentImage.document_id == stored_document.id)
                 )
                 session.add_all(stored_images)
 
@@ -1652,16 +1541,6 @@ class ProcessingWorker:
         return activated
 
     async def _process_delete(self, claimed_run: ProcessingRun) -> None:
-        """Remove one document from every store it occupies.
-
-        The artifact folder goes first, then the raw upload, and the row
-        that holds the raw object's address goes last: a failure once the
-        address is gone could not be retried with the key in hand. The
-        vectors need no step of their own -- they live on chunk_embeddings
-        and cascade with the row delete. The raw delete lives here rather
-        than on the API route because a failed attempt lands back in the
-        queue, while the route's caller is long gone.
-        """
         lease_token = self._require_lease_token(claimed_run)
         artifact_prefix = (
             f"workspaces/{claimed_run.origin_workspace_id}/documents/{claimed_run.document_id}/"
@@ -1695,14 +1574,6 @@ class ProcessingWorker:
                 await session.delete(document)
 
     async def _raw_object_location(self, document_id: UUID) -> tuple[str | None, str | None]:
-        """The bucket and key of a document's original upload.
-
-        The document row is the only record of that address, and this run
-        ends by deleting the row, so the location is read before anything
-        irreversible happens. ``None`` means the row is already gone, which
-        a retry after a completed attempt can hit; the object it named was
-        deleted then too, and the delete call is a no-op on a missing key.
-        """
         async with self._session_factory() as session:
             row = await session.execute(
                 select(Document.bucket, Document.object_key).where(Document.id == document_id)
@@ -1736,14 +1607,6 @@ class ProcessingWorker:
         self._validate_extraction_coverage(extraction)
 
     def _validate_extraction_coverage(self, extraction: ExtractionResult) -> None:
-        """Reject an extraction that kept far less text than the file actually holds.
-
-        Compares chunk text against the source file's own text layer, which is read
-        independently of the parser. Without this, a parser regression that silently
-        drops half a document still reports success and gets indexed: the vector store
-        ends up with an arbitrary subset and nothing downstream can tell, because a
-        half-parsed document is indistinguishable from a short one.
-        """
         minimum = self._settings.min_extraction_coverage
         source_chars = extraction.source_text_chars
         if source_chars <= 0:
@@ -1829,7 +1692,6 @@ class ProcessingWorker:
 
     @staticmethod
     def _count_described(chunks: list[ExtractedChunk]) -> int:
-        """How many pictures ended up with a description."""
         return sum(
             1
             for chunk in chunks
@@ -1911,13 +1773,6 @@ class ProcessingWorker:
         batch: list[tuple[DocumentChunk, ChunkEmbedding]],
         vectors: list[list[float]],
     ) -> None:
-        """Write one batch of embeddings onto their ledger rows in a single UPDATE.
-
-        The status flip stays in _mark_embedding_batch_indexed: it is the
-        lease-checked step that owns activation counting. A lease lost
-        between here and there leaves a vector on a row that lease recovery
-        resets to pending, and the next attempt overwrites it.
-        """
         if not batch:
             return
         now = utcnow()
@@ -1945,7 +1800,6 @@ class ProcessingWorker:
     async def _claim_embedding_batch(
         self, run_id: UUID, lease_token: UUID, *, after_ordinal: int = -1
     ) -> list[tuple[DocumentChunk, ChunkEmbedding]]:
-        """Load the next unindexed batch and mark it processing in one transaction."""
         now = utcnow()
         async with self._session_factory() as session, session.begin():
             run = await session.get(ProcessingRun, run_id)
@@ -2077,11 +1931,6 @@ class ProcessingWorker:
         return True
 
     async def _enrich_and_detect_versions(self, document_id: UUID, run_id: UUID) -> None:
-        """Best-effort canonical profile extraction and workspace version detection.
-
-        Runs after the processing run is already marked ready; any failure is
-        logged and swallowed so indexing never fails on enrichment issues.
-        """
         try:
             async with self._session_factory() as session:
                 await enrich_document(session, document_id=document_id, run_id=run_id)
@@ -2108,12 +1957,6 @@ class ProcessingWorker:
             )
 
     async def _sweep_superseded_artifacts(self, document_id: UUID, keep_run_id: UUID) -> None:
-        """Remove the artifact folders of runs this run superseded.
-
-        Reindexing piles up one folder per run; the winning run's activation
-        is the moment the older ones stop mattering. Their database rows
-        stay as history -- only the bucket folders go.
-        """
         async with self._session_factory() as session:
             keys = (
                 await session.execute(
@@ -2215,13 +2058,9 @@ class ProcessingWorker:
                     }
                 )
             for start in range(0, len(chunk_rows), 500):
-                await session.execute(
-                    insert(DocumentChunk), chunk_rows[start : start + 500]
-                )
+                await session.execute(insert(DocumentChunk), chunk_rows[start : start + 500])
             for start in range(0, len(embedding_rows), 500):
-                await session.execute(
-                    insert(ChunkEmbedding), embedding_rows[start : start + 500]
-                )
+                await session.execute(insert(ChunkEmbedding), embedding_rows[start : start + 500])
             run.status = RUN_EMBEDDING
             run.artifact_bucket = self._settings.s3_artifact_bucket
             run.artifact_key = artifact_key
@@ -2265,14 +2104,6 @@ class ProcessingWorker:
         )
 
     async def _ensure_active(self, run_id: UUID, lease_token: UUID) -> None:
-        """Stop work whose run was cancelled or whose lease is gone.
-
-        Deletion cancels a run in the database while the worker is inside a
-        stage that cannot be interrupted. Between stages the run is read
-        back: a cancelled or lease-less run abandons the rest of the
-        pipeline instead of describing and embedding a document that no
-        longer exists, and the pipeline slot it held is freed at once.
-        """
         async with self._session_factory() as session:
             run = await session.get(ProcessingRun, run_id)
             if run is None or run.lease_token != lease_token or run.status == RUN_CANCELLED:
@@ -2465,19 +2296,6 @@ class ProcessingWorker:
         lease_token: UUID,
         extraction: ExtractionResult,
     ) -> ExtractionResult:
-        """Describe the document's pictures and put the words back in the chunks.
-
-        A picture that the parser found is a picture the search cannot see:
-        a chart's values are in the pixels, not in any text layer, so a
-        question about them has nothing to match against. Each picture is
-        described by the multimodal model and the description is written into
-        the chunk the picture was on, which is then embedded with everything
-        else.
-
-        The stage fails the run rather than skipping the pictures. A
-        document indexed without its figures is a document that looks
-        complete and is not, and nothing downstream can tell the difference.
-        """
         provider = self._vision_provider
         images: list[ExtractedImage] = []
         if self._settings.image_processing_enabled:
@@ -2516,7 +2334,7 @@ class ProcessingWorker:
                 model=self._settings.vlm_model,
             )
         )
-        return replace(extraction, chunks=chunks, image_descriptions=usable)
+        return replace(extraction, chunks=chunks, image_descriptions_by_ref=usable)
 
     async def _describe_all(
         self,
@@ -2524,20 +2342,13 @@ class ProcessingWorker:
         extraction: ExtractionResult,
         images: list[ExtractedImage],
     ) -> dict[str, str]:
-        """Describe every picture, a few at a time.
-
-        The concurrency cap belongs to the worker, not this stage: two runs
-        describing at once share one budget of in-flight requests.
-        """
         section_paths_by_ref: dict[str, list[str]] = {}
         for chunk in extraction.chunks:
             for ref in picture_refs(chunk.text):
                 section_paths_by_ref.setdefault(ref, chunk.section_path)
 
         async def describe_one(image: ExtractedImage) -> str:
-            context = build_context(
-                section_paths_by_ref.get(image.ref, []), image.caption
-            )
+            context = build_context(section_paths_by_ref.get(image.ref, []), image.caption)
             async with self._vlm_slots:
                 return await provider.describe(image, context=context)
 
@@ -2565,12 +2376,6 @@ class ProcessingWorker:
 
     @staticmethod
     def _image_context(chunks: list[ExtractedChunk], image: ExtractedImage) -> str:
-        """What the model is told about where the picture sits.
-
-        The heading the picture is under and the caption printed next to it
-        say what the picture is of, and a description that knows that is
-        worth several descriptions that do not.
-        """
         for chunk in chunks:
             if image.ref in picture_refs(chunk.text):
                 return build_context(chunk.section_path, image.caption)
@@ -2609,11 +2414,6 @@ class ProcessingWorker:
     async def _heartbeat_lease(
         self, run_id: UUID, lease_token: UUID | None, stop_event: asyncio.Event
     ) -> None:
-        """Extend the run's lease until the caller's work is done.
-
-        A missing token matches no row, so the heartbeat exits on its first
-        tick -- the same outcome as losing the lease.
-        """
         interval = max(1.0, self._settings.processing_lease_seconds / 3)
         while not stop_event.is_set():
             try:

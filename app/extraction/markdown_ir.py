@@ -1,18 +1,3 @@
-"""The native markdown intermediate representation for PDF documents.
-
-Each page becomes either markdown from its own text layer or, when the page
-carries almost no text, lines lifted out of its raster by OCR. The pages are
-then parsed into one stream of blocks -- headings, paragraphs, tables and
-picture markers -- in reading order, which is the stream the chunker packs.
-
-The heading structure is advisory. A heading is whatever the markdown says it
-is, promoted where a recognisable landmark (``PART II``, ``Item 7.``,
-``Pasal 16``) appears as plain text because the file's typography gives every
-line the same size. A document whose headings come out wrong still navigates:
-the ordinal carries position, the page numbers carry place, and the section
-path only labels what the file itself made obvious.
-"""
-
 import re
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -32,7 +17,6 @@ from app.extraction.layout import (
 )
 
 OCR_DPI = 200
-"""The resolution a scanned page's words are read at."""
 
 _HEADING_PATTERN = re.compile(r"^(#{1,6})\s+(.*)$")
 _MARKUP_PATTERN = re.compile(r"<mark>|</mark>|\*\*|__|`")
@@ -123,8 +107,6 @@ class SourceRegion:
 
 @dataclass(frozen=True)
 class PageLine:
-    """One line read from a page, with the box it occupied if known."""
-
     text: str
     page_no: int
     bbox: tuple[float, float, float, float] | None = None
@@ -134,8 +116,6 @@ class PageLine:
 
 @dataclass(frozen=True)
 class PageIR:
-    """One page's markdown and how it was read."""
-
     page_no: int
     markdown: str
     is_scan: bool
@@ -149,13 +129,10 @@ class PageIR:
     of those calls would be answered with "nothing here".
     """
     lines: tuple[PageLine, ...] = ()
-    """The page's text lines, with normalized boxes when the reader had them."""
 
 
 @dataclass(frozen=True)
 class DocumentBlock:
-    """One block of the reading-order stream the chunker packs."""
-
     kind: str
     text: str
     page_no: int
@@ -222,9 +199,7 @@ def build_pdf_pages(
                 pages.append(
                     PageIR(
                         page_no=page_no,
-                        markdown="\n".join(
-                            promote_landmarks([line.text for line in lines])
-                        ),
+                        markdown="\n".join(promote_landmarks([line.text for line in lines])),
                         is_scan=True,
                         text_layer_chars=char_count,
                         figures=page_figures,
@@ -252,7 +227,6 @@ def _page_figures(
     *,
     bgr: Any = None,
 ) -> tuple[LayoutRegion, ...]:
-    """The figures on one scanned page, or nothing when no finder was given."""
     if figures is None:
         return ()
     find_bgr = getattr(figures, "find_bgr", None)
@@ -295,7 +269,6 @@ def _markdown_for_text_pages(
 
 
 def _extract_page_text_layer(page: pymupdf.Page, page_no: int) -> tuple[int, list[PageLine]]:
-    """Extract both character count and normalized lines in a single PyMuPDF pass."""
     width = page.rect.width or 1.0
     height = page.rect.height or 1.0
     raw_lines: list[str] = []
@@ -326,19 +299,11 @@ def _extract_page_text_layer(page: pymupdf.Page, page_no: int) -> tuple[int, lis
 
 
 def _pdf_text_lines(page: pymupdf.Page, page_no: int) -> list[PageLine]:
-    """The text layer's lines with normalized boxes.
-
-    PyMuPDF reports coordinates in page points with the origin at the top
-    left. Dividing by the page box turns them into the same 0..1 space the
-    OCR path uses, so the viewer can draw either source without knowing which
-    one produced a chunk.
-    """
     _, lines = _extract_page_text_layer(page, page_no)
     return lines
 
 
 def ocr_page_text(pdf: pymupdf.Document, page_index: int) -> str:
-    """One scanned page as text lines, read from its raster by OCR."""
     return "\n".join(line.text for line in ocr_page_lines(pdf, page_index))
 
 
@@ -378,7 +343,6 @@ def _find_vertical_gutter(
     page_width: float,
     median_height: float,
 ) -> float | None:
-    """Return the X coordinate of the widest clear vertical gutter, or None."""
     if len(fragments) < 6 or page_width <= 0:
         return None
     intervals = sorted((f[0], f[0] + f[2]) for f in fragments)
@@ -433,7 +397,6 @@ def _partition_into_reading_regions(
     page_width: float,
     median_height: float,
 ) -> list[list[_OCR_FRAGMENT]]:
-    """Split a scanned page into vertical bands around full-width banners, then split columns."""
     if len(fragments) < 6 or page_width <= 0:
         return [fragments]
 
@@ -673,9 +636,7 @@ def parse_markdown_blocks(
 
     def flush_table() -> None:
         if table:
-            blocks.append(
-                DocumentBlock(kind="table", text="\n".join(table), page_no=page_no)
-            )
+            blocks.append(DocumentBlock(kind="table", text="\n".join(table), page_no=page_no))
             table.clear()
 
     for raw_line in markdown.splitlines():
@@ -774,7 +735,6 @@ def _heading_block(marks: str, text: str, page_no: int) -> DocumentBlock:
 
 
 def assemble_markdown(pages: list[PageIR]) -> str:
-    """Every page's markdown, page-broken, for the stored document artifact."""
     parts: list[str] = []
     for page in pages:
         parts.append(f"<!-- page {page.page_no} {'(ocr)' if page.is_scan else ''} -->")

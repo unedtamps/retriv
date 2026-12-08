@@ -37,8 +37,6 @@ class ReadableObject(Protocol):
 
 
 class ObjectStorage(Protocol):
-    """Raw-document access, used by the upload and download routes."""
-
     def upload_file(
         self,
         path: Path,
@@ -59,13 +57,6 @@ class ObjectStorage(Protocol):
 
 
 class ArtifactStorage(Protocol):
-    """Extracted-artifact access, used by the worker.
-
-    Separate from ObjectStorage because the two hold different S3
-    identities: raw documents and extracted artifacts live in different
-    buckets with different access policies.
-    """
-
     def download_file(
         self,
         destination: Path,
@@ -92,8 +83,6 @@ class ArtifactStorage(Protocol):
 
 
 class _S3Client:
-    """Shared boto3 plumbing for both storage views."""
-
     def __init__(
         self,
         *,
@@ -131,8 +120,6 @@ class _S3Client:
 
 
 class S3ObjectStorage(_S3Client):
-    """Raw-document bucket: written on upload, read on download."""
-
     def __init__(
         self,
         *,
@@ -232,8 +219,6 @@ class S3ObjectStorage(_S3Client):
 
 
 class S3ArtifactStorage(_S3Client):
-    """Artifact bucket: read by the worker, never written by the API."""
-
     def __init__(
         self,
         *,
@@ -369,14 +354,6 @@ def get_object_storage() -> ObjectStorage:
 
 @lru_cache
 def get_artifact_storage() -> ArtifactStorage:
-    """The worker's object-store view.
-
-    One credential covers both buckets: the deployment gives the pipeline a
-    single object-store identity, and the artifact bucket is separated from
-    the raw bucket by name and layout rather than by a second keypair. The
-    two views stay separate because their operations differ -- the worker
-    downloads and writes, the API streams -- not because their keys do.
-    """
     settings = get_settings()
     return S3ArtifactStorage(
         endpoint_url=settings.s3_endpoint_url,

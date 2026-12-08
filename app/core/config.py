@@ -13,14 +13,6 @@ from sqlalchemy.engine import make_url
 
 
 class Settings(BaseSettings):
-    """Deployment settings for the whole application.
-
-    One process serves the API, the ingestion endpoints, and the answer
-    harness, so there is one settings object and one RETRIV_ prefix. The
-    worker is the only separate process and reads this same class with
-    component="worker".
-    """
-
     model_config = SettingsConfigDict(
         env_file=".env",
         env_prefix="RETRIV_",
@@ -228,17 +220,6 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def check_sql_reader_credentials_agree(self) -> "Settings":
-        """Catch the reader role being created with one password and connected
-        to with another.
-
-        The password appears twice by necessity: `postgres-init` creates the
-        role from `sql_reader_password`, and the DSN carries it separately
-        because that is what asyncpg authenticates with. Nothing interpolates
-        between them. Rotating one and forgetting the other leaves a deployment
-        that migrates cleanly, is configured cleanly, and then fails at startup
-        with "configured but unusable" -- which names the DSN and hides the
-        actual mismatch.
-        """
         if self.sql_database_url is None or self.sql_reader_password is None:
             return self
         password = self.sql_reader_password.get_secret_value()
@@ -435,8 +416,7 @@ class Settings(BaseSettings):
         if self.s3_endpoint_url is not None and not self.s3_endpoint_url.startswith("https://"):
             raise ValueError("Production object storage must use HTTPS")
         if any(
-            not url.startswith("https://")
-            for url in (self.embedding_base_url, self.vlm_base_url)
+            not url.startswith("https://") for url in (self.embedding_base_url, self.vlm_base_url)
         ):
             raise ValueError("Production embedding and vision endpoints must use HTTPS")
         if self.component == "api" and not self.antivirus_enabled:

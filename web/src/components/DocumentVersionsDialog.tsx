@@ -55,13 +55,11 @@ export function DocumentVersionsDialog({
   const [error, setError] = useState<string | null>(null)
   const [busyAction, setBusyAction] = useState<string | null>(null)
 
-  // Manual link form state
   const [relatedDocId, setRelatedDocId] = useState('')
   const [direction, setDirection] = useState<'newer' | 'older'>('newer')
   const [relationKind, setRelationKind] = useState<VersionRelationKind>('supersedes')
   const [versionNote, setVersionNote] = useState('')
 
-  // Per-suggestion confirmation overrides
   const [suggestionNewer, setSuggestionNewer] = useState<Record<string, string>>({})
   const [suggestionRelation, setSuggestionRelation] = useState<
     Record<string, VersionRelationKind>
@@ -251,7 +249,6 @@ export function DocumentVersionsDialog({
           </div>
         ) : (
           <>
-            {/* Extracted Intelligence */}
             <section className="rounded-card border border-line bg-surface p-4">
               <div className="flex items-start justify-between gap-3">
                 <div>
@@ -363,7 +360,6 @@ export function DocumentVersionsDialog({
               )}
             </section>
 
-            {/* Pending Version Suggestions */}
             {suggestions.length > 0 ? (
               <section className="rounded-card border border-line bg-surface p-4">
                 <div className="flex items-center justify-between gap-2">
@@ -476,7 +472,6 @@ export function DocumentVersionsDialog({
               </section>
             ) : null}
 
-            {/* Confirmed Version History */}
             <section className="rounded-card border border-line bg-surface p-4">
               <div className="flex flex-wrap items-start justify-between gap-2">
                 <div>
@@ -614,7 +609,6 @@ export function DocumentVersionsDialog({
               )}
             </section>
 
-            {/* Manual Link Form */}
             {canManage && linkableDocuments.length > 0 ? (
               <section className="rounded-card border border-line bg-surface p-4">
                 <p className="eyebrow">Manual link</p>

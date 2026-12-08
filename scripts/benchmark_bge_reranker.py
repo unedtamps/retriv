@@ -78,16 +78,10 @@ def _load_queries(args: argparse.Namespace) -> list[Query]:
         return queries
 
     for entry in json.loads(Path(args.chat_queries).read_text())["queries"]:
-        relevant = frozenset(
-            c["chunk_id"] for c in entry["citations"] if c.get("chunk_id")
-        )
-        workspaces = {
-            UUID(c["workspace_id"]) for c in entry["citations"] if c.get("workspace_id")
-        }
+        relevant = frozenset(c["chunk_id"] for c in entry["citations"] if c.get("chunk_id"))
+        workspaces = {UUID(c["workspace_id"]) for c in entry["citations"] if c.get("workspace_id")}
         if relevant and workspaces:
-            queries.append(
-                Query(entry["query"], relevant, tuple(sorted(workspaces)), "chat")
-            )
+            queries.append(Query(entry["query"], relevant, tuple(sorted(workspaces)), "chat"))
     for entry in json.loads(Path(args.golden).read_text())["queries"]:
         if entry.get("chunk_id") and entry.get("workspace_id"):
             queries.append(
@@ -115,8 +109,7 @@ def _is_relevant(source: ContextSource, labels: list[Label], level: str) -> bool
         return any(str(source.document_id) == label.document_id for label in labels)
     path = tuple(source.section_path)
     return any(
-        str(source.document_id) == label.document_id
-        and _section_matches(path, label.section_path)
+        str(source.document_id) == label.document_id and _section_matches(path, label.section_path)
         for label in labels
     )
 
@@ -138,23 +131,14 @@ def _blend_order(
     rerank = _normalize(rerank_scores)
     keyed = [
         ((1.0 - weight) * cosine_part + weight * rerank_part, index)
-        for index, (cosine_part, rerank_part) in enumerate(
-            zip(cosine, rerank, strict=True)
-        )
+        for index, (cosine_part, rerank_part) in enumerate(zip(cosine, rerank, strict=True))
     ]
-    return [
-        sources[index]
-        for _, index in sorted(keyed, key=lambda item: (-item[0], item[1]))
-    ]
+    return [sources[index] for _, index in sorted(keyed, key=lambda item: (-item[0], item[1]))]
 
 
-def _ranks(
-    ordered: list[ContextSource], labels: list[Label], level: str
-) -> list[int]:
+def _ranks(ordered: list[ContextSource], labels: list[Label], level: str) -> list[int]:
     return [
-        rank
-        for rank, source in enumerate(ordered, start=1)
-        if _is_relevant(source, labels, level)
+        rank for rank, source in enumerate(ordered, start=1) if _is_relevant(source, labels, level)
     ]
 
 
@@ -240,9 +224,7 @@ async def run(args: argparse.Namespace) -> int:
         latencies: list[float] = []
         for index, query in enumerate(queries, start=1):
             labels = [
-                labels_by_chunk[chunk]
-                for chunk in query.relevant
-                if chunk in labels_by_chunk
+                labels_by_chunk[chunk] for chunk in query.relevant if chunk in labels_by_chunk
             ]
             if not labels:
                 continue
@@ -262,8 +244,7 @@ async def run(args: argparse.Namespace) -> int:
             latency = (time.perf_counter() - t0) * 1000
             latencies.append(latency)
             scores = {
-                entry["index"]: entry["relevance_score"]
-                for entry in response.json()["results"]
+                entry["index"]: entry["relevance_score"] for entry in response.json()["results"]
             }
             ordered = [
                 source
@@ -272,19 +253,11 @@ async def run(args: argparse.Namespace) -> int:
                     key=lambda pair: -scores.get(pair[0], -1e9),
                 )
             ]
-            ranks = {
-                level: _ranks(ordered, labels, level) for level in LEVELS
-            }
-            cosine_ranks = {
-                level: _ranks(candidates, labels, level) for level in LEVELS
-            }
-            bge_scores = [
-                scores.get(index, -1e9) for index in range(len(candidates))
-            ]
+            ranks = {level: _ranks(ordered, labels, level) for level in LEVELS}
+            cosine_ranks = {level: _ranks(candidates, labels, level) for level in LEVELS}
+            bge_scores = [scores.get(index, -1e9) for index in range(len(candidates))]
             blended = _blend_order(candidates, bge_scores, BLEND_WEIGHT)
-            blend_ranks = {
-                level: _ranks(blended, labels, level) for level in LEVELS
-            }
+            blend_ranks = {level: _ranks(blended, labels, level) for level in LEVELS}
             items.append(
                 {
                     "source": query.source,
@@ -312,10 +285,7 @@ async def run(args: argparse.Namespace) -> int:
         summary[name] = {
             "cosine": {
                 level: _summary(
-                    [
-                        {**item, "ranks": item["cosine_ranks"]}
-                        for item in subset
-                    ],
+                    [{**item, "ranks": item["cosine_ranks"]} for item in subset],
                     level,
                 )
                 for level in LEVELS
@@ -387,9 +357,7 @@ async def run(args: argparse.Namespace) -> int:
         ]
         orders_out = Path(args.orders_out)
         orders_out.parent.mkdir(parents=True, exist_ok=True)
-        await asyncio.to_thread(
-            orders_out.write_text, json.dumps(orders, indent=2) + "\n"
-        )
+        await asyncio.to_thread(orders_out.write_text, json.dumps(orders, indent=2) + "\n")
         print(f"wrote {orders_out}")
     await retriever.aclose()
     await engine.dispose()

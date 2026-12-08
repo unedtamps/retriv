@@ -10,9 +10,6 @@ from app.core.config import Settings
 
 @pytest.fixture(autouse=True)
 def no_dotenv(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
-    """Run outside the repository so a developer's .env cannot satisfy a
-    field the test means to be unset. Without this, RETRIV_DOCLING_ARTIFACTS_PATH
-    in .env made the worker check pass when it should have failed."""
     monkeypatch.chdir(tmp_path)
     yield
 
@@ -169,9 +166,6 @@ def test_worker_accepts_a_fully_configured_production_environment() -> None:
 
 
 def test_local_environment_tolerates_placeholders() -> None:
-    """A developer must be able to boot without real service credentials. The
-    placeholder is long enough to pass the length floor and contains
-    'change-this' so production still refuses it."""
     settings = Settings(
         environment="local",
         s3_secret_key=SecretStr("change-this-storage-key-do-not-use-in-production"),
@@ -227,7 +221,7 @@ def test_json_settings_survive_both_dotenv_parsers(
     monkeypatch.chdir(tmp_path)
     (tmp_path / ".env").write_text(
         "RETRIV_CORS_ALLOWED_ORIGINS='[\"https://a.example.test\"]'\n"
-        'RETRIV_VLM_SCAN_PAGE_DESCRIBE=True\n'
+        "RETRIV_VLM_SCAN_PAGE_DESCRIBE=True\n"
     )
 
     from_settings = Settings()
@@ -260,32 +254,20 @@ def _reader_settings(**overrides: Any) -> dict[str, Any]:
 
 
 def test_matching_sql_reader_credentials_are_accepted() -> None:
-    """The ordinary case, and the one that must not become noisy."""
     Settings(**_reader_settings())
 
 
 def test_sql_reader_password_mismatch_is_named_at_startup() -> None:
-    """Rotating one copy of the password is the most likely mistake here.
-
-    Without this the deployment migrates cleanly, is configured cleanly, and then
-    dies in verify_reader() with "RETRIV_SQL_DATABASE_URL is configured but
-    unusable" -- which blames the DSN and says nothing about the value that
-    actually disagrees with it.
-    """
     with pytest.raises(ValidationError, match="does not match the password"):
         Settings(**_reader_settings(sql_reader_password=SecretStr("rotated-but-not-in-the-dsn")))
 
 
 def test_sql_reader_username_mismatch_is_rejected() -> None:
-    """A DSN aimed at a role nothing creates cannot work, and the mismatch is
-    the reason -- not an authentication failure three layers later."""
     with pytest.raises(ValidationError, match="postgres-init creates the role"):
         Settings(**_reader_settings(sql_reader_user="someone_else"))
 
 
 def test_a_dsn_without_a_password_is_rejected_when_a_reader_password_is_set() -> None:
-    """Silently skipping the comparison would let this through, and the failure
-    would resurface as the generic unusable-DSN error it exists to prevent."""
     with pytest.raises(ValidationError, match="has no password"):
         Settings(
             **_reader_settings(
@@ -295,12 +277,6 @@ def test_a_dsn_without_a_password_is_rejected_when_a_reader_password_is_set() ->
 
 
 def test_url_encoded_passwords_compare_after_decoding() -> None:
-    """A password needing URL-encoding arrives percent-encoded in the DSN.
-
-    Comparing the raw text would reject a deployment whose two copies really
-    are the same value, which is worse than not checking at all: the operator
-    would be told to fix something that is correct.
-    """
     Settings(
         **_reader_settings(
             sql_reader_password=SecretStr("p@ss w0rd/with:chars"),
@@ -313,14 +289,10 @@ def test_url_encoded_passwords_compare_after_decoding() -> None:
 
 
 def test_the_check_is_skipped_when_the_tool_is_off() -> None:
-    """No DSN means the reader role is never used, so there is nothing to keep
-    in step. Failing here would make the tool un-disableable once someone had
-    left the credentials in .env."""
     Settings(sql_reader_password=SecretStr("left-behind"))
 
 
 def test_the_check_is_skipped_when_the_reader_password_is_absent() -> None:
-    """Also a supported shape: a DSN alone, with the role managed elsewhere."""
     Settings(sql_database_url="postgresql+asyncpg://someone:pw@postgres:5432/retriv")
 
 
@@ -340,8 +312,6 @@ def test_production_requires_https_for_the_vision_endpoint() -> None:
 
 
 def test_a_model_id_may_carry_a_provider_namespace() -> None:
-    """A gateway's model id is somebody else's namespace, not a word this
-    codebase owns, so the slash in it is allowed."""
     settings = Settings(vlm_model="minimax/minimax-m3.1-flash")
     assert settings.vlm_model == "minimax/minimax-m3.1-flash"
 

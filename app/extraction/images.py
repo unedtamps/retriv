@@ -1,25 +1,12 @@
-"""Putting a picture's description back where the picture was.
-
-The parser writes a marker into the chunk text where a picture stood, and
-this module is what takes the marker out again once the picture has been
-described. The marker carries the parser's own handle for the picture, so the
-description lands on the line the picture was on, in the section the picture
-was in, between the sentences that talk about it.
-
-The description is the model's words, not the document's, so it is labelled
-as such. A reader that finds a chart's values in a document that never
-printed them should be able to see that they came from a description rather
-than from the source.
-"""
-
 import re
 import struct
 from dataclasses import replace
 
+import tiktoken
+
 from app.extraction.base import ExtractedChunk, ExtractedImage
 
 PICTURE_MARKER_PATTERN = re.compile(r"\[\[PICTURE:([^\[\]]+)\]\]")
-"""Matches the marker the parser leaves behind for a picture."""
 
 IMAGE_SUFFIXES = {
     "image/png": ".png",
@@ -40,17 +27,11 @@ IMAGE_SIGNATURES: tuple[tuple[bytes, bytes], ...] = (
 )
 
 LOSSY_IMAGE_FORMATS = frozenset({b"jpeg"})
-"""Formats that stay lossy when re-encoded. PNG, GIF and TIFF stay lossless:
-they are what charts and screenshots arrive as, and a lossy generation blurs
-exactly the small text a reader needs."""
 
 JPEG_REENCODE_QUALITY = 85
-"""Quality for a re-encoded JPEG. Visually indistinguishable from the source
-and several times smaller than storing photographic pixels exactly."""
 
 
 def image_format_of(data: bytes) -> bytes | None:
-    """The picture's own format, read from its signature bytes."""
     for signature, name in IMAGE_SIGNATURES:
         if data.startswith(signature):
             return name
@@ -77,7 +58,6 @@ def image_pixel_size(data: bytes, image_format: bytes) -> tuple[int, int] | None
 
 
 def _jpeg_pixel_size(data: bytes) -> tuple[int, int] | None:
-    """Walk the JPEG marker chain to the frame header, which holds the size."""
     index = 2
     length = len(data)
     while index + 9 < length:
@@ -121,15 +101,11 @@ def fit_image_to_limit(
     try:
         page = source[0]
         edge = min(long_edge, max_edge)
-        # Shrink by pixels first, then tighten quality; a camera photo loses
-        # nothing a model reads at these sizes.
         for _attempt in range(6):
             factor = edge / long_edge
             scale_x = size[0] * factor / max(page.rect.width, 1e-6)
             scale_y = size[1] * factor / max(page.rect.height, 1e-6)
-            rendered = page.get_pixmap(
-                matrix=pymupdf.Matrix(scale_x, scale_y), alpha=False
-            )
+            rendered = page.get_pixmap(matrix=pymupdf.Matrix(scale_x, scale_y), alpha=False)
             if image_format in LOSSY_IMAGE_FORMATS:
                 for quality in (JPEG_REENCODE_QUALITY, 70, 55, 40):
                     candidate = rendered.tobytes("jpeg", jpg_quality=quality)
@@ -151,37 +127,19 @@ def fit_image_to_limit(
 
 DESCRIPTION_PREFIX = "[Image description: "
 DESCRIPTION_SUFFIX = "]"
-"""How a described picture reads in the chunk text."""
 
 UNDESCRIBED_PICTURE = "[Image]"
-"""What a picture reads as when it was never described.
-
-A chunk that held nothing but a picture would be empty without it, and an
-empty chunk is a permanent processing error. The marker says less than the
-description would, but it keeps the chunk honest and the pipeline moving.
-"""
 
 
 def picture_marker(ref: str) -> str:
-    """The marker that stands in for a picture in the chunk text."""
     return f"[[PICTURE:{ref}]]"
 
 
 def picture_refs(text: str) -> list[str]:
-    """The handles of the pictures a chunk text holds, in order."""
     return PICTURE_MARKER_PATTERN.findall(text)
 
 
 def count_tokens(text: str, tokenizer_name: str) -> int:
-    """Count the tokens in a piece of text.
-
-    The tokenizer is imported here rather than at the top of the module
-    because this module is also loaded by the API process, which has no
-    extraction stack and therefore no tokenizer. The API never calls this;
-    the worker does, and the worker image has it.
-    """
-    import tiktoken
-
     return len(tiktoken.get_encoding(tokenizer_name).encode(text))
 
 
@@ -190,7 +148,6 @@ NO_FIGURE_REPLY = "none"
 
 
 def is_no_figure_reply(description: str) -> bool:
-    """Whether a scanned-page reply says the page holds nothing to describe."""
     return description.strip().rstrip(".!").lower() == NO_FIGURE_REPLY
 
 

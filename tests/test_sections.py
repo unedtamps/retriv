@@ -10,11 +10,6 @@ from app.sections import (
 
 
 def test_a_joined_string_encoding_would_collide_but_json_does_not() -> None:
-    """The reason section keys are JSON text rather than ``"/".join(path)``.
-
-    Both of these are ordinary headings in a regulation. Joined on ``/`` they produce
-    the same string, so a subtree query for one would return the other's chunks.
-    """
     single_heading = encode_section_key(["Pasal 16/17"])
     two_headings = encode_section_key(["Pasal", "16/17"])
 
@@ -34,20 +29,17 @@ def test_a_descendant_is_recognised_but_a_cousin_is_not() -> None:
 
 
 def test_an_empty_anchor_matches_nothing() -> None:
-    """Sources with no section at all, such as CSV rows, must anchor nothing."""
     assert not section_descends_from(encode_section_key(["Pasal 16"]), "")
     assert not section_descends_from("", "")
 
 
 def test_the_prefix_separates_children_from_cousins() -> None:
-    """The trailing comma is what makes a prefix match exact rather than textual."""
     assert descendant_prefix(encode_section_key(["Pasal 16"])) == '["Pasal 16",'
     assert descendant_prefix(encode_section_key(["Pasal 160"])) == '["Pasal 160",'
     assert descendant_prefix(encode_section_key([])) == "[,"
 
 
 def escape_literal(value: str) -> str:
-    """Independent restatement of the escaping, so the test does not trust the code."""
     return "".join(
         f"{LIKE_ESCAPE}{character}" if character in "\\%_" else character for character in value
     )

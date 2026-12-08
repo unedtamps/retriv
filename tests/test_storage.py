@@ -35,8 +35,6 @@ class FakeClient:
 
 
 def storage_with_client(client: FakeClient) -> S3ArtifactStorage:
-    """The artifact client is the one that downloads; the raw client
-    streams for the download route instead."""
     storage = object.__new__(S3ArtifactStorage)
     storage._client = client
     return storage

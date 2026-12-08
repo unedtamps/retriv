@@ -137,9 +137,7 @@ def tool_names(specs: list[dict[str, Any]]) -> list[str]:
 
 def required_arguments(specs: list[dict[str, Any]]) -> dict[str, list[str]]:
     return {
-        spec["function"]["name"]: list(
-            spec["function"].get("parameters", {}).get("required", [])
-        )
+        spec["function"]["name"]: list(spec["function"].get("parameters", {}).get("required", []))
         for spec in specs
     }
 
@@ -264,20 +262,11 @@ def canned_result(name: str) -> str:
             "status=ready  1024 bytes\n"
         )
     if name == "list_workspaces":
-        return (
-            "Workspaces (1):\n"
-            f"  [{WORKSPACE_ID}] legal — Legal (owner)  1 document(s)\n"
-        )
+        return f"Workspaces (1):\n  [{WORKSPACE_ID}] legal — Legal (owner)  1 document(s)\n"
     if name == "list_queryable_files":
-        return (
-            "CSV files:\n"
-            f"  invoices.csv  [{DOC_ID}]  10 rows  columns: vendor, amount\n"
-        )
+        return f"CSV files:\n  invoices.csv  [{DOC_ID}]  10 rows  columns: vendor, amount\n"
     if name == "list_images":
-        return (
-            "3 picture(s):\n"
-            "image-p3-0 page=3 image/png 1024B described caption=Revenue chart\n"
-        )
+        return "3 picture(s):\nimage-p3-0 page=3 image/png 1024B described caption=Revenue chart\n"
     if name == "search_context":
         return (
             '[1] filename="manual.pdf" ordinal=31 ...\n'
@@ -319,9 +308,7 @@ async def run_sample(
     ]
     for attempt in range(retries + 1):
         try:
-            turn, latency_ms = await complete_turn(
-                provider, messages, specs, temperature
-            )
+            turn, latency_ms = await complete_turn(provider, messages, specs, temperature)
         except ChatProviderError as exc:
             if not exc.retryable or attempt == retries:
                 return Sample(
@@ -351,9 +338,7 @@ async def run_sample(
                 *tool_messages(turn),
             ]
             try:
-                followup, _ = await complete_turn(
-                    provider, follow_messages, specs, temperature
-                )
+                followup, _ = await complete_turn(provider, follow_messages, specs, temperature)
             except ChatProviderError as exc:
                 error = f"follow-up: {exc}"
             else:
@@ -388,17 +373,14 @@ def summarise(
     no_tool = [sample for sample in clear if sample.prompt.expected == NO_TOOL]
     right_tool = [sample for sample in clear if sample.predicted == sample.prompt.expected]
     wrong_tool = [
-        sample
-        for sample in needed
-        if sample.predicted not in {sample.prompt.expected, NO_TOOL}
+        sample for sample in needed if sample.predicted not in {sample.prompt.expected, NO_TOOL}
     ]
     no_call = [sample for sample in needed if sample.predicted == NO_TOOL]
     over_call = [sample for sample in no_tool if sample.calls]
     orientation = [
         sample
         for sample in needed
-        if sample.calls[:1] == ["list_workspaces"]
-        and sample.prompt.expected != "list_workspaces"
+        if sample.calls[:1] == ["list_workspaces"] and sample.prompt.expected != "list_workspaces"
     ]
     followup_needed = [
         sample
@@ -406,9 +388,7 @@ def summarise(
         if sample.prompt.two_turn and not is_covered(sample.prompt, sample.calls)
     ]
     followup_ok = [
-        sample
-        for sample in followup_needed
-        if sample.prompt.expected in sample.followup_calls
+        sample for sample in followup_needed if sample.prompt.expected in sample.followup_calls
     ]
 
     per_tool: dict[str, Any] = {}
@@ -441,9 +421,7 @@ def summarise(
         "first_call_accuracy": _rate(sum(sample.correct for sample in clear), len(clear)),
         "coverage": _rate(sum(sample.covered for sample in clear), len(clear)),
         "clear_n": len(clear),
-        "ambiguous_accuracy": _rate(
-            sum(sample.covered for sample in ambiguous), len(ambiguous)
-        ),
+        "ambiguous_accuracy": _rate(sum(sample.covered for sample in ambiguous), len(ambiguous)),
         "ambiguous_n": len(ambiguous),
         "no_call_rate": _rate(len(no_call), len(needed)),
         "wrong_tool_rate": _rate(len(wrong_tool), len(needed)),
@@ -515,9 +493,7 @@ def print_report(
     print("| tool | n | first | coverage | calls | confused with |")
     print("| --- | --- | --- | --- | --- | --- |")
     for name, entry in per_tool.items():
-        confused = ", ".join(
-            f"{other}({count})" for other, count in entry["confused_with"].items()
-        )
+        confused = ", ".join(f"{other}({count})" for other, count in entry["confused_with"].items())
         print(
             f"| `{name}` | {entry['n']} | {entry['first_accuracy']:.1%} | "
             f"{entry['coverage']:.1%} | {entry['avg_calls']:.2f} | {confused or '-'} |"

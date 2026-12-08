@@ -1,16 +1,3 @@
-"""Workspace-scoped document versioning and candidate detection.
-
-Canonical document intelligence lives on ``DocumentProfile`` (global per
-``document_id``), whereas version relationships are strictly workspace-scoped
-because two tenants may share a deduplicated canonical document while managing
-entirely different document sets.
-
-Auto-detected version matches are persisted as ``pending`` suggestions that
-require manual confirmation by a workspace ``owner`` or ``editor``. Once
-confirmed (or manually linked), members share a ``DocumentVersionGroup`` with
-explicit ``version_rank`` ordering and ``is_latest`` flags.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -136,8 +123,6 @@ _MONTH_MAP: dict[str, int] = {
 
 @dataclass(frozen=True)
 class DocumentVersionSignal:
-    """Compact workspace-scoped version signal attached to documents & retrieval hits."""
-
     group_id: UUID
     group_name: str
     relation_kind: str
@@ -342,11 +327,18 @@ def _pick_newer_document(a: _CandidateDoc, b: _CandidateDoc) -> UUID:
     return max(a.document_id, b.document_id)
 
 
+def _about_different_subjects(a: _CandidateDoc, b: _CandidateDoc, *, same_doc_number: bool) -> bool:
+    entities_a = _entity_set(a.profile)
+    entities_b = _entity_set(b.profile)
+    if not entities_a or not entities_b:
+        return False
+    return not (entities_a & entities_b) and not same_doc_number
+
+
 def _score_candidate_pair(
     a: _CandidateDoc,
     b: _CandidateDoc,
 ) -> tuple[float, list[str], str]:
-    """Return ``(confidence, reasons, suggested_relation)`` for a pair of docs."""
     reasons: list[str] = []
     score = 0.0
 
@@ -358,9 +350,7 @@ def _score_candidate_pair(
     entities_b = _entity_set(b.profile)
     shared_entities = entities_a & entities_b
 
-    # Guard: if both documents identify primary entities and share none (and no exact
-    # document number), they are about different subjects (e.g. Apple 10-K vs Microsoft 10-K).
-    if entities_a and entities_b and not shared_entities and not same_doc_number:
+    if _about_different_subjects(a, b, same_doc_number=same_doc_number):
         return 0.0, [], VERSION_RELATION_SUPERSEDES
 
     if same_doc_number:
@@ -445,7 +435,6 @@ async def detect_version_suggestions_for_document(
     document_id: UUID,
     commit: bool = True,
 ) -> list[DocumentVersionSuggestion]:
-    """Detect and upsert pending version suggestions for one document inside one workspace."""
     rows = (
         await session.execute(
             select(
@@ -655,7 +644,6 @@ async def link_document_versions(
     actor_user_id: UUID | None = None,
     commit: bool = True,
 ) -> DocumentVersionGroup:
-    """Link two workspace documents into a version group with ``newer`` ranked above ``older``."""
     if newer_document_id == older_document_id:
         raise AppError(
             status_code=422,
@@ -843,7 +831,6 @@ async def confirm_suggestion(
     group_name: str | None = None,
     commit: bool = True,
 ) -> tuple[DocumentVersionSuggestion, DocumentVersionGroup]:
-    """Confirm a pending suggestion and link the two documents in a version group."""
     suggestion = await session.scalar(
         select(DocumentVersionSuggestion).where(
             DocumentVersionSuggestion.id == suggestion_id,
@@ -910,7 +897,6 @@ async def dismiss_suggestion(
     actor_user_id: UUID | None = None,
     commit: bool = True,
 ) -> DocumentVersionSuggestion:
-    """Dismiss a pending suggestion so it is not proposed again."""
     suggestion = await session.scalar(
         select(DocumentVersionSuggestion).where(
             DocumentVersionSuggestion.id == suggestion_id,
@@ -943,7 +929,6 @@ async def unlink_document_version(
     document_id: UUID,
     commit: bool = True,
 ) -> bool:
-    """Remove a document from its version group, dissolving the group if <= 1 doc remains."""
     member = await session.get(DocumentVersionMember, (workspace_id, document_id))
     if member is None:
         return False
@@ -990,7 +975,6 @@ async def update_version_group(
     member_order: Sequence[UUID] | None = None,
     commit: bool = True,
 ) -> DocumentVersionGroup:
-    """Update a version group's name, relation kind, or oldest-to-newest member ordering."""
     group = await session.scalar(
         select(DocumentVersionGroup).where(
             DocumentVersionGroup.id == group_id,
@@ -1062,7 +1046,6 @@ async def cleanup_document_versions_on_unlink(
     workspace_id: UUID,
     document_id: UUID,
 ) -> None:
-    """Clean up workspace version memberships & suggestions when a document is deleted."""
     await session.execute(
         delete(DocumentVersionSuggestion).where(
             DocumentVersionSuggestion.workspace_id == workspace_id,
@@ -1086,7 +1069,6 @@ async def load_workspace_version_signals(
     workspace_ids: Sequence[UUID],
     document_ids: Sequence[UUID],
 ) -> dict[tuple[UUID, UUID], DocumentVersionSignal]:
-    """Batch-load ``DocumentVersionSignal`` keyed by ``(workspace_id, document_id)``."""
     ws_ids = list(dict.fromkeys(workspace_ids))
     doc_ids = list(dict.fromkeys(document_ids))
     if not ws_ids or not doc_ids:
@@ -1176,7 +1158,6 @@ async def load_pending_suggestion_counts(
     workspace_id: UUID,
     document_ids: Sequence[UUID] | None = None,
 ) -> dict[UUID, int]:
-    """Return ``document_id -> pending suggestion count`` inside one workspace."""
     statement = select(
         DocumentVersionSuggestion.document_a_id,
         DocumentVersionSuggestion.document_b_id,
@@ -1235,7 +1216,6 @@ async def list_workspace_suggestions(
     status: str = VERSION_SUGGESTION_PENDING,
     document_id: UUID | None = None,
 ) -> list[VersionSuggestionDetail]:
-    """List version suggestions in a workspace enriched with document metadata."""
     statement = (
         select(DocumentVersionSuggestion)
         .where(
@@ -1306,7 +1286,6 @@ async def load_document_version_detail(
     workspace_id: UUID,
     document_id: UUID,
 ) -> tuple[VersionGroupDetail | None, list[VersionSuggestionDetail]]:
-    """Return a document's confirmed version group (if any) and pending suggestions."""
     await _require_live_workspace_document(
         session, workspace_id=workspace_id, document_id=document_id
     )

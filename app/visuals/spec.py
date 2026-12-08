@@ -1,11 +1,3 @@
-"""Typed declarative specification for agent and MCP visuals.
-
-Instead of executing model-written plotting code or raw HTML on the API server,
-both the built-in agent and external MCP clients construct a strict JSON spec
-validated by these Pydantic models. The web UI renders the spec interactively,
-while the MCP server renders the exact same spec to a high-DPI PNG.
-"""
-
 from __future__ import annotations
 
 import math
@@ -52,19 +44,32 @@ _NAMED_COLORS: dict[str, str] = {
     "slate": "#51616f",
 }
 
+_STEEL_BLUE = "#446e96"
+_TEAL = "#2f7d6d"
+_VERMILION = "#b3402a"
+_MUTED_VIOLET = "#5d5a8c"
+_WARM_AMBER = "#8a6e3b"
+_DEEP_CYAN = "#36788e"
+_TERRACOTTA = "#c26d4a"
+_FOREST_SAGE = "#4e6e58"
+_PLUM = "#7b5b7a"
+_SLATE_BLUE = "#5a738e"
+_OCHRE = "#9c7a44"
+_COOL_GREY = "#637381"
+
 DEFAULT_PALETTE: tuple[str, ...] = (
-    "#446e96",  # Retriv steel blue
-    "#2f7d6d",  # Retriv teal
-    "#b3402a",  # Retriv vermilion coral
-    "#5d5a8c",  # Retriv muted violet
-    "#8a6e3b",  # Retriv warm amber
-    "#36788e",  # Deep cyan
-    "#c26d4a",  # Terracotta
-    "#4e6e58",  # Forest sage
-    "#7b5b7a",  # Plum
-    "#5a738e",  # Slate blue
-    "#9c7a44",  # Ochre
-    "#637381",  # Cool grey
+    _STEEL_BLUE,
+    _TEAL,
+    _VERMILION,
+    _MUTED_VIOLET,
+    _WARM_AMBER,
+    _DEEP_CYAN,
+    _TERRACOTTA,
+    _FOREST_SAGE,
+    _PLUM,
+    _SLATE_BLUE,
+    _OCHRE,
+    _COOL_GREY,
 )
 
 
@@ -337,7 +342,6 @@ class VisualSpec(BaseModel):
 
 
 def _coerce_table_columns(raw_columns: Any) -> Any:
-    """Accept either string column names or full TableColumn dicts for ergonomic LLM calls."""
     if not isinstance(raw_columns, list):
         return raw_columns
     coerced: list[Any] = []
@@ -350,7 +354,6 @@ def _coerce_table_columns(raw_columns: Any) -> Any:
 
 
 def validate_visual_spec(raw: dict[str, Any], *, visual_id: str | None = None) -> VisualSpec:
-    """Parse and validate a raw visual dict into a canonical ``VisualSpec``."""
     if not isinstance(raw, dict):
         raise VisualValidationError("Visual specification must be a JSON object.")
     payload = dict(raw)
@@ -370,26 +373,20 @@ def validate_visual_spec(raw: dict[str, Any], *, visual_id: str | None = None) -
 
 
 def summarize_visual(spec: VisualSpec) -> str:
-    """Compact factual summary returned to the model after creating a visual."""
-    header = f"Visual created ({spec.kind}): \"{spec.title}\""
+    header = f'Visual created ({spec.kind}): "{spec.title}"'
     if spec.id:
-        header = f"Visual {spec.id} created ({spec.kind}): \"{spec.title}\""
+        header = f'Visual {spec.id} created ({spec.kind}): "{spec.title}"'
     parts = [header]
     if spec.kind == "table":
         parts.append(f"Columns: {len(spec.columns)}, Rows: {len(spec.rows)}")
     elif spec.kind == "kpi":
-        parts.append(
-            "Metrics: "
-            + ", ".join(f"{m.label}={m.value}" for m in spec.metrics[:6])
-        )
+        parts.append("Metrics: " + ", ".join(f"{m.label}={m.value}" for m in spec.metrics[:6]))
     elif spec.kind == "scatter":
         total = sum(len(s.points) for s in spec.scatter_series)
         parts.append(f"Series: {len(spec.scatter_series)}, Points: {total}")
     else:
         series_names = ", ".join(s.name for s in spec.series)
-        parts.append(
-            f"Categories: {len(spec.labels)}, Series ({len(spec.series)}): {series_names}"
-        )
+        parts.append(f"Categories: {len(spec.labels)}, Series ({len(spec.series)}): {series_names}")
     if spec.unit:
         parts.append(f"Unit: {spec.unit}")
     if spec.citations:

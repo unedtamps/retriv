@@ -1,12 +1,3 @@
-"""Telling "this page was hard to read" apart from "the sandbox ran out of room".
-
-The sandbox turns a memory ceiling into a non-zero exit or a SIGKILL, and the
-wording of an allocator failure travels out in its stderr. The worker's
-coverage guardrail reads the difference: without it a memory ceiling is
-reported as a lossy parse, and a retry burns another run on a deterministic
-failure.
-"""
-
 from pathlib import Path
 from typing import Any
 
@@ -58,7 +49,6 @@ def test_ordinary_errors_are_not_mistaken_for_memory(message: str) -> None:
 
 
 def test_a_resource_failure_is_still_an_extraction_failure() -> None:
-    """Callers that only know ``ExtractionError`` must keep working."""
     assert issubclass(ExtractionResourceError, ExtractionError)
 
 
@@ -116,8 +106,6 @@ def test_the_sandbox_reports_running_out_of_room_as_a_resource_failure(
 def test_an_ordinary_sandbox_failure_stays_an_extraction_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Only memory failures get the limit advice; a broken document does not."""
-
     class FakeProcess:
         pid = 4321
 

@@ -42,7 +42,6 @@ _LEADING_BULLET = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
 
 
 def chat_completions_url(base_url: str) -> str:
-    """Return the chat endpoint to post to."""
     trimmed = base_url.rstrip("/")
     if trimmed.endswith(_CHAT_SUFFIX):
         return trimmed
@@ -50,7 +49,6 @@ def chat_completions_url(base_url: str) -> str:
 
 
 def clean_description(text: str) -> str:
-    """Strip the formatting a chat model puts around a plain answer."""
     cleaned = text.strip()
     cleaned = _MARKDOWN_FENCE.sub("", cleaned).strip()
     cleaned = _EMPHASIS.sub(r"\2", cleaned)
@@ -104,21 +102,6 @@ class OpenAICompatibleVisionProvider:
         )
 
     async def describe(self, image: ExtractedImage, *, context: str = "") -> str:
-        """Describe one picture, retrying a transient failure.
-
-        The answer budget is a ceiling on the model's whole answer, thinking
-        included, and a reasoning model spends most of it thinking before it
-        writes anything. The model stops on its own well below a generous
-        ceiling, so the ceiling is not a limit on how long it may think --
-        but when it is set below what the model wanted, the endpoint cuts it
-        off mid-thought and hands back nothing. So when that happens the
-        budget goes up and the same picture is asked again, rather than the
-        document being failed over a picture the model was still working on.
-
-        The retry budget for a failure that is not about the budget is the
-        model's wait budget: the stage is allowed to sit and wait for a
-        model that is slow to start, but not forever.
-        """
         payload = self._build_payload(image, context=context)
         budget = self._max_tokens
         deadline = time.monotonic() + self._wait_timeout_seconds
@@ -147,13 +130,6 @@ class OpenAICompatibleVisionProvider:
                 delay = min(delay * 2, self._wait_max_seconds)
 
     def _timeout_for(self, budget: int) -> float:
-        """How long a request with this budget is given on the wire.
-
-        A bigger budget means a longer possible generation, and a client
-        that gives up while the model is still thinking looks exactly like
-        a model that failed. So the timeout grows with the budget, and the
-        processing timeout stays the backstop for the whole stage.
-        """
         if self._max_tokens <= 0:
             return self._timeout_seconds
         return self._timeout_seconds * max(1.0, budget / self._max_tokens)
@@ -249,7 +225,6 @@ class OpenAICompatibleVisionProvider:
 
     @staticmethod
     def _message_text(content: Any) -> str:
-        """Read the answer, whether it is a string or a list of parts."""
         if isinstance(content, str):
             return content.strip()
         if isinstance(content, list):

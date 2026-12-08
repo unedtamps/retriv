@@ -1,5 +1,3 @@
-"""HTTP routes for server-persisted agent sessions, messages, and resumable runs."""
-
 from __future__ import annotations
 
 from typing import Annotated, Literal, cast

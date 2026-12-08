@@ -210,7 +210,6 @@ async def test_minted_key_resolves_to_owner_through_dependency(
     db_session_factory: async_sessionmaker[AsyncSession],
     entities: SeededEntities,
 ) -> None:
-    """End-to-end: mint over REST, then authenticate the plaintext."""
     created = await client.post("/v1/api-keys", json={"name": "mcp"}, headers=auth_headers)
     plaintext = created.json()["key"]
 
@@ -268,7 +267,6 @@ async def test_touch_throttles_last_used_writes(
     db_session_factory: async_sessionmaker[AsyncSession],
     entities: SeededEntities,
 ) -> None:
-    """One write per granularity window, not one per request."""
     async with db_session_factory() as session:
         minted = await mint_api_key(session, user_id=entities.user.id, name="t")
         await session.commit()
@@ -322,7 +320,6 @@ async def test_lookup_is_by_hash_only(
     db_session_factory: async_sessionmaker[AsyncSession],
     entities: SeededEntities,
 ) -> None:
-    """Knowing a prefix must not be enough to authenticate."""
     async with db_session_factory() as session:
         minted = await mint_api_key(session, user_id=entities.user.id, name="p")
         await session.commit()
@@ -412,11 +409,6 @@ async def test_get_bearer_user_rejects_a_token_the_wrong_way_round(
     db_session_factory: async_sessionmaker[AsyncSession],
     settings: Settings,
 ) -> None:
-    """A JWT is not an API key and vice versa.
-
-    The dispatch is by shape, so a plausible-but-unknown ``rk_`` value has to
-    fail as an unknown key rather than being decoded as a JWT and 500ing.
-    """
     forged = "rk_" + "a" * 43
     async with db_session_factory() as session:
         with pytest.raises(AppError) as excinfo:

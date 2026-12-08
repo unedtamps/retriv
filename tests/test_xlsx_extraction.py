@@ -1,13 +1,3 @@
-"""The workbook path: multi-sheet rows, detected headers, described visuals.
-
-A workbook is a folder of tables and a few pictures. These tests pin the
-three contracts at once: every tabular sheet lands in the row store under
-its own name, a header that took two merged rows comes out as composed
-column names, and the pictures and charts a CSV cannot carry are described
-by the vision stage and served as image rows -- while the embedding ledger
-stays empty, exactly as it does for a CSV.
-"""
-
 import json
 from pathlib import Path
 
@@ -112,12 +102,6 @@ async def test_xlsx_headers_compose_merged_levels(
     settings: Settings,
     entities: SeededEntities,
 ) -> None:
-    """The two-row header is the whole point of detection.
-
-    ``Penjualan`` is stored once, merged over three columns, with ``Q1 Q2
-    Q3`` under it; a leaf-row-only reading would name three anonymous Q1s
-    and lose which quarter each number belongs to.
-    """
     storage = FakeStorage()
     document, _ = await seed_document(
         db_session_factory,
@@ -147,11 +131,6 @@ async def test_xlsx_records_skipped_sheets_in_the_manifest(
     settings: Settings,
     entities: SeededEntities,
 ) -> None:
-    """A prose sheet is passed over, not lost: the manifest says so.
-
-    The workbook's verdict must be auditable -- a reader of the artifact
-    can see which sheets were read, which were skipped, and why.
-    """
     storage = FakeStorage()
     document, run = await seed_document(
         db_session_factory,
@@ -191,21 +170,11 @@ async def test_xlsx_records_skipped_sheets_in_the_manifest(
     del document
 
 
-
-
-
 async def test_xlsx_visuals_are_described_and_stored(
     db_session_factory: async_sessionmaker[AsyncSession],
     settings: Settings,
     entities: SeededEntities,
 ) -> None:
-    """Pictures and charts become described image rows; vectors stay empty.
-
-    The chart is re-rendered from the series the file references, so the
-    vision stage sees the graph a reader sees. The description is stored
-    beside the picture and the document's embedding ledger stays empty,
-    exactly as for a CSV.
-    """
     storage = FakeStorage()
     document, run = await seed_document(
         db_session_factory,
@@ -216,9 +185,7 @@ async def test_xlsx_visuals_are_described_and_stored(
         filename="visual.xlsx",
     )
     vision = FakeVisionProvider()
-    worker = build_worker(
-        db_session_factory, settings, storage=storage, vision=vision
-    )
+    worker = build_worker(db_session_factory, settings, storage=storage, vision=vision)
     assert await worker.run_once() is True
 
     assert sorted(vision.described) == ["chart-1", "picture-1"]
@@ -281,7 +248,6 @@ async def test_xlsx_without_tables_fails_the_run(
     settings: Settings,
     entities: SeededEntities,
 ) -> None:
-    """A workbook of prose has nothing to store, and says so permanently."""
     storage = FakeStorage()
     _, run = await seed_document(
         db_session_factory,
@@ -345,17 +311,13 @@ def write_fixture(tmp_path: Path, name: str, content: bytes) -> Path:
     return target
 
 
-async def test_xlsx_validation_accepts_a_workbook(
-    tmp_path: Path, settings: Settings
-) -> None:
+async def test_xlsx_validation_accepts_a_workbook(tmp_path: Path, settings: Settings) -> None:
     path = write_fixture(tmp_path, "book.xlsx", xlsx_table_bytes([("a", "b"), ("1", "2")]))
     result = validate_document(staged(path, "book.xlsx"), settings)
     assert result.media_type == XLSX_MEDIA_TYPE
 
 
-def test_xlsx_validation_rejects_too_many_sheets(
-    tmp_path: Path, settings: Settings
-) -> None:
+def test_xlsx_validation_rejects_too_many_sheets(tmp_path: Path, settings: Settings) -> None:
     from openpyxl import Workbook
 
     workbook = Workbook()
@@ -370,9 +332,7 @@ def test_xlsx_validation_rejects_too_many_sheets(
     assert error.value.code == "too_many_pages"
 
 
-def test_xlsx_validation_rejects_macros(
-    tmp_path: Path, settings: Settings
-) -> None:
+def test_xlsx_validation_rejects_macros(tmp_path: Path, settings: Settings) -> None:
     import io
     import zipfile
 

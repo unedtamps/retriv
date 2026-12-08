@@ -1,5 +1,3 @@
-"""Tests for workspace-scoped document version detection and manual confirmation."""
-
 from __future__ import annotations
 
 from typing import Any
@@ -95,7 +93,6 @@ async def test_detects_same_company_filings_and_ignores_other_company(
     db_session_factory: async_sessionmaker[AsyncSession],
     entities: SeededEntities,
 ) -> None:
-    """Two Apple 10-K filings generate a periodic_series suggestion; Microsoft 10-K does not."""
     async with db_session_factory() as session:
         apple_2024 = await _seed_doc_with_profile(
             session,
@@ -232,13 +229,11 @@ async def test_confirm_and_dismiss_suggestions_and_version_signals(
         assert signals[policy_v2].is_superseded is False
         assert signals[policy_v2].version_count == 2
 
-        # Re-running detection does not re-create a suggestion for already-linked docs.
         again = await detect_version_suggestions_for_document(
             session, workspace_id=entities.legal.id, document_id=policy_v2
         )
         assert again == []
 
-        # Dismissing prevents re-suggesting a different pair.
         policy_v3 = await _seed_doc_with_profile(
             session,
             workspace_id=entities.legal.id,
@@ -311,7 +306,6 @@ async def test_manual_link_reorder_unlink_and_delete_cleanup(
             actor_user_id=entities.user.id,
         )
 
-        # Reorder to [d1, d3, d2] and switch to periodic_series
         await update_version_group(
             session,
             workspace_id=entities.finance.id,
@@ -329,7 +323,6 @@ async def test_manual_link_reorder_unlink_and_delete_cleanup(
         assert [m.document_id for m in detail.members] == [d1, d3, d2]
         assert detail.members[-1].is_latest is True
 
-        # Cleaning up d2 promotes d3 to latest.
         await cleanup_document_versions_on_unlink(
             session, workspace_id=entities.finance.id, document_id=d2
         )
@@ -340,7 +333,6 @@ async def test_manual_link_reorder_unlink_and_delete_cleanup(
         assert signals[d3].is_latest is True
         assert signals[d3].version_count == 2
 
-        # Unlinking d1 leaves only d3 -> dissolves the group cleanly.
         assert await unlink_document_version(
             session, workspace_id=entities.finance.id, document_id=d1
         )

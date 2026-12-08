@@ -1,21 +1,7 @@
-"""An OpenAI-compatible chat client with tool calling, for the harness.
-
-The same discipline as the vision provider: a per-request timeout, an error
-taxonomy that separates "try again" from "tell the user", and a check of
-which model actually answered -- a gateway that silently routes a request to
-a different model is caught here instead of being trusted in every turn.
-
-The harness loop calls ``complete`` or ``stream_turn`` with the
-conversation so far and the tool catalogue; the answer is text, tool calls,
-or both. ``stream_turn`` is the one the dashboard path uses: the same
-request with ``stream: true``, whose delta frames the harness forwards to
-the browser as they arrive.
-"""
-
 import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Protocol
 
 import httpx
 
@@ -23,8 +9,6 @@ from app.vision.openai_compatible import chat_completions_url
 
 
 class ChatProviderError(RuntimeError):
-    """A failure talking to the chat model, marked retryable or not."""
-
     def __init__(self, message: str, *, retryable: bool) -> None:
         super().__init__(message)
         self.retryable = retryable
@@ -41,10 +25,20 @@ class ToolCall:
 
 @dataclass(frozen=True)
 class ChatTurn:
-    """One assistant turn: prose, tool calls, or both."""
-
     content: str | None
     tool_calls: list[ToolCall] = field(default_factory=list)
+
+
+class ChatProvider(Protocol):
+    async def complete(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        temperature: float | None = None,
+    ) -> ChatTurn: ...
+
+    async def aclose(self) -> None: ...
 
 
 class OpenAICompatibleChatProvider:
@@ -123,7 +117,7 @@ class OpenAICompatibleChatProvider:
                     async for line in response.aiter_lines():
                         if not line.startswith("data:"):
                             continue
-                        payload = line[len("data:"):].strip()
+                        payload = line[len("data:") :].strip()
                         if not payload or payload == "[DONE]":
                             continue
                         try:
@@ -134,9 +128,7 @@ class OpenAICompatibleChatProvider:
                                 retryable=True,
                             ) from exc
             except httpx.TimeoutException as exc:
-                raise ChatProviderError(
-                    "The model endpoint timed out", retryable=True
-                ) from exc
+                raise ChatProviderError("The model endpoint timed out", retryable=True) from exc
             except httpx.HTTPError as exc:
                 raise ChatProviderError(
                     f"The model endpoint could not be reached: {exc}", retryable=True
@@ -204,9 +196,7 @@ class OpenAICompatibleChatProvider:
             if not isinstance(name, str) or not name:
                 continue
             try:
-                arguments = (
-                    json.loads(slot["arguments"]) if slot["arguments"].strip() else {}
-                )
+                arguments = json.loads(slot["arguments"]) if slot["arguments"].strip() else {}
             except ValueError as exc:
                 raise ChatProviderError(
                     f"The model returned malformed arguments for tool '{name}': {exc}",
@@ -279,9 +269,7 @@ class OpenAICompatibleChatProvider:
             )
         choices = body.get("choices")
         if not isinstance(choices, list) or not choices:
-            raise ChatProviderError(
-                "The model endpoint returned no choices", retryable=True
-            )
+            raise ChatProviderError("The model endpoint returned no choices", retryable=True)
         message = choices[0].get("message")
         if not isinstance(message, dict):
             raise ChatProviderError(
@@ -309,8 +297,7 @@ class OpenAICompatibleChatProvider:
                         arguments = json.loads(arguments_raw)
                     except ValueError as exc:
                         raise ChatProviderError(
-                            f"The model returned malformed arguments for "
-                            f"tool '{name}': {exc}",
+                            f"The model returned malformed arguments for tool '{name}': {exc}",
                             retryable=False,
                         ) from exc
                 else:

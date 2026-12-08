@@ -22,13 +22,7 @@ async def search_documents(
     limit: Annotated[int, Query(ge=1, le=50)] = 20,
     workspace_id: Annotated[UUID | None, Query()] = None,
 ) -> DocumentSearchResponse:
-    """Documents whose filename or extracted profile matches ``q`` across readable workspaces.
-
-    The scope is the caller's own memberships with read access, so a search
-    can never name a file in a workspace the caller cannot open. Narrowing by
-    ``workspace_id`` filters that scope; a workspace outside it simply matches
-    nothing, which is the same answer the per-workspace route gives.
-    """
+    """Documents whose filename or extracted profile matches ``q`` across readable workspaces."""
     workspace_ids = await readable_workspace_ids(session, current_user.id)
     if workspace_id is not None:
         workspace_ids = [candidate for candidate in workspace_ids if candidate == workspace_id]

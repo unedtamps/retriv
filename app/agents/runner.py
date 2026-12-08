@@ -1,12 +1,3 @@
-"""Decoupled background runner and resumable event stream for persisted agent sessions.
-
-Each submitted message creates an ``AgentRun`` row and launches ``run_agent()``
-in an ``asyncio.Task`` owned by ``AgentRunManager`` rather than the HTTP
-request. Clients attach or reconnect via ``GET /v1/agent/runs/{id}/events``
-with ``after_seq`` and receive missed persisted ``AgentRunEvent`` rows followed
-by live updates until completion or cancellation.
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -22,7 +13,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.agents.chat import OpenAICompatibleChatProvider
+from app.agents.chat import ChatProvider
 from app.agents.context import (
     build_session_context,
     maybe_compact_session_summary,
@@ -66,14 +57,11 @@ _EVENT_RETENTION_HOURS = 24
 
 
 class AgentRunManager:
-    """Owns in-flight background agent tasks and live SSE wakeups for one API process."""
-
     def __init__(
         self,
         session_factory: async_sessionmaker[AsyncSession],
         *,
-        provider_factory: Callable[[AgentModelConfig, str], OpenAICompatibleChatProvider]
-        | None = None,
+        provider_factory: Callable[[AgentModelConfig, str], ChatProvider] | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._provider_factory = provider_factory
@@ -146,7 +134,6 @@ class AgentRunManager:
             commit=False,
         )
 
-        # Carry over resume_context only if the immediately preceding run failed.
         latest_run = await db.scalar(
             select(AgentRun)
             .where(AgentRun.session_id == agent_session.id)
@@ -256,7 +243,7 @@ class AgentRunManager:
                 {"type": "message_delta", "content": combined},
             )
 
-        provider: OpenAICompatibleChatProvider | None = None
+        provider: ChatProvider | None = None
         try:
             provider = (
                 self._provider_factory(config, str(session_id))
@@ -534,9 +521,7 @@ class AgentRunManager:
                 await db.commit()
         await self._notify(run_id)
 
-    async def _post_run_maintenance(
-        self, *, session_id: UUID, config: AgentModelConfig
-    ) -> None:
+    async def _post_run_maintenance(self, *, session_id: UUID, config: AgentModelConfig) -> None:
         with suppress(Exception):
             await maybe_compact_session_summary(
                 self._session_factory,
@@ -547,9 +532,7 @@ class AgentRunManager:
         with suppress(Exception):
             cutoff = datetime.now(UTC) - timedelta(hours=_EVENT_RETENTION_HOURS)
             async with self._session_factory() as db:
-                await db.execute(
-                    delete(AgentRunEvent).where(AgentRunEvent.created_at < cutoff)
-                )
+                await db.execute(delete(AgentRunEvent).where(AgentRunEvent.created_at < cutoff))
                 await db.commit()
 
     async def cancel_run(
@@ -614,9 +597,7 @@ class AgentRunManager:
                         )
                     ).all()
                 )
-                still_running = run.status == AGENT_RUN_RUNNING or cursor < int(
-                    run.last_seq or 0
-                )
+                still_running = run.status == AGENT_RUN_RUNNING or cursor < int(run.last_seq or 0)
 
             for ev in events:
                 cursor = ev.seq
@@ -638,9 +619,7 @@ class AgentRunManager:
         async with self._session_factory() as db:
             orphans = list(
                 (
-                    await db.scalars(
-                        select(AgentRun).where(AgentRun.status == AGENT_RUN_RUNNING)
-                    )
+                    await db.scalars(select(AgentRun).where(AgentRun.status == AGENT_RUN_RUNNING))
                 ).all()
             )
         reconciled = 0

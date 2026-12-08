@@ -1,14 +1,3 @@
-"""What on this page is a figure, answered by a layout model.
-
-PP-DocLayout is trained for this exact question, and answers it once: what
-kind of region is each part of the page, and where is it. `image` and `chart`
-are the figures. `table`, `header`, `footer`, `figure_title` and the rest come
-back too, which is how a table stops being mistaken for a figure at all.
-
-It runs on the render alone -- no OCR -- so a page's layout costs about a
-third of a second against the four its words cost.
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -17,17 +6,14 @@ from typing import Any, Protocol
 import pymupdf
 
 FIGURE_KINDS = frozenset({"image", "chart"})
-"""The classes worth a vision call. A table's cells are already text; a seal
-or a header image says nothing a question would ask about."""
 
 LAYOUT_DPI = 150
-"""The resolution the layout model reads a page at."""
 
 DEFAULT_MIN_SCORE = 0.5
 
 
 class LayoutUnavailable(Exception):
-    """The layout model could not be loaded."""
+    pass
 
 
 @dataclass(frozen=True)
@@ -43,8 +29,6 @@ class LayoutRegion:
 
 
 class FigureFinder(Protocol):
-    """Whatever answers "where are the figures on this page"."""
-
     def find(self, pixmap: pymupdf.Pixmap, *, dpi: float) -> list[LayoutRegion]: ...
 
 
@@ -63,9 +47,7 @@ def pixmap_to_bgr(pixmap: pymupdf.Pixmap) -> Any:
     if getattr(pixmap, "alpha", 0) or getattr(pixmap, "n", 0) != 3:
         pixmap = pymupdf.Pixmap(pymupdf.csRGB, pixmap)
         samples = pixmap.samples
-    rgb = np.frombuffer(samples, dtype=np.uint8).reshape(
-        pixmap.height, pixmap.width, 3
-    )
+    rgb = np.frombuffer(samples, dtype=np.uint8).reshape(pixmap.height, pixmap.width, 3)
     try:
         import cv2
 
@@ -75,7 +57,6 @@ def pixmap_to_bgr(pixmap: pymupdf.Pixmap) -> Any:
 
 
 def downscale_bgr(bgr: Any, *, source_dpi: float, target_dpi: float) -> Any:
-    """Downscale an in-memory BGR page image to ``target_dpi`` without re-rasterizing."""
     if not hasattr(bgr, "shape") or source_dpi <= 0 or target_dpi <= 0:
         return bgr
     if abs(source_dpi - target_dpi) < 1e-6:
@@ -91,8 +72,6 @@ def downscale_bgr(bgr: Any, *, source_dpi: float, target_dpi: float) -> Any:
 
 @dataclass(frozen=True)
 class LayoutFigureFinder:
-    """The layout model, as the extractor uses it."""
-
     model_path: str | None = None
     min_score: float = DEFAULT_MIN_SCORE
 
@@ -106,9 +85,7 @@ class LayoutFigureFinder:
         result = engine(image)
         scale = 72.0 / dpi
         figures: list[LayoutRegion] = []
-        for box, score, kind in zip(
-            result.boxes, result.scores, result.class_names, strict=True
-        ):
+        for box, score, kind in zip(result.boxes, result.scores, result.class_names, strict=True):
             if kind not in FIGURE_KINDS or float(score) < self.min_score:
                 continue
             figures.append(
@@ -130,11 +107,8 @@ _ENGINE_KEY: str | None = None
 
 
 def _engine(model_path: str | None) -> Any:
-    """The model, loaded once per process and shared by every page.
-
-    ``model_path`` points at an ONNX file; left empty, the package resolves
-    and downloads its own copy the first time a page is read, the way the OCR
-    models already arrive.
+    """``model_path`` points at an ONNX file; left empty, the package resolves
+    and downloads its own copy the first time a page is read.
     """
     global _ENGINE, _ENGINE_KEY
     if _ENGINE is not None and model_path == _ENGINE_KEY:

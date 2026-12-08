@@ -59,11 +59,6 @@ export function DocumentViewerDrawer({
 
   useEffect(() => {
     if (cachedDocument(document) !== null) return
-    // Deliberately not abortable. The fetch is owned by the cache and shared
-    // between callers, so aborting it on effect cleanup (which StrictMode runs
-    // immediately after mount) would leave a dead promise in the in-flight map
-    // and the viewer stuck on "Loading" forever. A mounted flag is enough to
-    // ignore a result that arrives after the drawer closed.
     let mounted = true
     loadDocument(document, () => api.fetchDocumentBlob(workspace.id, document.id))
       .then((next) => {

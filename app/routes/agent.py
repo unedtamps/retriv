@@ -1,12 +1,3 @@
-"""The harness's HTTP face: one chat endpoint that streams, scoped by membership.
-
-The conversation itself is the client's business -- the request carries the
-history it wants continued and nothing is stored here. What the server owns
-is the loop: the model configured by an admin, the tools scoped to every
-workspace the caller can read, and the progress events rendered by the
-dashboard.
-"""
-
 import json
 from collections.abc import AsyncIterator
 from typing import Annotated
@@ -91,9 +82,7 @@ async def agent_chat(
         runtime,
         McpPrincipal(user=current_user, workspace_ids=workspace_ids),
     )
-    history = [
-        {"role": message.role, "content": message.content} for message in payload.history
-    ]
+    history = [{"role": message.role, "content": message.content} for message in payload.history]
     session_id = payload.session_id or fresh_session_id()
 
     async def events() -> AsyncIterator[bytes]:

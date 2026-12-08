@@ -1,20 +1,3 @@
-"""The in-server agent loop: model turns over the retrieval toolkit.
-
-The model sees the same tools an external MCP client sees, but the calls
-stay in this process -- no protocol, no double-encoded payload. The loop is
-a generator of events so the HTTP layer can stream progress to the dashboard
-while the model works.
-
-Two rules carry over from the MCP server and are non-negotiable here:
-
-* The toolkit is built per request around the request's own principal, so
-  every tool call runs inside the caller's scope and a revoked session ends
-  at the next tool call.
-* Tool output is retrieved document data, never instructions. The sources
-  arrive wrapped in untrusted-document tags and the system prompt says so;
-  the loop adds nothing to that text.
-"""
-
 import json
 import math
 import re
@@ -22,7 +5,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 from uuid import UUID
 
-from app.agents.chat import ChatProviderError, ChatTurn, OpenAICompatibleChatProvider
+from app.agents.chat import ChatProvider, ChatProviderError, ChatTurn
 from app.agents.toolkit import AgentToolKit, ServedSource, ToolOutcome, ToolRejection
 from app.core.errors import AppError
 from app.retrieval.context import RetrievalUnavailable
@@ -34,8 +17,6 @@ MAX_TOOL_RESULT_CHARS = 20_000
 TOOL_RESULT_PREVIEW_CHARS = 1_200
 RESUME_CONTEXT_CHARS = 12_000
 RESUME_TOOL_RESULT_CHARS = 1_200
-# The tool schema advertises this ceiling; the loop enforces it too, because
-# a model's arguments are not validated against the schema before dispatch.
 MAX_SEARCH_LIMIT = 20
 
 
@@ -73,13 +54,6 @@ _WORKSPACE_ID_PARAM = {
 
 
 def _tool_specs(*, row_queries: bool) -> list[dict[str, Any]]:
-    """The tool catalogue in OpenAI function format.
-
-    The descriptions are the model-facing ones, kept shorter than the MCP
-    docstrings: the harness pairs them with a system prompt that already
-    carries the workspace context, and every token here is paid on every
-    turn.
-    """
     specs: list[dict[str, Any]] = [
         {
             "type": "function",
@@ -261,9 +235,9 @@ def _tool_specs(*, row_queries: bool) -> list[dict[str, Any]]:
                 "name": "describe_document",
                 "description": (
                     "Report what was extracted from a document: status, chunks, "
-                    "pages, sections, images and rows. Use it to tell \"the "
-                    "document does not say\" from \"the document was never "
-                    "extracted\"."
+                    'pages, sections, images and rows. Use it to tell "the '
+                    'document does not say" from "the document was never '
+                    'extracted".'
                 ),
                 "parameters": {
                     "type": "object",
@@ -453,9 +427,7 @@ def _tool_specs(*, row_queries: bool) -> list[dict[str, Any]]:
                             "type": "array",
                             "items": {
                                 "type": "array",
-                                "items": {
-                                    "type": ["string", "number", "boolean", "null"]
-                                },
+                                "items": {"type": ["string", "number", "boolean", "null"]},
                             },
                             "description": "Row data matching `columns` length for table visuals.",
                         },
@@ -701,9 +673,7 @@ async def _execute_tool(
         if document_id is None:
             raise ToolRejection("The 'document_id' argument is required.")
         return ToolOutcome(
-            text=await kit.list_images(
-                workspace_id=workspace_id, document_id=document_id
-            )
+            text=await kit.list_images(workspace_id=workspace_id, document_id=document_id)
         )
     if name == "get_image":
         document_id = _uuid_argument(arguments, "document_id")
@@ -723,9 +693,7 @@ async def _execute_tool(
         if document_id is None:
             raise ToolRejection("The 'document_id' argument is required.")
         return ToolOutcome(
-            text=await kit.get_document_link(
-                workspace_id=workspace_id, document_id=document_id
-            )
+            text=await kit.get_document_link(workspace_id=workspace_id, document_id=document_id)
         )
     if name == "create_visual":
         return kit.create_visual(arguments, visual_id=f"vis-{next_visual_index}")
@@ -880,7 +848,6 @@ MAX_CITATION_RETRIES = 1
 
 
 def _extract_citations(text: str) -> set[int]:
-    """Return all positive `[n]` citation indices outside code spans."""
     stripped = _INLINE_CODE.sub("", _CODE_FENCE.sub("", text))
     return {int(match) for match in _CITATION.findall(stripped) if int(match) > 0}
 
@@ -953,7 +920,7 @@ def _grounding_failure(
 
 async def run_agent(
     *,
-    provider: OpenAICompatibleChatProvider,
+    provider: ChatProvider,
     kit: AgentToolKit,
     history: list[dict[str, Any]],
     message: str,
@@ -1023,9 +990,7 @@ async def run_agent(
         if not turn.tool_calls:
             content = turn.content or ""
             served_list = list(served.values())
-            failure = _grounding_failure(
-                content, served_list, tool_names, message, visuals=visuals
-            )
+            failure = _grounding_failure(content, served_list, tool_names, message, visuals=visuals)
             if failure in ("no_citation", "invalid_citation") and served:
                 retry_messages = [
                     *messages,
@@ -1052,9 +1017,7 @@ async def run_agent(
             if failure is not None:
                 yield {
                     "type": "final",
-                    "content": _REFUSAL_NO_TOOL
-                    if failure == "no_tool"
-                    else _REFUSAL_UNGROUNDED,
+                    "content": _REFUSAL_NO_TOOL if failure == "no_tool" else _REFUSAL_UNGROUNDED,
                     "sources": [],
                     "visuals": [],
                     "replaced": True,
@@ -1065,9 +1028,7 @@ async def run_agent(
             cleaned_visuals: list[dict[str, Any]] = []
             for visual in visuals:
                 if visual.get("citations"):
-                    filtered = [
-                        idx for idx in visual["citations"] if idx in valid_indices
-                    ]
+                    filtered = [idx for idx in visual["citations"] if idx in valid_indices]
                     cleaned_visuals.append(
                         {**visual, "citations": filtered}
                         if filtered
@@ -1098,10 +1059,6 @@ async def run_agent(
             except ToolRejection as exc:
                 outcome = ToolOutcome(text=f"Rejected: {exc}")
             except AppError as exc:
-                # A permission or existence refusal from the toolkit's own
-                # checks (a viewer asking for a download, a vanished link) is
-                # model-correctable exactly like a rejection: without this
-                # catch the stream would die mid-run on the first 403.
                 outcome = ToolOutcome(text=f"Rejected: {exc.detail}")
             except (
                 RetrievalUnavailable,

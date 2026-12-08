@@ -79,11 +79,6 @@ def test_rejected_queries_are_refused(sql: str, reason: str) -> None:
     ],
 )
 def test_ctes_are_allowed_but_their_bodies_are_still_scanned(sql: str) -> None:
-    """A CTE name is not a table, so FROM on it must not be refused.
-
-    Its body is scanned like any other reference, so allowing the name does
-    not widen what is readable.
-    """
     runner()._validate(sql)
 
 
@@ -93,12 +88,6 @@ def test_a_cte_cannot_smuggle_a_disallowed_table() -> None:
 
 
 def test_a_subquery_cannot_escape_the_allowlist() -> None:
-    """The reference scan covers FROM inside a subquery too.
-
-    A regex is a weak check and this is where its weakness would show: the
-    pattern is not a parser, so it is written to be conservative about what it
-    misses and backed by grants and RLS rather than trusted alone.
-    """
     with pytest.raises(RowQueryError):
         runner()._validate("select * from (select * from workspaces) as w")
 
@@ -108,11 +97,6 @@ def test_a_schema_qualified_allowlisted_name_is_accepted() -> None:
 
 
 def test_the_error_names_only_allowlisted_tables() -> None:
-    """Rejections are read back by the model.
-
-    Echoing the rejected statement would leak schema detail, so the message
-    lists what is permitted instead of what was asked for.
-    """
     with pytest.raises(RowQueryError) as caught:
         runner()._validate("select * from pg_authid")
     message = str(caught.value)
@@ -122,11 +106,6 @@ def test_the_error_names_only_allowlisted_tables() -> None:
 
 @pytest.mark.asyncio
 async def test_an_empty_scope_is_refused_rather_than_returning_nothing() -> None:
-    """RLS would hide every row anyway; saying so is clearer.
-
-    An empty result is read by the model as "no such data", which is a
-    different claim from "not permitted to look", and the second is the truth.
-    """
     with pytest.raises(RowQueryError):
         await runner().run("select * from document_rows", workspace_ids=())
 
@@ -162,7 +141,6 @@ def test_a_missing_relation_names_the_readable_tables() -> None:
 
 
 def test_an_unknown_failure_stays_generic() -> None:
-    """A guess about the cause is worse than no guess."""
     assert (
         _explain(_failing(RuntimeError("connection reset by peer")))
         == "The query could not be executed."
@@ -181,7 +159,6 @@ _ROW_KEYS = (
 
 
 def _result_row(document_id: UUID) -> tuple[object, ...]:
-    """One row, shaped the way Postgres hands it back."""
     return (
         uuid4(),
         uuid4(),
@@ -194,25 +171,11 @@ def _result_row(document_id: UUID) -> tuple[object, ...]:
 
 
 def test_a_result_spanning_two_files_is_refused() -> None:
-    """The statement's own text is not the witness; the rows are.
-
-    A ``document_id`` can appear in a statement without narrowing anything,
-    so no presence test on the SQL can tell two files apart. The rows are the
-    only thing that knows. This is the single place the rule is enforced now:
-    ``RowQuery.run`` applies it, and neither the agent nor the MCP tool
-    carries its own copy.
-    """
     with pytest.raises(RowQueryError, match="rows came from 2 files or sheets"):
         runner()._to_results([_result_row(uuid4()), _result_row(uuid4())], _ROW_KEYS)
 
 
 def test_a_result_spanning_two_sheets_is_refused() -> None:
-    """A workbook's rows carry a sheet, and a result spanning two is refused.
-
-    The rule is the one-document rule with one more axis: a workbook's
-    sheets are separate tables to the agent, and a sum over both would
-    answer a question nobody asked.
-    """
     document_id = uuid4()
     first, second = _result_row(document_id), _result_row(document_id)
     with pytest.raises(RowQueryError, match="files or sheets"):
@@ -230,12 +193,6 @@ def test_a_result_from_one_file_is_kept() -> None:
 
 
 def test_a_value_only_result_has_nothing_to_span() -> None:
-    """An aggregate returns no rows, so there is nothing for the check to see.
-
-    It is still guarded, by the caller's requirement that the statement name
-    a document_id -- which is why that check stays where it is rather than
-    moving in here.
-    """
     outcome = runner()._to_results([(12,)], ("count",))
     assert outcome.sources == []
     assert outcome.values == [{"count": 12}]

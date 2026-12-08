@@ -199,7 +199,6 @@ async def test_direct_json_post_rejects_a_non_json_suffix(
     assert response.json()["code"] == "invalid_filename"
 
 
-
 def test_json_nested_cells_render_as_json_in_citations() -> None:
     result = RowResult(
         chunk_id=uuid4(),

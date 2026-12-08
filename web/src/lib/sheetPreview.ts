@@ -1,13 +1,5 @@
 import type { WorkBook } from 'xlsx'
 
-/**
- * A workbook past `PREVIEW_ROW_LIMIT` is refused rather than rendered. Parsing
- * a 200k-row sheet costs ~3 s and ~200 MB of heap and produces tens of
- * megabytes of DOM, which is enough to freeze the tab; the viewer says so and
- * offers the download instead. That limit is a property of the browser, not of
- * the library, which is why it is not raised by configuration.
- */
-
 export const PREVIEW_ROW_LIMIT = 5_000
 export const PREVIEW_SHEET_LIMIT = 12
 

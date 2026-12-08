@@ -68,7 +68,6 @@ async def issue_refresh_token(
     *,
     family_id: UUID | None = None,
 ) -> IssuedRefreshToken:
-    """Mint a token for this user, starting a new family unless one is given."""
     plaintext = generate_refresh_token()
     ttl = refresh_token_ttl(settings)
     session.add(
@@ -88,15 +87,6 @@ async def issue_refresh_token(
 async def rotate_refresh_token(
     session: AsyncSession, token: str, settings: Settings
 ) -> tuple[User, IssuedRefreshToken]:
-    """Exchange a refresh token for a new one, or refuse.
-
-    Every refusal is the same 401, because distinguishing "unknown" from
-    "expired" from "already used" tells an attacker which of their guesses
-    was a real token.
-
-    Commits before returning: the caller's next request may rotate the token
-    this call just issued, and that would fail against an uncommitted row.
-    """
     record = await _find_token(session, token)
 
     if record.revoked_at is not None:
@@ -109,11 +99,7 @@ async def rotate_refresh_token(
         raise authentication_error()
 
     user = await session.get(User, record.user_id)
-    if (
-        user is None
-        or not user.is_active
-        or user.auth_version != record.auth_version
-    ):
+    if user is None or not user.is_active or user.auth_version != record.auth_version:
         await revoke_family(session, record.family_id)
         await session.commit()
         raise authentication_error()
@@ -125,12 +111,6 @@ async def rotate_refresh_token(
 
 
 async def revoke_refresh_token(session: AsyncSession, token: str) -> None:
-    """End the session this token belongs to. Unknown tokens are not an error.
-
-    Idempotent on purpose: signing out twice, or with a token the server has
-    already forgotten, must not surface as a failure, and must not tell the
-    caller whether the token ever existed.
-    """
     if not looks_like_refresh_token(token):
         return
     record = await session.scalar(
@@ -151,7 +131,6 @@ async def revoke_family(session: AsyncSession, family_id: UUID) -> None:
 
 
 async def purge_expired(session: AsyncSession, user_id: UUID) -> None:
-    """Drop this user's dead rows so the table tracks live sessions only."""
     await session.execute(
         delete(RefreshToken).where(
             RefreshToken.user_id == user_id,
@@ -163,15 +142,6 @@ async def purge_expired(session: AsyncSession, user_id: UUID) -> None:
 async def trim_active_families(
     session: AsyncSession, user_id: UUID, *, keep: int = MAX_ACTIVE_FAMILIES
 ) -> None:
-    """Cap concurrent sessions, revoking the oldest.
-
-    A client that logs in repeatedly without ever signing out would otherwise
-    accumulate live chains that no one is watching. The newest ``keep``
-    families survive; everything older is revoked.
-
-    Grouped by family rather than ordered with ``DISTINCT ON``: the tests run
-    on SQLite, which has no such clause.
-    """
     newest_per_family = (
         select(
             RefreshToken.family_id.label("family_id"),

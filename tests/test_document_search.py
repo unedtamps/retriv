@@ -1,10 +1,3 @@
-"""Cross-workspace document search, scoped by the caller's own memberships.
-
-The point of these tests is the scope: a search must never name a file in a
-workspace the caller cannot open, and narrowing by workspace must be a filter
-over that scope rather than a way around it.
-"""
-
 import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -41,7 +34,6 @@ async def test_search_matches_across_every_readable_workspace(
     auth_headers: dict[str, str],
     entities: SeededEntities,
 ) -> None:
-    """Alice owns both workspaces, so one search spans both."""
     await upload(client, auth_headers, entities.finance.id, "quarterly-report.pdf")
     await upload(client, auth_headers, entities.legal.id, "quarterly-summary.pdf")
 
@@ -67,7 +59,6 @@ async def test_search_never_leaves_the_callers_workspaces(
     auth_headers: dict[str, str],
     entities: SeededEntities,
 ) -> None:
-    """Bob is a viewer of legal only, so a finance document is not his to find."""
     await upload(client, auth_headers, entities.finance.id, "secret-finance.pdf")
     await upload(client, auth_headers, entities.legal.id, "public-legal.pdf")
 
@@ -140,7 +131,6 @@ async def test_narrowing_to_a_workspace_outside_the_scope_matches_nothing(
     auth_headers: dict[str, str],
     entities: SeededEntities,
 ) -> None:
-    """Narrowing is a filter over the scope, not a way around it."""
     await upload(client, auth_headers, entities.finance.id, "only-finance.pdf")
 
     headers = await viewer_headers(client)
@@ -160,7 +150,6 @@ async def test_search_matches_extracted_profile_metadata_and_ranks_latest_first(
     entities: SeededEntities,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """A query for 'Apple 2025' finds 10-K-2025-As-Filed.pdf via DocumentProfile."""
     from uuid import UUID
 
     from app.db.models import PROFILE_STATUS_ENRICHED, DocumentProfile
@@ -245,10 +234,8 @@ async def test_search_matches_extracted_profile_metadata_and_ranks_latest_first(
             limit=10,
         )
         assert total_both == 2
-        # Latest non-superseded document is ranked ahead of the superseded revision.
         assert both[0].document_id == doc_2025
         assert both[1].document_id == doc_2024
         assert both[1].version_signal is not None
         assert both[1].version_signal.is_superseded is True
         assert both[1].version_signal.latest_document_id == doc_2025
-

@@ -29,9 +29,6 @@ export function AdminAgentModel({
         setModel(loaded.model ?? '')
       })
       .catch((caught) => {
-        // An aborted fetch is this component unmounting or re-running its
-        // effect, not a failure: reporting it would render an empty error
-        // in place of the form the retry then fills in.
         if (controller.signal.aborted) return
         if (isUnauthorized(caught)) onUnauthorized()
         else {

@@ -1,19 +1,3 @@
-"""PostgreSQL-only behaviour that SQLite cannot show.
-
-The important one is concurrent identical uploads. SQLite serialises
-writers so it can never reproduce a race, and the global unique constraint
-on sha256 is what actually settles it in production.
-
-Skipped unless TEST_POSTGRES_URL points at a real database.
-
-That database is DESTROYED: every test here calls ``clear_database``, which
-deletes every user, workspace, document and row. Pointing it at a dev
-database wipes that database -- it once did. ``POSTGRES_URL`` below refuses
-a URL whose database name matches the application's own, so the mistake
-fails loudly instead of succeeding destructively. Use a scratch database
-(``createdb retriv_test``) and point the variable at that.
-"""
-
 import asyncio
 import hashlib
 import os
@@ -78,9 +62,7 @@ POSTGRES_URL = os.getenv("TEST_POSTGRES_URL")
 
 _APPLICATION_URL = os.getenv("RETRIV_DATABASE_URL", "")
 _TARGET_DATABASE = urlsplit(POSTGRES_URL).path.lstrip("/") if POSTGRES_URL else ""
-_APPLICATION_DATABASE = (
-    urlsplit(_APPLICATION_URL).path.lstrip("/") if _APPLICATION_URL else ""
-)
+_APPLICATION_DATABASE = urlsplit(_APPLICATION_URL).path.lstrip("/") if _APPLICATION_URL else ""
 
 if POSTGRES_URL is not None and _TARGET_DATABASE == _APPLICATION_DATABASE:
     raise pytest.UsageError(
@@ -136,11 +118,6 @@ async def seed_owner(
 
 
 async def test_concurrent_identical_uploads_converge_in_postgresql() -> None:
-    """Two identical uploads race on the unique (workspace_id, sha256).
-
-    One wins and returns 202; the other must not create a second document
-    or a second processing run.
-    """
     from tests.document_samples import pdf_bytes
 
     engine = create_async_engine(database_url(), pool_pre_ping=True)
@@ -209,11 +186,6 @@ async def test_concurrent_identical_uploads_converge_in_postgresql() -> None:
 async def test_chunk_and_embedding_rows_commit_in_foreign_key_order(
     settings: Settings,
 ) -> None:
-    """The parent rows have to be flushed before the children.
-
-    There is no ORM relationship between the pipeline tables, so the
-    ordering is the worker's responsibility.
-    """
     engine = create_async_engine(database_url(), pool_pre_ping=True)
     factory = async_sessionmaker(engine, expire_on_commit=False)
     worker_settings = settings.model_copy(update={"database_url": database_url()})
@@ -299,12 +271,6 @@ def reader_url(url: str, role: str) -> str:
 
 
 def scope_literal(*workspace_ids: UUID) -> str:
-    """Postgres array literal for the RLS setting.
-
-    The policy casts to ``uuid[]``, so the value has to be an array literal
-    rather than a bare uuid. Every workspace is rendered from a parsed UUID,
-    never from model output, so the braces cannot be injected into.
-    """
     return "{" + ",".join(str(workspace_id) for workspace_id in workspace_ids) + "}"
 
 
@@ -445,7 +411,6 @@ async def test_rls_scopes_csv_rows_to_the_reader_workspace() -> None:
 
 
 async def test_the_reader_role_cannot_write_or_reach_other_tables() -> None:
-    """Least privilege is enforced by the grant, not by parsing the SQL."""
     engine = create_async_engine(database_url())
     role = "rls_probe_writer"
     reader: AsyncEngine | None = None
@@ -545,14 +510,6 @@ async def test_the_reader_role_cannot_write_or_reach_other_tables() -> None:
 
 
 async def test_a_connection_that_can_bypass_rls_is_refused() -> None:
-    """The guard that makes the other three layers mean anything.
-
-    Row-level security is skipped by a superuser or a role carrying BYPASSRLS.
-    If the SQL tool connected as one, the policy would be inert while every
-    query still looked properly scoped. The test connection is the
-    application DSN, which is a superuser here, so it is the exact case the
-    check exists to catch.
-    """
     engine = create_async_engine(database_url())
     try:
         role = RowQuery(engine, statement_timeout_ms=1_000, max_result_rows=10)
@@ -592,13 +549,6 @@ async def test_a_plain_reader_role_passes_the_guard() -> None:
 
 
 async def test_rows_survive_the_limit_wrapper_and_render_with_column_names() -> None:
-    """The whole point of the tool, against a real database.
-
-    The statement is wrapped to enforce a result limit, which means the
-    returned columns are the model's selection *plus* whatever `select *`
-    brings along. SQLite cannot show this: the wrapper, the JSONB round trip
-    and row-level security are all Postgres-only.
-    """
     engine = create_async_engine(database_url())
     role = "rls_probe_run"
     reader: AsyncEngine | None = None
@@ -734,13 +684,6 @@ async def test_rows_survive_the_limit_wrapper_and_render_with_column_names() -> 
 
 
 async def test_the_catalogue_is_scoped_and_the_model_cannot_name_processing_runs() -> None:
-    """Two things the catalogue depends on, in one place.
-
-    It reads column names out of ``processing_runs``, so that table needs the
-    same policy the row table already has. And the model still must not be
-    able to name it: the wrapper may read it, but a generated statement
-    should not reach a lease token or an embedding profile name.
-    """
     engine = create_async_engine(database_url())
     role = "rls_probe_catalogue"
     reader: AsyncEngine | None = None
@@ -841,7 +784,6 @@ async def test_the_catalogue_is_scoped_and_the_model_cannot_name_processing_runs
 
 
 async def test_the_catalogue_omits_deleted_and_unfinished_documents() -> None:
-    """A file that would answer nothing must not appear as queryable."""
     engine = create_async_engine(database_url())
     role = "rls_probe_inflight"
     try:
@@ -1016,14 +958,6 @@ async def test_the_catalogue_reports_files_it_hid_and_pages_past_them() -> None:
 
 
 class UploadAndProcessStorage(InMemoryObjectStorage):
-    """Object storage that satisfies both sides of the pipeline.
-
-    ``InMemoryObjectStorage`` covers the upload route and
-    ``ArtifactStorage`` covers the worker, and this test needs the same bytes
-    to go through both. Keeping one instance is the point: it is what makes
-    the stored object and the parsed rows provably the same file.
-    """
-
     def download_file(
         self, destination: Path, *, bucket: str, key: str, max_bytes: int
     ) -> DownloadResult:
@@ -1143,9 +1077,7 @@ async def test_a_csv_uploaded_over_http_lands_in_storage_then_rows() -> None:
             statement_timeout_ms=5_000,
             max_result_rows=100,
         )
-        listed = await CatalogueReader(factory).queryable_files(
-            workspace_ids=(workspace_id,)
-        )
+        listed = await CatalogueReader(factory).queryable_files(workspace_ids=(workspace_id,))
         assert [entry.filename for entry in listed.entries] == ["sales.csv"]
         assert listed.entries[0].document_id == document_id
         assert sorted(listed.entries[0].columns) == ["amount", "currency", "id", "status"]
@@ -1259,9 +1191,7 @@ async def test_an_xlsx_upload_lands_as_named_sheets_with_visuals() -> None:
             statement_timeout_ms=5_000,
             max_result_rows=100,
         )
-        listed = await CatalogueReader(factory).queryable_files(
-            workspace_ids=(workspace_id,)
-        )
+        listed = await CatalogueReader(factory).queryable_files(workspace_ids=(workspace_id,))
         assert [entry.filename for entry in listed.entries] == ["visual.xlsx"]
         assert listed.entries[0].sheet == "Data"
         assert "Revenue" in listed.entries[0].columns
@@ -1390,11 +1320,6 @@ async def test_a_row_query_is_served_by_the_document_index() -> None:
 
 
 def _plan_methods(node: Any) -> set[str]:
-    """Every index name and scan node mentioned anywhere in a query plan.
-
-    The plan arrives as nested JSON whose shape depends on which plan nodes
-    the planner chose, so it is walked as plain data rather than typed.
-    """
     found: set[str] = set()
     pending: list[Any] = [node]
     while pending:
@@ -1410,12 +1335,8 @@ def _plan_methods(node: Any) -> set[str]:
             pending.extend(children)
     return found
 
-async def test_the_database_allows_only_one_in_flight_extract_per_document() -> None:
-    """The partial unique index, not just the application guards.
 
-    Two extracts of one document cannot be in flight together. A fresh
-    extract is allowed once the previous one reached a terminal state.
-    """
+async def test_the_database_allows_only_one_in_flight_extract_per_document() -> None:
     engine = create_async_engine(database_url())
     factory = async_sessionmaker(engine, expire_on_commit=False)
     try:
@@ -1439,13 +1360,11 @@ async def test_the_database_allows_only_one_in_flight_extract_per_document() -> 
             session.add(_run(document_id, workspace_id, "extract", "queued"))
             await session.commit()
 
-            # The forbidden combination: a second extract while the first lives.
             session.add(_run(document_id, workspace_id, "extract", "extracting"))
             with pytest.raises(DBAPIError, match="uq_processing_runs_one_active_extract"):
                 await session.commit()
             await session.rollback()
 
-            # Allowed: a new extract once the previous one is terminal.
             first = await session.scalar(
                 select(ProcessingRun).where(
                     ProcessingRun.document_id == document_id,
@@ -1475,14 +1394,6 @@ def _run(document_id: UUID, workspace_id: UUID, job_kind: str, status: str) -> P
 
 
 async def test_vectors_live_in_postgres_and_search_serves_only_the_active_scoped_run() -> None:
-    """The worker writes vectors into chunk_embeddings; the retriever reads them.
-
-    One store: the database that holds the ledger holds the vectors, so a
-    search is one SQL statement. This test drives the real write path --
-    fake embeddings, real pgvector UPDATE -- and then the real search: a
-    chunk is served only to a linked workspace and only from the document's
-    active run, and the HNSW index backs the ordering.
-    """
     engine = create_async_engine(database_url(), pool_pre_ping=True)
     factory = async_sessionmaker(engine, expire_on_commit=False)
     worker_settings = get_settings().model_copy(
@@ -1564,9 +1475,7 @@ async def test_vectors_live_in_postgres_and_search_serves_only_the_active_scoped
             assert active is not None
             vectors = (
                 await session.scalars(
-                    select(ChunkEmbedding).where(
-                        ChunkEmbedding.processing_run_id == run_id
-                    )
+                    select(ChunkEmbedding).where(ChunkEmbedding.processing_run_id == run_id)
                 )
             ).all()
         assert active.active_processing_run_id == run_id, "activation ran"
@@ -1695,9 +1604,7 @@ async def test_vectors_live_in_postgres_and_search_serves_only_the_active_scoped
                     {"active_run": run_id, "other_run": other_run_id},
                 )
 
-            scoped = await retriever.retrieve(
-                "alpha", [workspace.id], 5, document_id=document.id
-            )
+            scoped = await retriever.retrieve("alpha", [workspace.id], 5, document_id=document.id)
             assert all(source.document_id == document.id for source in scoped)
             assert other_text not in {source.text for source in scoped}
 
@@ -1775,12 +1682,6 @@ async def test_vectors_live_in_postgres_and_search_serves_only_the_active_scoped
 
 
 async def test_text_search_matches_literals_under_postgres() -> None:
-    """ILIKE with an ESCAPE clause is Postgres syntax; SQLite cannot prove it.
-
-    The two properties worth pinning here are the ones a hand-written pattern
-    gets wrong: a query is case-insensitive, and a ``%`` in it is a percent
-    sign rather than a wildcard that returns the whole workspace.
-    """
     engine = create_async_engine(database_url(), pool_pre_ping=True)
     factory = async_sessionmaker(engine, expire_on_commit=False)
     settings = get_settings().model_copy(
@@ -1862,8 +1763,6 @@ async def test_text_search_matches_literals_under_postgres() -> None:
             if not await retriever._has_bm25():
                 pytest.skip("pg_search BM25 index is not available")
 
-            # The phrase "settled March" is not contiguous in either chunk, so
-            # the exact pass is empty; BM25 should still find the March invoice.
             terms = await retriever.search_text("settled March", [workspace_id], 10)
             assert [source.text for source in terms] == [texts[0]]
 

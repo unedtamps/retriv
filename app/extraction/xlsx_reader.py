@@ -63,17 +63,15 @@ _REENCODE_TO_PNG = {".bmp", ".tif", ".tiff"}
 
 
 class WorkbookError(Exception):
-    """The workbook could not be read at all."""
+    pass
 
 
 class WorkbookTooLargeError(WorkbookError):
-    """The workbook exceeds one of the ingest caps."""
+    pass
 
 
 @dataclass(frozen=True)
 class SheetTable:
-    """One sheet's table: its composed columns and a stream of its rows."""
-
     name: str
     columns: list[str]
     header_row: int
@@ -181,12 +179,6 @@ def _relationships(archive: zipfile.ZipFile, part: str) -> dict[str, str]:
 
 
 def _merge_ranges(archive: zipfile.ZipFile, part: str) -> list[tuple[int, int, int, int]]:
-    """The sheet's merged ranges, read without loading the sheet's cells.
-
-    ``mergeCells`` sits after ``sheetData`` in the part, so a parsed read
-    would walk every cell first; a chunked scan over the raw bytes costs one
-    linear pass and stops at the same place a parser would have.
-    """
     ranges: list[tuple[int, int, int, int]] = []
     tail = b""
     with archive.open(part) as stream:
@@ -328,9 +320,7 @@ def _is_header_row(row: list[object]) -> bool:
     return True
 
 
-def _body_is_tabular(
-    rows: list[list[object]], start: int, width: int
-) -> bool:
+def _body_is_tabular(rows: list[list[object]], start: int, width: int) -> bool:
     """Whether the rows under a candidate header look like data.
 
     A table's body repeats: each column holds one kind of thing. Two or more
@@ -412,11 +402,7 @@ def _compose_columns(
             for merge in merges:
                 start_row, start_column, end_row, end_column = merge
                 covers_column = start_column <= column + 1 <= end_column
-                if (
-                    end_row >= header_row_number
-                    or start_row in used_rows
-                    or not covers_column
-                ):
+                if end_row >= header_row_number or start_row in used_rows or not covers_column:
                     continue
                 if nearest is None or start_row > nearest[0]:
                     nearest = merge
@@ -456,9 +442,7 @@ class _MergeFiller:
                     continue
                 cell = row[column - 1]
                 if cell is None or (isinstance(cell, str) and not cell.strip()):
-                    row[column - 1] = (
-                        row[start_column - 1] if start_column - 1 < len(row) else None
-                    )
+                    row[column - 1] = row[start_column - 1] if start_column - 1 < len(row) else None
         return row
 
 
@@ -495,13 +479,6 @@ def _collect_pictures(
     *,
     max_images: int,
 ) -> tuple[list[SheetPicture], list[tuple[str, bytes]], int]:
-    """Lift the workbook's embedded pictures and stage its chart parts.
-
-    Pictures leave as their own bytes -- the author's pixels, not a
-    re-encoding. Chart parts are read here, while the archive is open, but
-    drawn later: whether a chart's series are cached or only referenced,
-    resolving them needs the workbook's cells, which are not parsed yet.
-    """
     pictures: list[SheetPicture] = []
     pending_charts: list[tuple[str, bytes]] = []
     skipped = 0
@@ -550,12 +527,6 @@ _CHART_REFERENCE = re.compile(
 
 
 def _read_range(workbook: Any, default_sheet: str, reference: str) -> list[object]:
-    """The cells one chart reference names, read back from the parsed book.
-
-    Chart references are formulas -- ``'Data'!$B$2:$B$5`` -- and streaming
-    mode answers them by walking to the range, which is cheap for the
-    top-of-sheet ranges charts almost always point at.
-    """
     match = _CHART_REFERENCE.match(reference)
     if match is None:
         return []
@@ -572,9 +543,7 @@ def _read_range(workbook: Any, default_sheet: str, reference: str) -> list[objec
     return [cell.value for row in cells for cell in row]
 
 
-def _draw_charts(
-    pending: list[tuple[str, bytes]], workbook: Any
-) -> tuple[list[SheetPicture], int]:
+def _draw_charts(pending: list[tuple[str, bytes]], workbook: Any) -> tuple[list[SheetPicture], int]:
     pictures: list[SheetPicture] = []
     skipped = 0
     for ordinal, (sheet_name, xml) in enumerate(pending, start=1):
@@ -625,13 +594,6 @@ def _stream_sheet(
     filler: _MergeFiller,
     max_rows: int,
 ) -> Iterator[dict[str, str]]:
-    """The data rows of one detected table, as column-named strings.
-
-    Bound at call time per sheet: a workbook's tables are consumed lazily,
-    long after this loop has moved on, so the sheet's own width, columns
-    and merge filler travel with the generator instead of being read from
-    the enclosing scope later.
-    """
     sheet_row = start + 1
     count = 0
     for row in [*buffered[start:], *source]:
@@ -639,9 +601,7 @@ def _stream_sheet(
             continue
         count += 1
         if count > max_rows:
-            raise WorkbookTooLargeError(
-                f'Sheet "{name}" has more than {max_rows} data rows.'
-            )
+            raise WorkbookTooLargeError(f'Sheet "{name}" has more than {max_rows} data rows.')
         values = list(row[:width]) + [None] * max(0, width - len(row))
         filled = filler.apply(sheet_row, values)
         sheet_row += 1

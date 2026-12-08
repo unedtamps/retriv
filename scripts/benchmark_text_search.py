@@ -123,13 +123,8 @@ class BM25:
             lengths[index] = len(tokens)
             for term, frequency in Counter(tokens).items():
                 self._postings[term].append((index, frequency))
-        self._average_length = (
-            statistics.fmean(lengths) if lengths else 0.0
-        ) or 1.0
-        self._norms = [
-            k1 * (1.0 - b + b * length / self._average_length)
-            for length in lengths
-        ]
+        self._average_length = (statistics.fmean(lengths) if lengths else 0.0) or 1.0
+        self._norms = [k1 * (1.0 - b + b * length / self._average_length) for length in lengths]
         self._idf: dict[str, float] = {}
         for term, postings in self._postings.items():
             frequency = len(postings)
@@ -146,10 +141,7 @@ class BM25:
             idf = self._idf[term]
             for index, frequency in postings:
                 values[index] += (
-                    idf
-                    * frequency
-                    * (self._k1 + 1.0)
-                    / (frequency + self._norms[index])
+                    idf * frequency * (self._k1 + 1.0) / (frequency + self._norms[index])
                 )
         return values
 
@@ -163,11 +155,7 @@ class BM25:
 
 
 def tokenize(text: str, stopwords: frozenset[str] = STOPWORDS) -> list[str]:
-    return [
-        token
-        for token in TOKEN_RE.findall(text.lower())
-        if token not in stopwords
-    ]
+    return [token for token in TOKEN_RE.findall(text.lower()) if token not in stopwords]
 
 
 def section_matches(left: tuple[str, ...], right: tuple[str, ...]) -> bool:
@@ -204,9 +192,7 @@ def ranks(ids: list[str], chunks: list[Chunk], labels: list[Chunk], level: str) 
 
 def ndcg_at_10(hit_ranks: list[int], label_count: int) -> float:
     gains = [1.0 / math.log2(rank + 1) for rank in hit_ranks if rank <= 10]
-    ideal = sum(
-        1.0 / math.log2(index + 2) for index in range(min(label_count, 10))
-    )
+    ideal = sum(1.0 / math.log2(index + 2) for index in range(min(label_count, 10)))
     return sum(gains) / ideal if ideal else 0.0
 
 
@@ -215,12 +201,8 @@ def summarize(
 ) -> dict[str, float]:
     if not results:
         return {"queries": 0, "mrr": 0.0, "ndcg@10": 0.0, "recall@12": 0.0}
-    mrr = statistics.fmean(
-        [1.0 / hit_ranks[0] if hit_ranks else 0.0 for hit_ranks, _ in results]
-    )
-    ndcg = statistics.fmean(
-        [ndcg_at_10(hit_ranks, labels) for hit_ranks, labels in results]
-    )
+    mrr = statistics.fmean([1.0 / hit_ranks[0] if hit_ranks else 0.0 for hit_ranks, _ in results])
+    ndcg = statistics.fmean([ndcg_at_10(hit_ranks, labels) for hit_ranks, labels in results])
     recall = statistics.fmean(
         [1.0 if any(rank <= 12 for rank in hit_ranks) else 0.0 for hit_ranks, _ in results]
     )
@@ -239,9 +221,7 @@ def load_queries(
     chat: list[Query] = []
     for entry in json.loads(chat_path.read_text())["queries"]:
         relevant = {
-            citation["chunk_id"]
-            for citation in entry["citations"]
-            if citation.get("chunk_id")
+            citation["chunk_id"] for citation in entry["citations"] if citation.get("chunk_id")
         }
         workspaces = {
             UUID(citation["workspace_id"])
@@ -354,27 +334,17 @@ def mine_term_queries(
     randomizer = random.Random(20261111)  # noqa: S311 - deterministic sampling
     candidates: list[Chunk] = []
     for chunk in chunks:
-        distinct = {
-            token
-            for token in chunk.tokens
-            if token not in STOPWORDS and len(token) >= 4
-        }
+        distinct = {token for token in chunk.tokens if token not in STOPWORDS and len(token) >= 4}
         if len(distinct) >= 4:
             candidates.append(chunk)
     randomizer.shuffle(candidates)
     queries: list[Query] = []
     for chunk in candidates[:limit]:
         distinct = sorted(
-            {
-                token
-                for token in chunk.tokens
-                if token not in STOPWORDS and len(token) >= 4
-            }
+            {token for token in chunk.tokens if token not in STOPWORDS and len(token) >= 4}
         )
         chosen = randomizer.sample(distinct, 4)
-        queries.append(
-            Query(" ".join(chosen), frozenset({chunk.chunk_id}), workspaces, "terms")
-        )
+        queries.append(Query(" ".join(chosen), frozenset({chunk.chunk_id}), workspaces, "terms"))
     return queries
 
 
@@ -498,9 +468,7 @@ async def evaluate(
             continue
         text = query.query[:200]
         started = time.perf_counter()
-        exact_sources = await retriever.search_text(
-            text, list(query.workspaces), limit
-        )
+        exact_sources = await retriever.search_text(text, list(query.workspaces), limit)
         exact_ms = (time.perf_counter() - started) * 1000
         exact_ids = [str(source.chunk_id) for source in exact_sources]
 
@@ -525,9 +493,7 @@ async def evaluate(
         parade_ms = 0.0
         if paradedb:
             started = time.perf_counter()
-            parade_ids = await search_paradedb(
-                factory, text, list(query.workspaces), limit
-            )
+            parade_ids = await search_paradedb(factory, text, list(query.workspaces), limit)
             parade_ms = (time.perf_counter() - started) * 1000
 
         labels = [by_id[chunk_id] for chunk_id in query.relevant if chunk_id in by_id]
@@ -538,9 +504,7 @@ async def evaluate(
             "fts_en": fts_en_ids,
             "fts_simple": fts_simple_ids,
             "hybrid_fts_en": merge_exact_first(exact_ids, fts_en_ids, limit),
-            "hybrid_fts_simple": merge_exact_first(
-                exact_ids, fts_simple_ids, limit
-            ),
+            "hybrid_fts_simple": merge_exact_first(exact_ids, fts_simple_ids, limit),
         }
         latency = {
             "ilike": exact_ms,
@@ -553,9 +517,7 @@ async def evaluate(
         }
         if paradedb:
             method_ids["paradedb"] = parade_ids
-            method_ids["hybrid_paradedb"] = merge_exact_first(
-                exact_ids, parade_ids, limit
-            )
+            method_ids["hybrid_paradedb"] = merge_exact_first(exact_ids, parade_ids, limit)
             latency["paradedb"] = parade_ms
             latency["hybrid_paradedb"] = exact_ms + parade_ms
         rows.append(
@@ -564,10 +526,7 @@ async def evaluate(
                 "query": text,
                 "labels": [label.chunk_id for label in labels],
                 "ranks": {
-                    method: {
-                        level: ranks(ids, chunks, labels, level)
-                        for level in LEVELS
-                    }
+                    method: {level: ranks(ids, chunks, labels, level) for level in LEVELS}
                     for method, ids in method_ids.items()
                 },
                 "zero": {method: not ids for method, ids in method_ids.items()},
@@ -583,11 +542,7 @@ async def evaluate(
         "identifiers": lambda source: source == "identifier",
         "terms": lambda source: source == "terms",
     }.items():
-        subset = [
-            row
-            for row in rows
-            if predicate(str(row["source"]))
-        ]
+        subset = [row for row in rows if predicate(str(row["source"]))]
         if not subset:
             continue
         summary[split] = {}
@@ -636,9 +591,7 @@ async def run(args: argparse.Namespace) -> int:
     golden_path = Path(args.golden)
     chat, golden = load_queries(chat_path, golden_path)
     all_queries = chat + golden
-    workspace_ids = {
-        workspace for query in all_queries for workspace in query.workspaces
-    }
+    workspace_ids = {workspace for query in all_queries for workspace in query.workspaces}
     chunks = await load_corpus(factory, workspace_ids)
     print(f"corpus: {len(chunks)} active chunks in {len(workspace_ids)} workspace(s)")
 

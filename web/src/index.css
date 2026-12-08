@@ -6,7 +6,6 @@
   --font-mono: "Fira Code", ui-monospace, monospace;
   --font-display: "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
 
-  /* OpenAI / ChatGPT-Inspired Light Mode (Inspo live tokens: chat-openai-com + openai-com) */
   --color-paper: #ffffff;
   --color-paper-glow: #ffffff;
   --color-surface: #ffffff;
@@ -52,7 +51,6 @@
   --color-success: #059669;
   --color-success-soft: #ecfdf5;
 
-  /* Unified chat palette */
   --color-chat-paper: #ffffff;
   --color-chat-surface: #ffffff;
   --color-chat-soft: #f4f4f4;
@@ -88,9 +86,6 @@
   color-scheme: light;
 }
 
-/*
- * OpenAI Calm Matte Charcoal — Dark Mode (#212121 canvas, #171717 sidebar, #2a2a2a cards)
- */
 :root[data-theme="dark"] {
   color-scheme: dark;
 
@@ -332,10 +327,6 @@
     display: none;
   }
 
-  /*
-   * Markdown layer for agent answers. Untrusted document content styled
-   * defensively with clean OpenAI-inspired prose typography and pill citations.
-   */
   .retriv-md {
     font-size: 0.9375rem;
     line-height: 1.68;
@@ -544,11 +535,6 @@
   width: min(100%, 35rem);
 }
 
-/*
- * A centred, tall variant for content that needs room but is not a side
- * panel -- the document viewer. It keeps the dialog centred like a modal and
- * simply gives it the height a page needs.
- */
 @keyframes wide-enter {
   from {
     opacity: 0;
@@ -574,11 +560,6 @@
   animation: wide-enter 220ms cubic-bezier(0.32, 0.72, 0, 1) both;
 }
 
-/*
- * Full screen: the viewer earns the whole window because a page of a PDF is
- * itself a full-page document. On a phone this is the only shape that leaves
- * a readable page.
- */
 /*
  * Full screen. The UA stylesheet sizes a modal <dialog> in the top layer, so
  * rather than fight its max-width/max-height we take the whole window with
@@ -607,7 +588,6 @@
   box-shadow: none;
 }
 
-/* PDF.js viewer: one page at a time, with provenance rectangles on top. */
 .pdf-viewer {
   display: flex;
   height: 100%;
@@ -742,8 +722,6 @@
 }
 
 .pdf-text-layer ::selection {
-  /* The canvas below already carries the visible glyphs. Leaving the text
-   * layer transparent while selected avoids a second, white copy on top. */
   color: transparent;
   -webkit-text-fill-color: transparent;
   background: rgb(0 90 255 / 0.25);
@@ -857,12 +835,6 @@
   overscroll-behavior: contain;
 }
 
-/*
- * In a drawer the header and the footer are chrome: they keep their height,
- * and the body between them takes the scroll. Without this the footer was
- * laid out past the viewport on a phone -- the submit button sat at y=853 in
- * an 844px viewport and could not be tapped.
- */
 .app-drawer .dialog-surface > header,
 .app-drawer .dialog-surface > footer,
 .app-drawer .dialog-surface > [data-drawer-footer] {
@@ -927,8 +899,6 @@
   animation: roster-enter 180ms ease-out both;
 }
 
-/* The tool trail's current call rises into place when the run moves on, so
- * the change is noticed without the list jumping. */
 @keyframes tool-swap {
   from {
     opacity: 0;
@@ -955,14 +925,10 @@
   }
 }
 
-/* While the chat is mounted the page itself does not scroll; the transcript
- * and the history rail own their scroll areas. */
 body.chat-viewport {
   overflow: hidden;
 }
 
-/* Chat surface: calm, borderless reading canvas inspired by OpenAI / ChatGPT,
- * adapted for Retriv's citations, provenance pills, and visual charts. */
 .chat-room {
   position: relative;
   display: flex;
@@ -1307,7 +1273,6 @@ body.chat-viewport {
   animation: chat-pulse 1.15s ease-in-out infinite;
 }
 
-/* Quiet provenance strip directly beneath borderless assistant prose */
 .chat-provenance {
   display: flex;
   flex-direction: column;
@@ -1935,8 +1900,6 @@ body.chat-viewport {
     opacity: 1;
   }
 }
-
-/* ---------- Agent Visual Cards (Charts, Interactive Tables, KPI Grids) ---------- */
 
 .chat-visuals {
   display: flex;

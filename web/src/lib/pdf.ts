@@ -73,7 +73,6 @@ export function renderPdfPage(
       try {
         task?.cancel()
       } catch {
-        // The task may already have completed.
       }
     },
   }
@@ -110,7 +109,6 @@ export function renderPdfTextLayer(
       try {
         layer?.cancel()
       } catch {
-        // The layer may already have completed.
       }
     },
   }

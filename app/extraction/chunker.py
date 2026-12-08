@@ -35,8 +35,6 @@ from app.sections import encode_section_key
 
 
 class _Line:
-    """One packable line: its text, page, table header, and source regions."""
-
     __slots__ = ("text", "page_no", "table_header", "regions", "token_count")
 
     def __init__(
@@ -134,9 +132,7 @@ class MarkdownChunker:
             if not lines:
                 section_path = [text for _, text in stack]
                 prefix_tokens = (
-                    self.count_tokens(" > ".join(section_path) + "\n\n")
-                    if section_path
-                    else 0
+                    self.count_tokens(" > ".join(section_path) + "\n\n") if section_path else 0
                 )
                 current_tokens = prefix_tokens
                 open_heading = None
@@ -160,9 +156,7 @@ class MarkdownChunker:
         header_tokens_cache: dict[str, int] = {}
         for line in self._block_lines(block):
             line_tokens = (
-                line.token_count
-                if line.token_count is not None
-                else self.count_tokens(line.text)
+                line.token_count if line.token_count is not None else self.count_tokens(line.text)
             )
             if lines and current_tokens + line_tokens + 2 > self._max_tokens:
                 exact_tokens = self._content_tokens(lines, section_path)
@@ -217,12 +211,6 @@ class MarkdownChunker:
         page_no: int,
         regions: tuple[SourceRegion, ...],
     ) -> list[_Line]:
-        """A single line longer than the budget, cut at token boundaries.
-
-        The cut has no natural place to land -- the line is one sentence or
-        one very long paragraph -- so the pieces are re-packed as ordinary
-        lines and become chunks of their own.
-        """
         tokens = self._encoding.encode(line)
         result: list[_Line] = []
         for start in range(0, len(tokens), self._max_tokens):
@@ -273,9 +261,7 @@ class MarkdownChunker:
                 for text in (value for value in values if value)
             ]
         header_line = " | ".join(header)
-        lines = [
-            _Line(header_line, block.page_no, regions=block.regions)
-        ]
+        lines = [_Line(header_line, block.page_no, regions=block.regions)]
         for row in row_wise_table_text(header, rows, has_header=True).splitlines()[1:]:
             lines.append(
                 _Line(

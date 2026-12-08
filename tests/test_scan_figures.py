@@ -1,16 +1,9 @@
-"""The figures on a scanned page, found by the layout model.
-
-A scan carries no bbox to point at, so a layout model answers where its
-figures are. These tests drive the extractor with a stand-in engine: the real
-model is a 125 MB download and is exercised by the integration test at the
-bottom, which skips when it is not on disk.
-"""
-
 import os
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
+import pymupdf
 import pytest
 
 from app.documents.validation import PDF_MEDIA_TYPE
@@ -46,18 +39,15 @@ def an_extractor(**overrides: Any) -> NativeMarkdownExtractor:
 
 
 class FakeEngine:
-    """A layout model that answers with whatever a test asked for."""
-
-    def __init__(self, boxes: list[tuple[float, float, float, float]],
-                 scores: list[float], names: list[str]) -> None:
+    def __init__(
+        self, boxes: list[tuple[float, float, float, float]], scores: list[float], names: list[str]
+    ) -> None:
         self.boxes = boxes
         self.scores = scores
         self.class_names = names
 
     def __call__(self, _image: bytes) -> SimpleNamespace:
-        return SimpleNamespace(
-            boxes=self.boxes, scores=self.scores, class_names=self.class_names
-        )
+        return SimpleNamespace(boxes=self.boxes, scores=self.scores, class_names=self.class_names)
 
 
 @pytest.fixture
@@ -77,7 +67,6 @@ def fake_engine(monkeypatch: pytest.MonkeyPatch) -> Any:
 
 
 def test_only_figures_are_taken_from_the_model(fake_engine: Any) -> None:
-    """`table`, `header` and a low score are not figures; the rest converts."""
     fake_engine(
         boxes=[
             (150, 300, 1200, 1200),
@@ -88,7 +77,7 @@ def test_only_figures_are_taken_from_the_model(fake_engine: Any) -> None:
         names=["image", "table", "chart"],
     )
     pixmap = SimpleNamespace(width=1, height=1, tobytes=lambda _fmt: b"")
-    figures = LayoutFigureFinder().find(pixmap, dpi=_LAYOUT_DPI)  # type: ignore[arg-type]
+    figures = LayoutFigureFinder().find(cast(pymupdf.Pixmap, pixmap), dpi=_LAYOUT_DPI)
 
     assert len(figures) == 1
     assert figures[0].kind == "image"
@@ -147,11 +136,6 @@ def test_the_orientation_classifier_is_off() -> None:
 
 @pytest.mark.integration
 def test_the_real_model_finds_the_figure_when_it_is_installed(tmp_path: Path) -> None:
-    """One page through the real model, skipped unless it is on disk.
-
-    The model is a 125 MB download, so the test asks for it by path rather
-    than reaching for the network: set ``RETRIV_LAYOUT_MODEL_PATH`` to run it.
-    """
     model_path = os.environ.get("RETRIV_LAYOUT_MODEL_PATH")
     if not model_path:
         pytest.skip("set RETRIV_LAYOUT_MODEL_PATH to run the real layout model")

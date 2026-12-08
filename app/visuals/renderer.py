@@ -1,11 +1,3 @@
-"""Pure-Python SVG builder + PyMuPDF PNG rasterizer for ``VisualSpec``.
-
-Produces publication-grade 2x PNG images in ~20-40ms using only ``pymupdf``
-(already a core dependency of the API image), so MCP clients receive inline
-charts, tables, and KPI cards without adding matplotlib or a headless browser
-to the API container.
-"""
-
 from __future__ import annotations
 
 import math
@@ -157,10 +149,6 @@ def _header_and_footer_svg(
     height: int,
     extra_footer: str | None = None,
 ) -> tuple[list[str], int, int]:
-    """Build outer frame, title/subtitle header, and citation/footnote footer.
-
-    Returns ``(parts, content_top_y, content_bottom_y)``.
-    """
     parts: list[str] = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
         f'viewBox="0 0 {width} {height}">',
@@ -215,7 +203,6 @@ def _legend_svg(
     y: int,
     max_width: int,
 ) -> tuple[list[str], int]:
-    """Render a compact horizontal wrapping legend and return ``(parts, bottom_y)``."""
     parts: list[str] = []
     cur_x: float = float(x)
     cur_y = y
@@ -244,9 +231,7 @@ def _render_vertical_bars(spec: VisualSpec) -> str:
 
     show_legend = len(spec.series) > 1
     if show_legend:
-        legend_items = [
-            (s.name, spec.series_color(i, s.color)) for i, s in enumerate(spec.series)
-        ]
+        legend_items = [(s.name, spec.series_color(i, s.color)) for i, s in enumerate(spec.series)]
         leg_parts, top_y = _legend_svg(legend_items, x=28, y=top_y + 6, max_width=width - 56)
         parts.extend(leg_parts)
 
@@ -265,10 +250,7 @@ def _render_vertical_bars(spec: VisualSpec) -> str:
     plot_h = max(120, bottom_y - bottom_pad - plot_y)
 
     if spec.kind == "stacked_bar":
-        totals = [
-            sum(s.values[i] or 0.0 for s in spec.series)
-            for i in range(n_cats)
-        ]
+        totals = [sum(s.values[i] or 0.0 for s in spec.series) for i in range(n_cats)]
         data_min = 0.0
         data_max = max(totals) if totals else 1.0
     else:
@@ -282,7 +264,6 @@ def _render_vertical_bars(spec: VisualSpec) -> str:
     def y_pos(val: float) -> float:
         return plot_y + plot_h - ((val - y_min) / y_span) * plot_h
 
-    # Grid & Y axis ticks
     for tick in ticks:
         ty = y_pos(tick)
         stroke = _AXIS if tick == 0 else _GRID
@@ -364,7 +345,6 @@ def _render_vertical_bars(spec: VisualSpec) -> str:
                         f"{_esc(_format_number(val, spec.unit))}</text>"
                     )
 
-        # X axis label
         cx = plot_x + (cat_i + 0.5) * group_w
         label_y = plot_y + plot_h + 18
         if rotate_x:
@@ -402,9 +382,7 @@ def _render_horizontal_bars(spec: VisualSpec) -> str:
     parts, top_y, bottom_y = _header_and_footer_svg(spec, width=width, height=height)
 
     if n_series > 1:
-        legend_items = [
-            (s.name, spec.series_color(i, s.color)) for i, s in enumerate(spec.series)
-        ]
+        legend_items = [(s.name, spec.series_color(i, s.color)) for i, s in enumerate(spec.series)]
         leg_parts, top_y = _legend_svg(legend_items, x=28, y=top_y + 6, max_width=width - 56)
         parts.extend(leg_parts)
 
@@ -493,9 +471,7 @@ def _render_line_or_area(spec: VisualSpec) -> str:
     parts, top_y, bottom_y = _header_and_footer_svg(spec, width=width, height=height)
 
     if len(spec.series) > 1:
-        legend_items = [
-            (s.name, spec.series_color(i, s.color)) for i, s in enumerate(spec.series)
-        ]
+        legend_items = [(s.name, spec.series_color(i, s.color)) for i, s in enumerate(spec.series)]
         leg_parts, top_y = _legend_svg(legend_items, x=28, y=top_y + 6, max_width=width - 56)
         parts.extend(leg_parts)
 
@@ -549,7 +525,6 @@ def _render_line_or_area(spec: VisualSpec) -> str:
             f"{_esc(_truncate(spec.y_label, 34))}</text>"
         )
 
-    # X axis labels (thin out if many points)
     step = max(1, math.ceil(n_cats / 14))
     for i, label in enumerate(spec.labels):
         if i % step != 0 and i != n_cats - 1:
@@ -593,9 +568,7 @@ def _render_line_or_area(spec: VisualSpec) -> str:
                     + " ".join(f"{px:.1f},{py:.1f}" for px, py in seg)
                     + f" {seg[-1][0]:.1f},{baseline_y:.1f}"
                 )
-                parts.append(
-                    f'<polygon points="{area_pts}" fill="{color}" fill-opacity="0.16"/>'
-                )
+                parts.append(f'<polygon points="{area_pts}" fill="{color}" fill-opacity="0.16"/>')
             if len(seg) >= 2:
                 line_pts = " ".join(f"{px:.1f},{py:.1f}" for px, py in seg)
                 parts.append(
@@ -644,9 +617,7 @@ def _render_pie_or_donut(spec: VisualSpec) -> str:
         frac = val / total
         sweep = frac * 2 * math.pi
         if len(slices) == 1 or sweep >= 2 * math.pi - 1e-5:
-            parts.append(
-                f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{radius:.1f}" fill="{color}"/>'
-            )
+            parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{radius:.1f}" fill="{color}"/>')
             if inner_r > 0:
                 parts.append(
                     f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{inner_r:.1f}" fill="{_BG}"/>'
@@ -674,9 +645,7 @@ def _render_pie_or_donut(spec: VisualSpec) -> str:
                     f"M {cx:.2f} {cy:.2f} L {x1:.2f} {y1:.2f} "
                     f"A {radius:.2f} {radius:.2f} 0 {large_arc} 1 {x2:.2f} {y2:.2f} Z"
                 )
-            parts.append(
-                f'<path d="{d}" fill="{color}" stroke="{_BG}" stroke-width="1.5"/>'
-            )
+            parts.append(f'<path d="{d}" fill="{color}" stroke="{_BG}" stroke-width="1.5"/>')
         angle += sweep
 
     if spec.kind == "donut":
@@ -690,7 +659,6 @@ def _render_pie_or_donut(spec: VisualSpec) -> str:
             f"{_esc(_format_number(total, spec.unit))}</text>"
         )
 
-    # Right-side breakdown table/legend
     lx = 405
     ly = top_y + max(16.0, (avail_h - len(slices[:14]) * 24) / 2)
     for i, (lbl, val) in enumerate(slices[:14]):
@@ -730,8 +698,7 @@ def _render_scatter(spec: VisualSpec) -> str:
 
     if len(spec.scatter_series) > 1:
         legend_items = [
-            (s.name, spec.series_color(i, s.color))
-            for i, s in enumerate(spec.scatter_series)
+            (s.name, spec.series_color(i, s.color)) for i, s in enumerate(spec.scatter_series)
         ]
         leg_parts, top_y = _legend_svg(legend_items, x=28, y=top_y + 6, max_width=width - 56)
         parts.extend(leg_parts)
@@ -899,21 +866,16 @@ def _render_table(spec: VisualSpec) -> str:
 
     table_x = 28
     table_w = width - 56
-    # Estimate column weights from header + sample cells
     weights: list[float] = []
     for c_i, col in enumerate(spec.columns):
         sample_len = max(
             [len(col.label)]
-            + [
-                len(_format_cell(row[c_i], col.format, spec.unit))
-                for row in shown_rows[:10]
-            ]
+            + [len(_format_cell(row[c_i], col.format, spec.unit)) for row in shown_rows[:10]]
         )
         weights.append(float(max(6, min(32, sample_len))))
     total_w = sum(weights) or 1.0
     col_widths = [(w / total_w) * table_w for w in weights]
 
-    # Table outer border + header background
     table_h = header_h + len(shown_rows) * row_h
     parts.append(
         f'<rect x="{table_x}" y="{top_y}" width="{table_w}" height="{table_h}" '
@@ -977,7 +939,6 @@ def _render_table(spec: VisualSpec) -> str:
 
 
 def render_visual_svg(spec: VisualSpec) -> str:
-    """Render any validated ``VisualSpec`` into a self-contained SVG string."""
     if spec.kind in ("bar", "stacked_bar"):
         return _render_vertical_bars(spec)
     if spec.kind == "horizontal_bar":
@@ -994,7 +955,6 @@ def render_visual_svg(spec: VisualSpec) -> str:
 
 
 def render_visual_png(spec: VisualSpec, *, dpi: int = 144) -> RenderedVisual:
-    """Render ``spec`` to SVG and rasterize to a crisp 2x PNG via PyMuPDF."""
     svg = render_visual_svg(spec)
     with pymupdf.open(stream=svg.encode("utf-8"), filetype="svg") as doc:
         pixmap = doc[0].get_pixmap(dpi=dpi, alpha=False)

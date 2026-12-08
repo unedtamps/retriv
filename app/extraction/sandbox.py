@@ -191,9 +191,7 @@ class SandboxedExtractor:
             )
             log("Extraction sandbox log (input=%s): %s", path, sandbox_log[:3000])
 
-        document_json = self._read_bounded(
-            output_dir / "document.json", self._max_artifact_bytes
-        )
+        document_json = self._read_bounded(output_dir / "document.json", self._max_artifact_bytes)
         chunks_payload = self._read_bounded(
             output_dir / "chunks.json", self._max_chunk_payload_bytes
         )
@@ -341,12 +339,6 @@ class SandboxedExtractor:
 
     @staticmethod
     def _read_tail(path: Path, max_bytes: int) -> str:
-        """Read the end of a log file, where the failure usually is.
-
-        Sandbox startup can emit thousands of bytes before the first page is
-        parsed. Reading the head of stderr would hide the conversion warning
-        that explains a failed extraction.
-        """
         try:
             with path.open("rb") as log_file:
                 log_file.seek(0, os.SEEK_END)
@@ -357,12 +349,6 @@ class SandboxedExtractor:
             return ""
 
     def _parse_image(self, value: Any, output_dir: Path) -> ExtractedImage:
-        """Read one picture back from the sandbox's output directory.
-
-        The bytes are read under the same per-image cap the runner wrote them
-        under, so a sandbox that ignored the cap cannot make the parent hold
-        more than it agreed to.
-        """
         if not isinstance(value, dict):
             raise TypeError
         ref = value.get("ref")

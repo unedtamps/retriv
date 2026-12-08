@@ -1,11 +1,3 @@
-"""Accepting an uploaded document: scan, validate, store, link, enqueue.
-
-A document is identified by its content hash, not by the workspace it was
-uploaded to. Uploading the same bytes to a second workspace creates a link to
-the existing canonical document and returns it; the object, chunks, and
-vectors are not created twice. Only the last link owns the cleanup.
-"""
-
 import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -66,16 +58,6 @@ async def ingest_staged_upload(
     staged: StagedUpload,
     validation: ValidationResult | None = None,
 ) -> IngestedDocument:
-    """Move one staged file through scanning, validation, storage and linking.
-
-    Raises ``AppError`` for anything a caller should see -- malware, an
-    unusable file, storage being down -- and leaves ``staged.path`` alone: the
-    caller owns the temporary file and removes it when it is done.
-
-    ``duplicate`` means the content already existed somewhere. It does not
-    mean the workspace already had a link: this upload may be the one that
-    attaches existing content to a new workspace.
-    """
     await scan_upload(scanner, staged.path)
     if validation is None:
         validation = await to_thread.run_sync(validate_document, staged, settings)
@@ -191,7 +173,6 @@ async def attach_to_existing(
     uploader_id: UUID,
     filename: str,
 ) -> DocumentWorkspace:
-    """Attach a workspace to an existing canonical document."""
     locked_document = await session.scalar(
         select(Document).where(Document.id == document.id).with_for_update()
     )
@@ -244,14 +225,6 @@ async def accept_document_reindex(
     workspace_id: UUID,
     settings: Settings,
 ) -> ProcessingRun | None:
-    """Lock the document, refuse a reindex while a run is in flight, queue one.
-
-    The row lock makes the conflict check and the enqueue one decision: two
-    owners reindexing together, or an owner reindexing while a run is
-    mid-flight, cannot both pass. The owner role was checked by the caller's
-    dependency; this only guards the pipeline state. ``None`` means the
-    document vanished or was deleted under the lock.
-    """
     locked_document = await session.scalar(
         select(Document)
         .where(Document.id == document_id)
@@ -299,16 +272,6 @@ async def accept_document_delete(
     document_id: UUID,
     workspace_id: UUID,
 ) -> Document | None:
-    """Remove one workspace's link, and the content only when it is the last.
-
-    The link is marked deleted first; if other links remain, nothing else is
-    touched. The canonical row survives until the worker has removed the
-    artifacts, and the embedding vectors cascade away with it. The raw
-    object is removed only when the last link goes away.
-
-    Returns the canonical document, or ``None`` when it disappeared between
-    the caller's permission check and this lock.
-    """
     locked_document = await session.scalar(
         select(Document)
         .where(Document.id == document_id)
@@ -391,7 +354,6 @@ async def scan_upload(scanner: MalwareScanner, path: Path) -> None:
 
 
 async def find_document_by_sha(session: AsyncSession, sha256: str) -> Document | None:
-    """Find the canonical document for a content hash, across workspaces."""
     return await session.scalar(
         select(Document)
         .where(Document.sha256 == sha256)

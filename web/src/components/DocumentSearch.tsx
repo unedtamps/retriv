@@ -67,9 +67,6 @@ export function DocumentSearch({
   const visibleHits = debounced.length === 0 ? [] : hits
   const stale = debounced.length > 0 && loadedQuery !== debounced
 
-  // "Searching…" only after the wait is long enough to notice. A local API
-  // answers in tens of milliseconds, and flashing the label in and out makes
-  // the panel jump for no information in return.
   const [slow, setSlow] = useState(false)
   useEffect(() => {
     const timer = window.setTimeout(() => setSlow(stale), stale ? 600 : 0)

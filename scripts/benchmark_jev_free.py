@@ -56,9 +56,7 @@ def _state(query: str, source: ContextSource) -> str:
 
 def _ranks(relevant: set[str], ordered: list[ContextSource]) -> list[int]:
     return [
-        rank
-        for rank, source in enumerate(ordered, start=1)
-        if str(source.chunk_id) in relevant
+        rank for rank, source in enumerate(ordered, start=1) if str(source.chunk_id) in relevant
     ]
 
 
@@ -81,9 +79,7 @@ def _metrics(items: list[dict[str, object]]) -> dict[str, float]:
         "mrr": statistics.fmean(mrr),
         "ndcg@10": statistics.fmean(ndcg),
         "recall@12": statistics.fmean(recall),
-        "mean_first_rank": statistics.fmean(
-            [r[0] for r in (item["ranks"] for item in items) if r]
-        )
+        "mean_first_rank": statistics.fmean([r[0] for r in (item["ranks"] for item in items) if r])
         if any(item["ranks"] for item in items)
         else 0.0,
     }
@@ -136,6 +132,7 @@ async def _score_batch(
             return scores, int(tokens)
     raise RuntimeError("Jev free returned 429 after five attempts")
 
+
 async def run(args: argparse.Namespace) -> int:
     settings = Settings()
     engine = create_async_engine(settings.database_url)
@@ -163,9 +160,7 @@ async def run(args: argparse.Namespace) -> int:
         calls = 0
         for index, entry in enumerate(queries, start=1):
             workspaces = [UUID(w) for w in entry["workspaces"]]
-            candidates = await retriever.retrieve(
-                entry["query"], workspaces, 30, budget=30
-            )
+            candidates = await retriever.retrieve(entry["query"], workspaces, 30, budget=30)
             batches = [
                 candidates[start : start + args.batch_size]
                 for start in range(0, len(candidates), args.batch_size)
@@ -175,9 +170,7 @@ async def run(args: argparse.Namespace) -> int:
             )
             calls += len(batches)
             by_id = {
-                chunk_id: score
-                for scores, _ in outcomes
-                for chunk_id, score in scores.items()
+                chunk_id: score for scores, _ in outcomes for chunk_id, score in scores.items()
             }
             tokens += sum(token_count for _, token_count in outcomes)
             ordered = sorted(
@@ -203,12 +196,7 @@ async def run(args: argparse.Namespace) -> int:
 
     summary = {
         "all": {
-            "cosine": _metrics(
-                [
-                    {**item, "ranks": item["cosine_ranks"]}
-                    for item in items
-                ]
-            ),
+            "cosine": _metrics([{**item, "ranks": item["cosine_ranks"]} for item in items]),
             "jev_free": _metrics(items),
         },
         "chat": {
@@ -219,9 +207,7 @@ async def run(args: argparse.Namespace) -> int:
                     if item["source"] == "chat"
                 ]
             ),
-            "jev_free": _metrics(
-                [item for item in items if item["source"] == "chat"]
-            ),
+            "jev_free": _metrics([item for item in items if item["source"] == "chat"]),
         },
         "golden": {
             "cosine": _metrics(
@@ -231,9 +217,7 @@ async def run(args: argparse.Namespace) -> int:
                     if item["source"] == "golden"
                 ]
             ),
-            "jev_free": _metrics(
-                [item for item in items if item["source"] == "golden"]
-            ),
+            "jev_free": _metrics([item for item in items if item["source"] == "golden"]),
         },
     }
     payload = {

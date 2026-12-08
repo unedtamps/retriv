@@ -234,9 +234,7 @@ def sandbox_command(
     ]
 
 
-def run_batch(
-    documents: list[Path], *, timeout_seconds: int, label: str
-) -> BatchReport:
+def run_batch(documents: list[Path], *, timeout_seconds: int, label: str) -> BatchReport:
     """Extract every document at once and sample the processes as they work."""
     settings = get_settings()
     cpu_limit, memory_limit = cgroup_limits()
@@ -261,7 +259,9 @@ def run_batch(
             output_dir = working / "out"
             log_path = working / "sandbox.log"
             command = sandbox_command(
-                source=copy, output_dir=output_dir, settings=settings,
+                source=copy,
+                output_dir=output_dir,
+                settings=settings,
                 timeout_seconds=timeout_seconds,
             )
             with log_path.open("wb") as log:
@@ -415,8 +415,7 @@ def main() -> None:
     if args.parallel and args.parallel > 0:
         size = args.parallel
         groups = [
-            args.documents[index : index + size]
-            for index in range(0, len(args.documents), size)
+            args.documents[index : index + size] for index in range(0, len(args.documents), size)
         ]
         for group in groups:
             batches.append(

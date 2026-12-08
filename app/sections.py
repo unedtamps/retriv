@@ -37,30 +37,14 @@ _LIKE_METACHARACTERS = ("\\", "%", "_")
 
 
 def encode_section_key(section_path: list[str]) -> str:
-    """Render a section path as the canonical text key stored on the chunk."""
     return json.dumps(section_path, separators=(SECTION_KEY_SEPARATOR, ":"), ensure_ascii=False)
 
 
 def descendant_prefix(ancestor_key: str) -> str:
-    """Literal text every key beneath ``ancestor_key`` starts with.
-
-    A JSON array's closing bracket is followed by a comma in every strict
-    descendant and by nothing in the array itself, so removing it and appending a
-    separator yields a prefix that separates children from cousins: the subtree
-    of ``["Pasal 16"]`` starts ``["Pasal 16",`` while the unrelated sibling
-    ``["Pasal 160"]`` starts ``["Pasal 160`` and cannot match.
-    """
     return ancestor_key[:-1] + SECTION_KEY_SEPARATOR
 
 
 def subtree_pattern(ancestor_key: str) -> str:
-    """LIKE pattern matching every strict descendant of an already-encoded key.
-
-    Takes the encoded key rather than a path because that is the form retrieval
-    has in hand: the anchors come from chunks already loaded from the database.
-    The literal prefix is escaped, so callers must pass ``escape=LIKE_ESCAPE`` to
-    the LIKE they build from it.
-    """
     literal = descendant_prefix(ancestor_key)
     escaped = "".join(
         f"{LIKE_ESCAPE}{character}" if character in _LIKE_METACHARACTERS else character
@@ -70,13 +54,6 @@ def subtree_pattern(ancestor_key: str) -> str:
 
 
 def section_descends_from(child_key: str, ancestor_key: str) -> bool:
-    """Whether ``child_key`` is ``ancestor_key`` or a section beneath it.
-
-    This is the same rule :func:`subtree_pattern` expresses in SQL, kept beside it
-    so the two cannot drift. Retrieval uses it to attribute a completed row back to
-    the anchor that asked for it, which SQL cannot do for us: the row carries the
-    descendant's key, not the anchor's.
-    """
     if not ancestor_key:
         return False
     return child_key == ancestor_key or child_key.startswith(descendant_prefix(ancestor_key))

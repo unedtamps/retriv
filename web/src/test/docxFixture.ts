@@ -23,13 +23,6 @@ const WORD_NS = [
   'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"',
 ].join(' ')
 
-/**
- * A minimal but valid `.docx`, for the viewer tests.
- *
- * The body is a heading and a paragraph. It is real enough for docx-preview to
- * unzip, parse and lay out, which is what the tests need to prove -- that the
- * Word path renders instead of falling through to the "no preview" notice.
- */
 export async function buildDocx(paragraphText: string): Promise<Blob> {
   const zip = new JSZip()
   zip.file('[Content_Types].xml', CONTENT_TYPES)

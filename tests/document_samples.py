@@ -124,7 +124,6 @@ def office_archive(
 
 
 def landmark_pdf_bytes() -> bytes:
-    """Two pages whose headings are landmarks set in body type."""
     document = pymupdf.open()
     first = document.new_page()
     first.insert_text((72, 72), "PART I", fontsize=11)
@@ -139,7 +138,6 @@ def landmark_pdf_bytes() -> bytes:
 
 
 def table_pdf_bytes() -> bytes:
-    """One page holding a ruled three-by-three table."""
     document = pymupdf.open()
     page = document.new_page()
     columns = (100, 233, 366, 500)
@@ -176,11 +174,6 @@ def borderless_table_cells(
     ragged: bool = False,
     empty_cells: bool = False,
 ) -> list[list[str | None]]:
-    """The exact cell grid :func:`borderless_table_pdf_bytes` writes.
-
-    ``None`` means a blank cell. Tests read this grid to know what to
-    expect from extraction without duplicating the value rules.
-    """
     grid: list[list[str | None]] = []
     if header:
         grid.append([f"Kolom{index + 1}" for index in range(columns)])
@@ -206,13 +199,6 @@ def borderless_table_pdf_bytes(
     pages: int = 1,
     empty_cells: bool = False,
 ) -> bytes:
-    """A table of aligned text columns with no drawn lines at all.
-
-    The shape the Wdesk financial statements take: columns stand where the
-    whitespace puts them, so only a layout model can see the grid. Callers
-    keep ``rows`` small enough for ``pages`` (roughly 23 rows per page) --
-    rows past the last page would land outside the page bounds.
-    """
     grid = borderless_table_cells(
         columns=columns,
         header=header,
@@ -241,12 +227,6 @@ def borderless_table_pdf_bytes(
 
 
 def two_column_pdf_bytes(*, lines: int = 16) -> bytes:
-    """A two-column page whose words were written interleaved.
-
-    The content stream order is L0 R0 L1 R1 ..., the worst case: only a
-    reading-order model can return each column whole. Keep ``lines`` at 33
-    or below so both columns fit the page.
-    """
     document = pymupdf.open()
     page = document.new_page()
     page.insert_text((72, 72), "Artikel Dua Kolom", fontsize=14)
@@ -258,7 +238,6 @@ def two_column_pdf_bytes(*, lines: int = 16) -> bytes:
 
 
 def image_pdf_bytes(*, full_page: bool = False) -> bytes:
-    """One page with an embedded raster picture, or a page-covering one."""
     document = pymupdf.open()
     page = document.new_page()
     page.insert_text((72, 72), "Item 2. Properties", fontsize=11)
@@ -275,12 +254,6 @@ def image_pdf_bytes(*, full_page: bool = False) -> bytes:
 
 
 def vector_chart_pdf_bytes(*, dashed_series: bool = True) -> bytes:
-    """A page whose chart is line-art, with no bitmap anywhere on it.
-
-    Axis rules and polylines are drawn as paths. Nothing in the source marks
-    it as a picture, so only clustering the line-art can find it. The labels
-    are real text, which is what keeps the region from looking like a table.
-    """
     document = pymupdf.open()
     page = document.new_page()
     page.insert_text((72, 60), "COMPARISON OF 5-YEAR CUMULATIVE TOTAL RETURN", fontsize=9)
@@ -305,11 +278,6 @@ def vector_chart_pdf_bytes(*, dashed_series: bool = True) -> bytes:
 
 
 def vector_table_pdf_bytes() -> bytes:
-    """A ruled table: the cluster shape a chart filter must not claim.
-
-    Grid lines only, and every cell carries text, so the density signal and
-    the absence of a diagonal both push it away from being a picture.
-    """
     document = pymupdf.open()
     page = document.new_page()
     columns = [72, 200, 330, 460, 540]
@@ -325,12 +293,6 @@ def vector_table_pdf_bytes() -> bytes:
 
 
 def vector_bar_chart_pdf_bytes() -> bytes:
-    """A bar chart: no diagonal anywhere, and a value label above each bar.
-
-    It fails every signal a line chart passes -- there is nothing diagonal to
-    find, and the labels make the interior denser than a table's rules would
-    leave it -- so it is the case the bar signal exists for.
-    """
     document = pymupdf.open()
     page = document.new_page()
     page.insert_text((72, 60), "Deposits and Client Assets", fontsize=9)
@@ -350,12 +312,6 @@ def vector_bar_chart_pdf_bytes() -> bytes:
 
 
 def vector_zebra_table_pdf_bytes() -> bytes:
-    """A table with alternating row shading, the shape most likely to pass as bars.
-
-    Alternating fills give rectangles of one width and two heights, so the bar
-    signal alone would fire. What keeps it out is that two heights is fewer
-    than the three distinct heights bars require.
-    """
     document = pymupdf.open()
     page = document.new_page()
     rows = [120 + index * 24 for index in range(9)]
@@ -372,7 +328,6 @@ def vector_zebra_table_pdf_bytes() -> bytes:
 
 
 def scanned_pdf_bytes() -> bytes:
-    """A page that is only pixels: the text has no layer to read."""
     rendered = pymupdf.open(stream=landmark_pdf_bytes(), filetype="pdf")
     pixmap = rendered[1].get_pixmap(dpi=150)
     rendered.close()
@@ -381,8 +336,8 @@ def scanned_pdf_bytes() -> bytes:
     page.insert_image(page.rect, pixmap=pixmap)
     return document.tobytes()
 
+
 def pptx_bytes(slides: int = 3) -> bytes:
-    """A deck with a title, bullets, a table and a native chart."""
     from pptx import Presentation
     from pptx.chart.data import CategoryChartData
     from pptx.enum.chart import XL_CHART_TYPE
@@ -447,8 +402,6 @@ def xlsx_table_bytes(rows: Sequence[Sequence[object]], sheet: str = "Data") -> b
 
 
 def xlsx_complex_bytes() -> bytes:
-    """The hostile export: junk preamble, a two-level merged header, a prose
-    sheet and a hidden one."""
     from openpyxl import Workbook
 
     workbook = Workbook()
@@ -487,7 +440,6 @@ def xlsx_complex_bytes() -> bytes:
 
 
 def xlsx_visual_bytes() -> bytes:
-    """A table with an embedded picture and a native bar chart on it."""
     from openpyxl import Workbook
     from openpyxl.chart import BarChart, Reference
     from openpyxl.drawing.image import Image as XlImage

@@ -8,6 +8,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 WorkspaceRole = Literal["owner", "editor", "viewer"]
 
 
+MAX_CREDENTIAL_LENGTH = 4096
+
+
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"  # noqa: S105 - OAuth2 token type, not a credential
@@ -17,9 +20,7 @@ class TokenResponse(BaseModel):
 
 
 class RefreshRequest(BaseModel):
-    # Deliberately loose: a JWT is longer than a refresh token, and a wrong
-    # credential must be refused by the auth check (401), not by the schema.
-    refresh_token: str = Field(min_length=1, max_length=4096)
+    refresh_token: str = Field(min_length=1, max_length=MAX_CREDENTIAL_LENGTH)
 
 
 class RefreshTokenResponse(BaseModel):

@@ -1,10 +1,8 @@
-"""Tests for server-persisted agent sessions, background runs, resumable SSE, and compaction."""
-
 from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 import httpx
@@ -21,6 +19,7 @@ from app.agents.context import (
 from app.agents.model_settings import AgentModelConfig
 from app.agents.runner import AgentRunManager
 from app.agents.sessions import append_session_message
+from app.core.config import Settings
 from app.db.models import (
     AGENT_MESSAGE_ASSISTANT,
     AGENT_MESSAGE_USER,
@@ -33,7 +32,11 @@ from app.db.models import (
     AgentRunEvent,
     AgentSession,
 )
+from app.infrastructure.storage import ArtifactStorage, ObjectStorage
 from app.mcp.runtime import McpRuntime
+from app.retrieval.context import ContextRetriever
+from app.retrieval.navigation import DocumentNavigator
+from app.retrieval.sql import CatalogueReader
 from tests.conftest import SeededEntities
 from tests.test_agent import FakeChatProvider, FakeRetriever, seed_retrieval_result
 
@@ -64,6 +67,23 @@ async def _seed_model_config(db_session_factory: async_sessionmaker[AsyncSession
                 )
             )
             await db.commit()
+
+
+def _runtime(
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+    retriever: ContextRetriever,
+) -> McpRuntime:
+    return McpRuntime(
+        settings=settings,
+        session_factory=session_factory,
+        retriever=retriever,
+        navigator=cast(DocumentNavigator, None),
+        row_query=None,
+        catalogue_reader=cast(CatalogueReader, None),
+        storage=cast(ObjectStorage, None),
+        artifact_storage=cast(ArtifactStorage, None),
+    )
 
 
 def _parse_sse(text: str) -> list[dict[str, Any]]:
@@ -150,7 +170,6 @@ async def test_agent_sessions_crud_lifecycle_and_isolation(
     assert detail_body["messages"][1]["sources"][0]["filename"] == "10-K.pdf"
     assert detail_body["active_run"]["status"] == AGENT_RUN_RUNNING
 
-    # Cross-user isolation
     assert (await client.get("/v1/agent/sessions", headers=other_headers)).json()["total"] == 0
     assert (
         await client.get(f"/v1/agent/sessions/{session_id}", headers=other_headers)
@@ -221,17 +240,12 @@ async def test_background_run_streams_persists_and_supports_after_seq_resume(
     retriever = FakeRetriever()
     await seed_retrieval_result(retriever, entities.finance.id)
     app.state.mcp.set(
-        McpRuntime(
-            settings=app.state.mcp.runtime.settings
+        _runtime(
+            app.state.mcp.runtime.settings
             if app.state.mcp._runtime is not None
             else __import__("app.core.config", fromlist=["get_settings"]).get_settings(),
-            session_factory=db_session_factory,
-            retriever=retriever,
-            navigator=None,  # type: ignore[arg-type]
-            row_query=None,
-            catalogue_reader=None,  # type: ignore[arg-type]
-            storage=None,  # type: ignore[arg-type]
-            artifact_storage=None,  # type: ignore[arg-type]
+            db_session_factory,
+            retriever,
         )
     )
     fake_provider = FakeChatProvider(
@@ -247,7 +261,7 @@ async def test_background_run_streams_persists_and_supports_after_seq_resume(
     )
     manager = AgentRunManager(
         db_session_factory,
-        provider_factory=lambda _cfg, _sid: fake_provider,  # type: ignore[arg-type,return-value]
+        provider_factory=lambda _cfg, _sid: fake_provider,
     )
     app.state.agent_runs = manager
 
@@ -266,7 +280,6 @@ async def test_background_run_streams_persists_and_supports_after_seq_resume(
     assert started.status_code == 202, started.text
     run_id = started.json()["run"]["id"]
 
-    # Stream full events from seq 0
     stream_resp = await client.get(f"/v1/agent/runs/{run_id}/events", headers=owner_headers)
     assert stream_resp.status_code == 200
     events = _parse_sse(stream_resp.text)
@@ -279,16 +292,12 @@ async def test_background_run_streams_persists_and_supports_after_seq_resume(
     assert final_event["content"] == "Revenue grew 10% year over year [1]."
     assert len(final_event["sources"]) == 1
 
-    # Resuming with after_seq=2 skips seq 1 & 2 and replays the rest
-    resumed = await client.get(
-        f"/v1/agent/runs/{run_id}/events?after_seq=2", headers=owner_headers
-    )
+    resumed = await client.get(f"/v1/agent/runs/{run_id}/events?after_seq=2", headers=owner_headers)
     assert resumed.status_code == 200
     resumed_events = _parse_sse(resumed.text)
     assert all(e["seq"] > 2 for e in resumed_events)
     assert resumed_events[-1]["type"] == "final"
 
-    # Other user cannot attach to or cancel this run
     assert (
         await client.get(f"/v1/agent/runs/{run_id}/events", headers=other_headers)
     ).status_code == 404
@@ -296,7 +305,6 @@ async def test_background_run_streams_persists_and_supports_after_seq_resume(
         await client.post(f"/v1/agent/runs/{run_id}/cancel", headers=other_headers)
     ).status_code == 404
 
-    # Session now has auto-derived title, 2 persisted messages, and referenced_docs populated
     detail = await client.get(f"/v1/agent/sessions/{session_id}", headers=owner_headers)
     assert detail.status_code == 200
     body = detail.json()
@@ -335,27 +343,22 @@ async def test_background_run_cancel_and_concurrent_conflict(
 
     retriever = FakeRetriever()
     app.state.mcp.set(
-        McpRuntime(
-            settings=__import__("app.core.config", fromlist=["get_settings"]).get_settings(),
-            session_factory=db_session_factory,
-            retriever=retriever,
-            navigator=None,  # type: ignore[arg-type]
-            row_query=None,
-            catalogue_reader=None,  # type: ignore[arg-type]
-            storage=None,  # type: ignore[arg-type]
-            artifact_storage=None,  # type: ignore[arg-type]
+        _runtime(
+            __import__("app.core.config", fromlist=["get_settings"]).get_settings(),
+            db_session_factory,
+            retriever,
         )
     )
     manager = AgentRunManager(
         db_session_factory,
-        provider_factory=lambda _cfg, _sid: BlockingProvider(),  # type: ignore[arg-type,return-value]
+        provider_factory=lambda _cfg, _sid: BlockingProvider(),
     )
     app.state.agent_runs = manager
 
     owner_headers = await _login(client, entities.user.username, OWNER_PASSWORD)
-    session_id = (
-        await client.post("/v1/agent/sessions", headers=owner_headers, json={})
-    ).json()["id"]
+    session_id = (await client.post("/v1/agent/sessions", headers=owner_headers, json={})).json()[
+        "id"
+    ]
 
     first = await client.post(
         f"/v1/agent/sessions/{session_id}/messages",
@@ -365,7 +368,6 @@ async def test_background_run_cancel_and_concurrent_conflict(
     assert first.status_code == 202
     run_id = first.json()["run"]["id"]
 
-    # Second concurrent message on same session is rejected with 409
     second = await client.post(
         f"/v1/agent/sessions/{session_id}/messages",
         headers=owner_headers,
@@ -374,7 +376,6 @@ async def test_background_run_cancel_and_concurrent_conflict(
     assert second.status_code == 409
     assert second.json()["code"] == "agent_run_in_progress"
 
-    # Cancel terminates the background task and clears active_run_id
     cancelled = await client.post(
         f"/v1/agent/runs/{run_id}/cancel",
         headers=owner_headers,
@@ -431,7 +432,7 @@ async def test_context_builder_and_rolling_summary_compaction(
             api_key="test-key",
             model="test-model",
         ),
-        provider_factory=lambda _cfg, _sid: compaction_provider,  # type: ignore[arg-type,return-value]
+        provider_factory=lambda _cfg, _sid: compaction_provider,
     )
     assert compacted is True
 

@@ -1,20 +1,3 @@
-"""The retrieval tools, bound to one caller, independent of any transport.
-
-The MCP server and the in-server agent harness expose the same capabilities:
-search, navigation, the row queries, downloads and pictures. This module is
-where those capabilities actually live. The MCP tools are thin adapters that
-authenticate a request and delegate here; the harness calls the methods
-directly, with no protocol in between.
-
-Every method takes the caller's scope as already resolved -- the toolkit is
-constructed per request with a fresh principal, so revoking a credential
-bites on the next call wherever the call came from.
-
-Failures the caller could act on are raised as ``ToolRejection`` with a
-message meant to be read by a model; ``AppError`` carries the ones an HTTP
-client would recognise.
-"""
-
 import tempfile
 from dataclasses import dataclass
 from functools import partial
@@ -89,8 +72,6 @@ class ToolRejection(RuntimeError):
 
 @dataclass(frozen=True)
 class ImagePayload:
-    """One extracted picture: the bytes, and the text that goes beside them."""
-
     data: bytes
     media_type: str
     text: str
@@ -184,9 +165,7 @@ async def _scoped_document(
     ).all()
     if not rows:
         raise ToolRejection("No such document in the workspaces this key can read.")
-    allowed = [
-        row for row in rows if permission in ROLE_PERMISSIONS.get(row[2], frozenset())
-    ]
+    allowed = [row for row in rows if permission in ROLE_PERMISSIONS.get(row[2], frozenset())]
     if not allowed:
         # Found, but the role here does not reach that far. Saying so is safe:
         # the workspace is already inside this key's scope.
@@ -197,10 +176,7 @@ async def _scoped_document(
     return document, document_link
 
 
-def _artifact_bytes(
-    storage: "ArtifactStorage", bucket: str, key: str, max_bytes: int
-) -> bytes:
-    """One artifact object fully in memory, bounded by the picture cap."""
+def _artifact_bytes(storage: "ArtifactStorage", bucket: str, key: str, max_bytes: int) -> bytes:
     with tempfile.TemporaryDirectory(prefix="mcp-image-") as folder:
         path = Path(folder) / "artifact"
         storage.download_file(path, bucket=bucket, key=key, max_bytes=max_bytes)
@@ -208,20 +184,16 @@ def _artifact_bytes(
 
 
 class AgentToolKit:
-    """The read tools over one principal's scope, ready to call."""
-
     def __init__(self, runtime: McpRuntime, principal: McpPrincipal) -> None:
         self._runtime = runtime
         self._principal = principal
 
     @property
     def row_queries(self) -> bool:
-        """Whether this deployment can serve row queries at all."""
         return self._runtime.row_query is not None
 
     @property
     def default_search_limit(self) -> int:
-        """The server's default match count for a search that names none."""
         return self._runtime.settings.max_context_chunks
 
     async def search_context(
@@ -269,7 +241,6 @@ class AgentToolKit:
         start_index: int = 1,
         citations: CitationIndex | None = None,
     ) -> ToolOutcome:
-        """Exact matches first, then BM25 term matches for keyword strings."""
         scope = self._scope(workspace_id)
         if not scope:
             return ToolOutcome(text="No searchable workspace is in scope for this API key.")
@@ -333,7 +304,6 @@ class AgentToolKit:
     async def get_document_outline(
         self, *, document_id: UUID, workspace_id: UUID | None = None, limit: int = 200
     ) -> str:
-        """A document's sections, so a long read starts at the right place."""
         scope = self._scope(workspace_id)
         try:
             outline = await self._runtime.navigator.outline(
@@ -361,9 +331,7 @@ class AgentToolKit:
                 header="Queryable files:",
                 queryable=runtime.row_query is not None,
             )
-        catalogue = await self._catalogue_for(
-            scope, offset=offset, limit=limit, pattern=pattern
-        )
+        catalogue = await self._catalogue_for(scope, offset=offset, limit=limit, pattern=pattern)
         body = format_catalogue(
             catalogue, header="Queryable files:", queryable=runtime.row_query is not None
         )
@@ -382,9 +350,7 @@ class AgentToolKit:
         if not scope:
             return "No searchable workspace is in scope for this API key."
         async with self._runtime.session_factory() as session:
-            summaries, total = await search_documents(
-                session, scope, pattern=pattern, limit=limit
-            )
+            summaries, total = await search_documents(session, scope, pattern=pattern, limit=limit)
         return format_documents(
             summaries,
             total=total,
@@ -571,9 +537,7 @@ class AgentToolKit:
                 size_bytes=document.size_bytes,
                 uploaded_at=document.created_at,
                 status=derived_document_status(document, run),
-                pipeline=(
-                    f"{run.job_kind} {run.pipeline_version}" if run is not None else None
-                ),
+                pipeline=(f"{run.job_kind} {run.pipeline_version}" if run is not None else None),
                 chunks=chunks,
                 embedded_chunks=run.embedded_chunk_count if run is not None else 0,
                 pages=pages,
@@ -640,8 +604,7 @@ class AgentToolKit:
                 document_ids={result.document_id for result in outcome.sources},
             )
             sources = [
-                result.as_source(filenames.get(result.document_id))
-                for result in outcome.sources
+                result.as_source(filenames.get(result.document_id)) for result in outcome.sources
             ]
             registry = citations if citations is not None else CitationIndex(start_index)
             indices = registry.indices_for(sources)
@@ -709,9 +672,7 @@ class AgentToolKit:
             )
         )
 
-    async def list_images(
-        self, *, document_id: UUID, workspace_id: UUID | None = None
-    ) -> str:
+    async def list_images(self, *, document_id: UUID, workspace_id: UUID | None = None) -> str:
         async with self._runtime.session_factory() as session:
             document, _link = await _scoped_document(
                 session,
@@ -781,8 +742,7 @@ class AgentToolKit:
             )
         except ObjectNotFoundError as exc:
             raise ToolRejection(
-                "That picture's bytes are missing from storage; the document may "
-                "need re-ingesting."
+                "That picture's bytes are missing from storage; the document may need re-ingesting."
             ) from exc
         except ObjectTooLargeError as exc:
             raise ToolRejection(
@@ -857,7 +817,6 @@ class AgentToolKit:
         limit: int = 100,
         pattern: str | None = None,
     ) -> Catalogue:
-        """The queryable files for this call, read fresh from the database."""
         if not workspace_ids:
             return Catalogue(entries=[], hidden=0)
         return await self._runtime.catalogue_reader.queryable_files(
@@ -865,6 +824,5 @@ class AgentToolKit:
         )
 
     async def _rejection_prefix(self, scope: tuple[UUID, ...]) -> str:
-        """The catalogue, fetched only when a rejection needs to hand it back."""
         catalogue = await self._catalogue_for(scope)
         return format_catalogue(catalogue, queryable=True)

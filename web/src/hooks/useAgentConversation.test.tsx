@@ -179,7 +179,6 @@ describe('useAgentConversation server-persisted sessions & resumable runs', () =
     })
     const deleteSpy = vi.spyOn(apiModule.api, 'deleteAgentSession').mockResolvedValue(undefined)
 
-    // Hold the stream open until aborted
     vi.spyOn(apiModule, 'streamAgentRunEvents').mockImplementation(
       ({ signal }) =>
         new Promise<void>((_, reject) => {

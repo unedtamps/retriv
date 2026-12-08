@@ -184,9 +184,7 @@ def test_duplicate_json_keys_are_rejected() -> None:
 def test_non_finite_numbers_are_rejected(number: str) -> None:
     raw = (
         '{"protocol":"retriv-json","version":1,"tables":['
-        '{"columns":[{"name":"value"}],"records":[{"value":'
-        + number
-        + "}]}]}"
+        '{"columns":[{"name":"value"}],"records":[{"value":' + number + "}]}]}"
     ).encode()
     with pytest.raises(JsonProtocolError) as caught:
         validate_json_protocol(raw, limits())

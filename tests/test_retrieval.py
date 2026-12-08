@@ -8,7 +8,7 @@ for real here against seeded tables.
 
 import hashlib
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, TypedDict, cast
 from uuid import UUID, uuid4
 
 import httpx
@@ -124,16 +124,29 @@ def tables() -> tuple[MetaData, Table, Table, Table, Table]:
     return metadata, documents, chunks, embeddings, links
 
 
+class SeededChunk(TypedDict):
+    workspace_id: UUID
+    document_id: UUID
+    processing_run_id: UUID
+    chunk_id: UUID
+    content_hash: str
+    ordinal: int
+    text: str
+    token_count: int
+    section_path: list[str]
+    section_key: str | None
+    is_heading_only: bool
+    page_numbers: list[int]
+    filename: str
+
+
+class MatchedRow(SeededChunk):
+    score: float
+
+
 class StubbedFetch:
-    """Stands in for the pgvector statement the retriever runs.
-
-    The rows it returns are shaped exactly like the statement's result, so
-    everything downstream -- the relevance floor, the hash check, section
-    completion -- runs for real against the seeded SQLite tables.
-    """
-
-    def __init__(self, rows: Sequence[dict[str, object]]) -> None:
-        self.rows = list(rows)
+    def __init__(self, rows: Sequence[Mapping[str, object]]) -> None:
+        self.rows = [dict(row) for row in rows]
         self.calls = 0
         self.include_superseded_calls: list[bool] = []
 
@@ -156,7 +169,7 @@ class StubbedFetch:
 async def make_retriever(
     settings: Settings,
     engine: AsyncEngine,
-    rows: Sequence[dict[str, object]],
+    rows: Sequence[Mapping[str, object]],
 ) -> tuple[ContextRetriever, list[httpx.Request], StubbedFetch]:
     embedding_requests: list[httpx.Request] = []
 
@@ -177,12 +190,11 @@ async def make_retriever(
     )
     retriever = ContextRetriever(settings, engine, embedding_client=embedding_client)
     fetch = StubbedFetch(rows)
-    retriever._fetch_vector_rows = fetch  # type: ignore[assignment]
+    cast(Any, retriever)._fetch_vector_rows = fetch
     return retriever, embedding_requests, fetch
 
 
-def match_row(seed: Mapping[str, object], score: float) -> dict[str, object]:
-    """One vector-search result row, shaped like SEARCH_VECTORS returns it."""
+def match_row(seed: SeededChunk, score: float) -> MatchedRow:
     return {
         "score": score,
         "workspace_id": seed["workspace_id"],
@@ -213,14 +225,7 @@ async def seed_section(
     first_ordinal: int = 10,
     deleted_at: object = None,
     filename: str = "regulations.pdf",
-) -> list[dict[str, object]]:
-    """Seed one document holding an ordered run of chunks.
-
-    ``entries`` is ``(ordinal, text, section_path)`` in reading order. The path is
-    per entry rather than per document because that is the shape the failure takes:
-    a parent heading's content is filed under its sub-sections, so a document needs
-    several nested paths to reproduce it.
-    """
+) -> list[SeededChunk]:
     document_id = uuid4()
     processing_run_id = uuid4()
     async with engine.begin() as connection:
@@ -241,7 +246,7 @@ async def seed_section(
                 deleted_at=deleted_at,
             )
         )
-        seeded: list[dict[str, object]] = []
+        seeded: list[SeededChunk] = []
         for ordinal, text, section_path in entries:
             chunk_id = uuid4()
             content_hash = hashlib.sha256(text.encode()).hexdigest()
@@ -307,7 +312,7 @@ async def seed_active_chunk(
     embeddings: Table,
     links: Table,
     workspace_id: UUID,
-) -> dict[str, object]:
+) -> SeededChunk:
     document_id = uuid4()
     processing_run_id = uuid4()
     chunk_id = uuid4()
@@ -406,7 +411,6 @@ async def test_a_match_past_the_threshold_is_served_with_its_row() -> None:
 
 
 async def test_a_repeated_query_skips_the_embedding_round_trip() -> None:
-    """Identical queries reuse the cached vector; a new query does not."""
     settings = make_settings().model_copy(
         update={
             "embedding_model": "test-embedding-model",
@@ -470,7 +474,7 @@ async def test_below_threshold_match_is_not_materialized_as_context() -> None:
     )
     engine = create_async_engine(settings.database_url)
     workspace_id = uuid4()
-    seed: dict[str, object] = {
+    seed: SeededChunk = {
         "workspace_id": workspace_id,
         "document_id": uuid4(),
         "processing_run_id": uuid4(),
@@ -495,7 +499,6 @@ async def test_below_threshold_match_is_not_materialized_as_context() -> None:
 
 
 async def test_a_call_can_override_the_relevance_floor() -> None:
-    """The configured floor is a default, not a constant: one call can move it."""
     settings = make_settings().model_copy(
         update={
             "embedding_model": "test-embedding-model",
@@ -506,7 +509,7 @@ async def test_a_call_can_override_the_relevance_floor() -> None:
     engine = create_async_engine(settings.database_url)
     workspace_id = uuid4()
     text = "Some text."
-    seed: dict[str, object] = {
+    seed: SeededChunk = {
         "workspace_id": workspace_id,
         "document_id": uuid4(),
         "processing_run_id": uuid4(),
@@ -558,8 +561,6 @@ async def test_chunk_text_must_match_persisted_content_hash() -> None:
 
 
 async def test_an_empty_or_duplicated_scope_is_refused() -> None:
-    """The scope is the retriever's only authorization input, so it must
-    never be treated as "no filter"."""
     settings_ = make_settings()
     engine = create_async_engine(settings_.database_url)
 
@@ -611,9 +612,7 @@ async def test_a_heading_match_pulls_in_the_subtree_it_heads() -> None:
         ],
     )
     heading = seeded[0]
-    retriever, _, _ = await make_retriever(
-        settings, engine, [match_row(heading, 0.81)]
-    )
+    retriever, _, _ = await make_retriever(settings, engine, [match_row(heading, 0.81)])
     try:
         sources = await retriever.retrieve("details about article 16", [workspace_id], 4)
     finally:
@@ -635,12 +634,6 @@ async def test_a_heading_match_pulls_in_the_subtree_it_heads() -> None:
 
 
 async def test_completion_never_reaches_a_cousin_section() -> None:
-    """The subtree stops at its own branch.
-
-    "Pasal 160" starts with the characters of "Pasal 16", and the two are adjacent in
-    reading order. A prefix match that confuses the two would answer a question about
-    one article with the text of another, which is worse than returning less.
-    """
     settings = make_settings().model_copy(
         update={
             "embedding_model": "test-embedding-model",
@@ -675,9 +668,7 @@ async def test_completion_never_reaches_a_cousin_section() -> None:
             ),
         ],
     )
-    retriever, _, _ = await make_retriever(
-        settings, engine, [match_row(seeded[0], 0.81)]
-    )
+    retriever, _, _ = await make_retriever(settings, engine, [match_row(seeded[0], 0.81)])
     try:
         sources = await retriever.retrieve("details about article 16", [workspace_id], 4)
     finally:
@@ -723,9 +714,7 @@ async def test_an_underscore_in_a_heading_does_not_widen_the_subtree() -> None:
             (13, "Isi ketentuan lain.", ["PMK", "Ayat (1)Xa", "isi"]),
         ],
     )
-    retriever, _, _ = await make_retriever(
-        settings, engine, [match_row(seeded[0], 0.81)]
-    )
+    retriever, _, _ = await make_retriever(settings, engine, [match_row(seeded[0], 0.81)])
     try:
         sources = await retriever.retrieve("ketentuan ayat satu", [workspace_id], 4)
     finally:
@@ -738,11 +727,6 @@ async def test_an_underscore_in_a_heading_does_not_widen_the_subtree() -> None:
 
 
 async def test_heading_expansion_never_exceeds_the_callers_budget() -> None:
-    """Expansion is bounded by the caller's overall budget, not merely by ``limit``.
-
-    ``limit`` bounds similarity matches; ``budget`` bounds the total. Expansion uses
-    the difference, and must still never push the caller past ``budget``.
-    """
     settings = make_settings().model_copy(
         update={
             "embedding_model": "test-embedding-model",
@@ -800,13 +784,6 @@ async def test_heading_expansion_never_exceeds_the_callers_budget() -> None:
 
 
 async def test_a_fully_matched_section_adds_nothing() -> None:
-    """Completion fills gaps; it does not duplicate what the search already returned.
-
-    Every chunk anchors its own section now rather than only bare headings, because a
-    parent heading whose intro was merged into one chunk is precisely the one whose
-    sub-sections went missing. The guard against that costing anything is that a
-    section already represented returns no new rows.
-    """
     settings = make_settings().model_copy(
         update={
             "embedding_model": "test-embedding-model",
@@ -844,12 +821,6 @@ async def test_a_fully_matched_section_adds_nothing() -> None:
 
 
 async def test_completion_never_reaches_outside_the_signed_scope() -> None:
-    """Completed rows are not backed by a match in this search, so scope must be re-checked.
-
-    These rows are loaded without a vector match in this search; if the scope filter
-    were skipped, a heading in an authorised document could pull in text from a
-    workspace the caller never signed for.
-    """
     settings = make_settings().model_copy(
         update={
             "embedding_model": "test-embedding-model",
@@ -895,9 +866,7 @@ async def test_completion_never_reaches_outside_the_signed_scope() -> None:
             ),
         ],
     )
-    retriever, _, _ = await make_retriever(
-        settings, engine, [match_row(seeded[0], 0.81)]
-    )
+    retriever, _, _ = await make_retriever(settings, engine, [match_row(seeded[0], 0.81)])
     try:
         sources = await retriever.retrieve("details about article 16", [workspace_id], 6)
     finally:
@@ -912,7 +881,6 @@ async def test_completion_never_reaches_outside_the_signed_scope() -> None:
 
 
 async def test_document_scoped_completion_stays_inside_that_document() -> None:
-    """A search narrowed to one document must not complete a sibling's section."""
     settings = make_settings().model_copy(
         update={
             "embedding_model": "test-embedding-model",
@@ -958,9 +926,7 @@ async def test_document_scoped_completion_stays_inside_that_document() -> None:
         ],
     )
     document_id = UUID(str(seeded[0]["document_id"]))
-    retriever, _, _ = await make_retriever(
-        settings, engine, [match_row(seeded[0], 0.81)]
-    )
+    retriever, _, _ = await make_retriever(settings, engine, [match_row(seeded[0], 0.81)])
     try:
         scoped = await retriever.retrieve(
             "details about article 16", [workspace_id], 6, document_id=document_id
@@ -1059,9 +1025,7 @@ async def test_completion_is_off_when_no_budget_is_granted() -> None:
             ),
         ],
     )
-    retriever, _, _ = await make_retriever(
-        settings, engine, [match_row(seeded[0], 0.81)]
-    )
+    retriever, _, _ = await make_retriever(settings, engine, [match_row(seeded[0], 0.81)])
     try:
         without = await retriever.retrieve("article 16", [workspace_id], 1)
         with_budget = await retriever.retrieve(
@@ -1116,7 +1080,6 @@ async def test_a_document_linked_to_two_workspaces_is_found_from_either() -> Non
 
 
 async def text_search_env() -> tuple[ContextRetriever, AsyncEngine, Any, Any, Any, Any]:
-    """A retriever over the minimal tables, with no embedding client in play."""
     settings = make_settings()
     engine = create_async_engine(settings.database_url)
     metadata, documents, chunks, embeddings, links = tables()
@@ -1126,7 +1089,6 @@ async def text_search_env() -> tuple[ContextRetriever, AsyncEngine, Any, Any, An
 
 
 async def test_text_search_finds_an_identifier_a_vector_would_miss() -> None:
-    """The whole point of a lexical tool: a code is a string, not a topic."""
     retriever, engine, documents, chunks, embeddings, links = await text_search_env()
     workspace_id = uuid4()
     await seed_section(
@@ -1146,9 +1108,7 @@ async def test_text_search_finds_an_identifier_a_vector_would_miss() -> None:
     finally:
         await retriever.aclose()
 
-    assert [source.text for source in sources] == [
-        "Invoice INV-2024-001 was settled in March."
-    ]
+    assert [source.text for source in sources] == ["Invoice INV-2024-001 was settled in March."]
     assert sources[0].workspace_id == workspace_id
     assert sources[0].score == 1.0
 
@@ -1244,7 +1204,7 @@ async def test_text_search_can_be_narrowed_to_one_document() -> None:
             "Procurement policy",
             [workspace_id],
             10,
-            document_id=first[0]["document_id"],  # type: ignore[arg-type]
+            document_id=first[0]["document_id"],
         )
     finally:
         await retriever.aclose()
@@ -1254,7 +1214,6 @@ async def test_text_search_can_be_narrowed_to_one_document() -> None:
 
 
 async def test_text_search_does_not_require_an_indexed_embedding() -> None:
-    """Text that failed to embed is still text a reader can use."""
     retriever, engine, documents, chunks, embeddings, links = await text_search_env()
     workspace_id = uuid4()
     await seed_section(
@@ -1310,16 +1269,13 @@ class _RecordingSession:
 
 
 async def test_vector_fetch_oversamples_and_forces_the_hnsw_plan() -> None:
-    """The candidate list, not the whole embedding table, drives the search."""
     engine = create_async_engine("sqlite+aiosqlite://")
     retriever = ContextRetriever(make_settings(), engine)
     session = _RecordingSession()
-    retriever._sessions = lambda: session  # type: ignore[assignment]
+    cast(Any, retriever)._sessions = lambda: session
     retriever._is_postgres = True
     try:
-        rows = await retriever._fetch_vector_rows(
-            [0.1, 0.2], [uuid4()], 8, document_id=None
-        )
+        rows = await retriever._fetch_vector_rows([0.1, 0.2], [uuid4()], 8, document_id=None)
     finally:
         await retriever.aclose()
 
@@ -1339,7 +1295,6 @@ async def test_vector_fetch_oversamples_and_forces_the_hnsw_plan() -> None:
 
 
 async def test_text_search_excludes_superseded_by_default_and_attaches_version_signals() -> None:
-    """Superseded revisions are hidden unless include_superseded=True or targeted by document_id."""
     from datetime import UTC, datetime
 
     retriever, engine, documents, chunks, embeddings, links = await text_search_env()
@@ -1364,8 +1319,8 @@ async def test_text_search_excludes_superseded_by_default_and_attaches_version_s
         [(10, "Leave entitlement is 15 days per year.", ["Leave Policy"])],
         filename="HR-Leave-Policy-v2.pdf",
     )
-    older_doc_id: UUID = older[0]["document_id"]  # type: ignore[assignment]
-    newer_doc_id: UUID = newer[0]["document_id"]  # type: ignore[assignment]
+    older_doc_id: UUID = older[0]["document_id"]
+    newer_doc_id: UUID = newer[0]["document_id"]
     group_id = uuid4()
     now = datetime.now(UTC)
     groups_table = documents.metadata.tables["document_version_groups"]
@@ -1429,4 +1384,3 @@ async def test_text_search_excludes_superseded_by_default_and_attaches_version_s
     assert [s.document_id for s in direct_old_hits] == [older_doc_id]
     assert direct_old_hits[0].version_status == "superseded"
     assert direct_old_hits[0].latest_document_id == newer_doc_id
-

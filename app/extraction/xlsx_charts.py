@@ -1,20 +1,3 @@
-"""Drawing a native chart again, from the numbers behind it.
-
-A spreadsheet chart is not a picture: it is a recipe -- a type, some series
-references, a title -- and the cells it points at. A parser that wants the
-graph a reader sees has to draw that recipe.
-
-The chart part may carry its resolved values next to its references (Excel
-writes a ``numCache``), and then the recipe is complete on its own. Files
-written by tools that skip the cache carry only the references, so the
-caller hands in a way to read the referenced cells and the series are
-resolved through it. Either way the re-render needs no formula evaluation.
-
-The render is deliberately plain -- one subplot, standard colors, the title
-and series names the author wrote. It exists so the vision stage can read
-the graph's shape and values, not to reproduce the original styling.
-"""
-
 import io
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
@@ -36,11 +19,6 @@ _RENDERABLE = {
 }
 
 _CHART_MAX_POINTS = 5_000
-"""One series is drawn with at most this many points.
-
-A series cached with more points than that produces an unreadable ink block
-and a vision call that describes nothing; the cap keeps the render bounded
-and the description honest about what a reader could see."""
 
 
 @dataclass(frozen=True)
@@ -106,9 +84,7 @@ def parse_chart(xml: bytes) -> ChartData | None:
     )
 
 
-def resolve_chart(
-    chart: ChartData, fetch: Callable[[str], list[object]]
-) -> ChartData | None:
+def resolve_chart(chart: ChartData, fetch: Callable[[str], list[object]]) -> ChartData | None:
     """Fill series that carry references but no cached values.
 
     ``fetch`` reads one reference's cells, in whatever way the caller can.
@@ -124,9 +100,7 @@ def resolve_chart(
         categories = series.categories or _to_texts(fetch(series.category_ref))
         if not categories and chart.kind != "scatterChart":
             categories = [str(index + 1) for index in range(len(values))]
-        x_values = series.x_values or (
-            _to_numbers(fetch(series.x_ref)) if series.x_ref else []
-        )
+        x_values = series.x_values or (_to_numbers(fetch(series.x_ref)) if series.x_ref else [])
         if chart.kind == "scatterChart" and x_values:
             width = min(len(x_values), len(values))
             values, x_values = values[:width], x_values[:width]
@@ -137,9 +111,7 @@ def resolve_chart(
             replace(
                 series,
                 name=series.name
-                or (
-                    ", ".join(_to_texts(fetch(series.name_ref))) if series.name_ref else ""
-                ),
+                or (", ".join(_to_texts(fetch(series.name_ref))) if series.name_ref else ""),
                 categories=categories,
                 values=values,
                 x_values=x_values,
@@ -237,7 +209,6 @@ def _to_texts(cells: list[object]) -> list[str]:
 
 
 def render_chart(chart: ChartData) -> bytes:
-    """The chart as a PNG a vision model can read."""
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
 
@@ -262,9 +233,7 @@ def render_chart(chart: ChartData) -> bytes:
 
 def _draw_pie(axes: Any, chart: ChartData) -> None:
     series = chart.series[0]
-    pairs = sorted(
-        zip(series.categories, series.values, strict=False), key=lambda pair: -pair[1]
-    )
+    pairs = sorted(zip(series.categories, series.values, strict=False), key=lambda pair: -pair[1])
     labels = [f"{category or 'unnamed'}: {value:g}" for category, value in pairs]
     sizes = [value for _, value in pairs]
     colors = [f"C{index % 10}" for index in range(len(sizes))]
@@ -335,6 +304,5 @@ def _draw_axes_chart(axes: Any, chart: ChartData) -> None:
 
 def _stack_bottom(aligned_values: list[list[float]], index: int, width: int) -> list[float]:
     return [
-        sum(aligned_values[prior][position] for prior in range(index))
-        for position in range(width)
+        sum(aligned_values[prior][position] for prior in range(index)) for position in range(width)
     ]

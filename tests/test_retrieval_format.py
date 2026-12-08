@@ -1,12 +1,4 @@
-"""The label and hint text around retrieved sources.
-
-These strings are the only thing an arriving model reads before deciding
-whether a document answered its question, so a wrong count or a mangled word
-is not cosmetic: "3 of 3 sources" followed by "and 2 more" leaves the reader
-unable to tell which number to believe.
-"""
-
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -25,13 +17,13 @@ def source(
     heading: bool,
     ordinal: int = 0,
     version_status: str | None = None,
-    latest_document_id: object = None,
+    latest_document_id: UUID | None = None,
     latest_filename: str | None = None,
-    document_id: object = None,
+    document_id: UUID | None = None,
 ) -> ContextSource:
     return ContextSource(
         workspace_id=uuid4(),
-        document_id=document_id or uuid4(),  # type: ignore[arg-type]
+        document_id=document_id or uuid4(),
         processing_run_id=uuid4(),
         chunk_id=uuid4(),
         ordinal=ordinal,
@@ -43,7 +35,7 @@ def source(
         page_numbers=[1],
         text="text",
         version_status=version_status,
-        latest_document_id=latest_document_id,  # type: ignore[arg-type]
+        latest_document_id=latest_document_id,
         latest_filename=latest_filename,
     )
 
@@ -89,7 +81,6 @@ def test_the_hint_names_the_first_heading_only() -> None:
 
 
 def test_citation_index_reuses_a_chunk_for_the_whole_answer() -> None:
-    """A passage served twice must keep one label, not gain a second."""
     first = source(heading=False)
     second = source(heading=False)
     index = CitationIndex()
@@ -148,7 +139,5 @@ def test_format_context_and_version_hint_surface_superseded_signals() -> None:
     assert notice.startswith("Version notice:")
     assert f"document_id={latest_id}" in notice
     assert "report-v2.pdf" in notice
-    # Deduplicated per superseded document
     assert notice.count(str(latest_id)) == 1
     assert version_hint([latest], {latest.chunk_id: 1}) == ""
-

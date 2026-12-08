@@ -1,18 +1,3 @@
-"""Finding a document by filename or extracted intelligence across readable workspaces.
-
-Retrieval answers "what does this workspace say about X". This answers the
-question before it: "which file is that in". Without it a model can only learn
-a document_id from a search result or the CSV catalogue, so naming a file or a
-subject company in a question is not something it can act on.
-
-The search matches case-insensitively against both the workspace filename and
-the canonical ``DocumentProfile.search_text`` (entities, aliases, document
-types, titles, periods, document numbers). Multi-word queries such as
-``"Apple 2025"`` match when every term appears across the filename and profile
-metadata. Exact and prefix filename hits still rank above metadata-only matches,
-and latest versions rank ahead of superseded ones.
-"""
-
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -40,8 +25,6 @@ _MAX_QUERY_TOKENS = 6
 
 @dataclass(frozen=True)
 class DocumentSummary:
-    """One document, with enough beside its name to tell two apart."""
-
     document_id: UUID
     workspace_id: UUID
     workspace_name: str
@@ -62,13 +45,6 @@ class DocumentSummary:
 
     @property
     def is_row_stored(self) -> bool:
-        """Whether this file's content is rows rather than text.
-
-        A CSV, workbook and retriv-json payload all land in the same row store,
-        so a listing that offers one to ``query_rows`` has to offer the others.
-        Keyed on the media type the pipeline detected, not on the filename: a
-        workbook is queryable whatever it was called.
-        """
         return self.media_type in ROW_STORED_MEDIA_TYPES
 
 
@@ -111,11 +87,6 @@ async def find_documents(
     limit: int,
     include_superseded: bool = True,
 ) -> tuple[list[DocumentSummary], int]:
-    """Documents in ``workspace_ids`` matching ``pattern`` by filename or intelligence profile.
-
-    Returns the page and the total that matched before the page, so the caller
-    can say "showing 20 of 63" instead of implying the list is complete.
-    """
     if not workspace_ids:
         return [], 0
 

@@ -1,16 +1,3 @@
-"""Minting and verifying long-lived API keys.
-
-Format: ``rk_<43 url-safe base64 chars>`` (~256 bits of entropy). The
-plaintext is returned exactly once, at creation; only the SHA-256 hash and
-a short display prefix are persisted.
-
-Verification looks up by hash, not by prefix: the prefix exists purely so a
-human can tell two keys apart in a list, and using it as a lookup key would
-let an attacker with partial knowledge probe for collisions. There is no
-timing side channel on the hash comparison because the database does the
-matching by equality on an indexed column.
-"""
-
 import hashlib
 import secrets
 from dataclasses import dataclass
@@ -81,12 +68,6 @@ async def revoke_api_key(session: AsyncSession, *, key_id: UUID, user_id: UUID) 
 
 
 async def authenticate_api_key(session: AsyncSession, key: str) -> User | None:
-    """Resolve a presented key to its live owning user, or ``None``.
-
-    ``None`` covers every rejection path -- unknown, revoked, inactive
-    owner, stale ``auth_version`` -- because the caller must not be able to
-    distinguish them.
-    """
     if not looks_like_api_key(key):
         return None
     record = await session.scalar(select(ApiKey).where(ApiKey.key_hash == hash_api_key(key)))
@@ -110,12 +91,6 @@ async def touch_api_key(session: AsyncSession, record: ApiKey) -> None:
 
 
 def bearer_api_key(authorization: str | None) -> str:
-    """Accept exactly ``Bearer <key>``; anything else is a rejection.
-
-    MCP clients send a single Authorization header, and being strict here
-    means an ``X-Api-Key`` or raw-value variant fails loudly at the client
-    instead of silently authenticating nobody.
-    """
     if not authorization:
         raise authentication_error()
     scheme, _, value = authorization.partition(" ")

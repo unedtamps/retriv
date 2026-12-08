@@ -139,8 +139,6 @@ export function saveChatHistory(history: StoredChatHistory): void {
         continue
       }
     }
-    // Out of quota even with five sessions: stop persisting and let the
-    // in-memory archive carry on. Nothing is lost but the restore.
   }
 }
 

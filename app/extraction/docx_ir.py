@@ -1,12 +1,3 @@
-"""The native markdown intermediate representation for DOCX documents.
-
-A DOCX carries its structure in styles, so the walk is deterministic: a
-paragraph set in a heading style becomes a heading, a table becomes rows,
-an embedded picture becomes a marker. The document has no pages, so no
-page numbers exist here, and every consumer treats an empty page list as
-"pages unknown".
-"""
-
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -74,8 +65,7 @@ def _with_anchors(blocks: list[DocumentBlock]) -> list[DocumentBlock]:
     """Number the text/tables in body order for the DOCX viewer.
 
     DOCX has no pages, so the rendered preview maps these anchors to its
-    paragraph/table elements by order. Image blocks are left unanchored for
-    now; they need a separate image-element mapping.
+    paragraph/table elements by order.
     """
     anchored: list[DocumentBlock] = []
     index = 0
@@ -99,16 +89,10 @@ def _with_anchors(blocks: list[DocumentBlock]) -> list[DocumentBlock]:
 
 
 def _bounded_image(image: ExtractedImage, max_bytes: int) -> ExtractedImage | None:
-    """The picture shrunk under the byte cap, or ``None`` if it cannot be.
-
-    The cap exists to keep an oversized picture out of the pipeline, not to
-    throw its content away: a 33 MB camera photo says the same thing at 800 KB.
-    """
+    """The picture shrunk under the byte cap, or ``None`` if it cannot be."""
     if not max_bytes or len(image.data) <= max_bytes:
         return image
-    fitted = fit_image_to_limit(
-        image.data, image.media_type, max_bytes, _DOCX_IMAGE_MAX_EDGE
-    )
+    fitted = fit_image_to_limit(image.data, image.media_type, max_bytes, _DOCX_IMAGE_MAX_EDGE)
     if fitted is None:
         return None
     data, media_type = fitted
@@ -168,18 +152,14 @@ def _heading_level(paragraph: Paragraph) -> int | None:
 
 
 def _table_text(table: Table) -> str:
-    grid = [
-        [" ".join(cell.text.split()) for cell in row.cells] for row in table.rows
-    ]
+    grid = [[" ".join(cell.text.split()) for cell in row.cells] for row in table.rows]
     if not grid or not any(any(cell for cell in row) for row in grid):
         return ""
     header, rows = grid[0], grid[1:]
     return row_wise_table_text(header, rows, has_header=True)
 
 
-def _element_images(
-    element: Any, document: Any, count: int
-) -> list[ExtractedImage]:
+def _element_images(element: Any, document: Any, count: int) -> list[ExtractedImage]:
     """The pictures embedded in one body element, as their stored bytes.
 
     A picture inside a table cell lives in a paragraph the body walk never

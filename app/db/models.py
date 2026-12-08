@@ -122,20 +122,6 @@ class WorkspaceMembership(Base):
 
 
 class Document(Base):
-    """A canonical document and, once it is enqueued, its pipeline state.
-
-    A document is identified by its content hash and is processed once, no
-    matter how many workspaces link to it. ``origin_workspace_id`` says where
-    the raw object and artifacts live, not who may read the document. Access
-    is the set of rows in ``DocumentWorkspace``.
-
-    A document's status is not stored here; it is derived from the active
-    processing run so the two can never disagree.
-
-    ``created_by_user_id`` is nullable because records that arrive from an
-    external system have no human uploader.
-    """
-
     __tablename__ = "documents"
     __table_args__ = (
         UniqueConstraint("sha256", name="uq_documents_sha256"),
@@ -161,14 +147,6 @@ class Document(Base):
 
 
 class DocumentWorkspace(Base):
-    """One workspace's view of a canonical document.
-
-    The filename is per link on purpose: the same bytes may be uploaded as
-    ``report.pdf`` in Finance and ``laporan.pdf`` in Legal. Deleting a link
-    only removes this workspace's access; the canonical document and its
-    vectors are removed when the last link goes away.
-    """
-
     __tablename__ = "document_workspaces"
     __table_args__ = (
         Index(
@@ -196,14 +174,6 @@ class DocumentWorkspace(Base):
 
 
 class ProcessingRun(Base):
-    """One attempt at bringing a document to (or removing it from) READY.
-
-    The lease and retry columns are what let the worker survive a crash:
-    a run whose lease expired is reclaimed by the next worker.
-    ``origin_workspace_id`` is where the document's artifacts live; it is not
-    the set of workspaces that may read the document.
-    """
-
     __tablename__ = "processing_runs"
     __table_args__ = (
         CheckConstraint(
@@ -302,22 +272,6 @@ class DocumentChunk(Base):
 
 
 class DocumentImage(Base):
-    """One extracted picture, stored for the agent to look at.
-
-    The bytes live in the artifact bucket under the run's own attempt
-    prefix, and this row is the only address anyone outside the worker
-    holds: ref to keys, media type, checksum, the page it sat on, and the
-    words the vision stage said about it. Rows deliberately have no
-    foreign key into ``document_chunks`` -- a picture's description is
-    embedded inside its chunk's text, and several chunks may reference
-    one picture -- so the ref is the join key, exactly as it is in the
-    chunk text itself.
-
-    Access is checked in application code by joining the document's
-    workspace links, like the MCP download tool does; the SQL agent path
-    does not read this table, so no row-level policy is attached here.
-    """
-
     __tablename__ = "document_images"
     __table_args__ = (
         UniqueConstraint("document_id", "ref", name="uq_document_images_document_ref"),
@@ -343,26 +297,6 @@ class DocumentImage(Base):
 
 
 class DocumentRow(Base):
-    """One row of a tabular document, stored for SQL rather than for search.
-
-    A CSV is one sheet with no name; a workbook is several named ones. The
-    ``sheet`` column carries that name, empty for a CSV, so both formats
-    land in this table with one query surface: the agent filters on
-    ``document_id`` and, for a workbook, on ``sheet``. Rows deliberately
-    have no foreign key into ``document_chunks``. A tabular document is all
-    numeric or identifier columns, so embedding each row buys noise at
-    16KB of vector storage per row and finds nothing a filter would not;
-    the rows are the queryable form and no vectors are stored for these
-    documents by design.
-
-    The id is derived from ``(run_id, sheet, row_number)`` -- a CSV keeps
-    the older ``(run_id, row_number)`` seed so existing rows keep their
-    identity -- and it doubles as the ``chunk_id`` the agent's citation
-    plumbing expects. Nothing needs it to resolve inside
-    ``document_chunks``: the citation gate checks label membership in the
-    turn's own source set, which this row is registered into.
-    """
-
     __tablename__ = "document_rows"
     __table_args__ = (
         UniqueConstraint(
@@ -434,18 +368,6 @@ class ChunkEmbedding(Base):
 
 
 class ApiKey(Base):
-    """A long-lived bearer credential for one user.
-
-    Only ``key_hash`` is stored: the plaintext is shown once at creation and
-    cannot be recovered. Lookup goes through the SHA-256 hash, so there is no
-    column to index that an attacker with read access could use directly --
-    the hash is the credential, and it is what gets rate-checked on use.
-
-    The key carries no workspace scope of its own. Scope is derived from the
-    owning user's live memberships on every request, so removing a member
-    takes effect immediately instead of waiting for a key to expire.
-    """
-
     __tablename__ = "api_keys"
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
@@ -498,12 +420,8 @@ class RefreshToken(Base):
 
 
 class SystemState(Base):
-    """The one-time setup gate for the first administrator."""
-
     __tablename__ = "system_state"
-    __table_args__ = (
-        CheckConstraint("id = 1", name="system_state_singleton"),
-    )
+    __table_args__ = (CheckConstraint("id = 1", name="system_state_singleton"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
     admin_created_at: Mapped[datetime | None] = mapped_column(
@@ -512,19 +430,8 @@ class SystemState(Base):
 
 
 class AgentModelSetting(Base):
-    """The one chat model the in-server agent harness uses, chosen by an admin.
-
-    A singleton: the primary key is pinned to 1, so a second row cannot
-    appear and every reader selects the same row. The API key is stored as
-    it was typed -- the database is the only copy -- and is never served
-    back; responses carry its last four characters so an admin can tell
-    which key is configured without seeing it.
-    """
-
     __tablename__ = "agent_model_settings"
-    __table_args__ = (
-        CheckConstraint("id = 1", name="agent_model_settings_singleton"),
-    )
+    __table_args__ = (CheckConstraint("id = 1", name="agent_model_settings_singleton"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
     provider: Mapped[str] = mapped_column(
@@ -535,9 +442,7 @@ class AgentModelSetting(Base):
     model: Mapped[str] = mapped_column(String(200), nullable=False)
     last_test_ok: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     last_test_model: Mapped[str | None] = mapped_column(String(200), nullable=True)
-    last_tested_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
-    )
+    last_tested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_by_user_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
@@ -547,21 +452,8 @@ class AgentModelSetting(Base):
 
 
 class RetrievalSetting(Base):
-    """The deployment-wide retrieval knobs an admin can change at runtime.
-
-    Reranking is optional and off by default, so the existing cosine path is
-    the baseline every deployment starts from. ``rerank_provider`` selects the
-    adapter: ``laya`` is a pointwise decision model on the embedding endpoint,
-    while ``bge`` is a local cross-encoder served by llama.cpp on
-    ``RETRIV_RERANK_BASE_URL``. ``rerank_blend`` is the reranker's weight when
-    its score is combined with cosine; Laya keeps 1.0 (pure rerank) and BGE
-    measured best at 0.3.
-    """
-
     __tablename__ = "retrieval_settings"
-    __table_args__ = (
-        CheckConstraint("id = 1", name="retrieval_settings_singleton"),
-    )
+    __table_args__ = (CheckConstraint("id = 1", name="retrieval_settings_singleton"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
     rerank_enabled: Mapped[bool] = mapped_column(
@@ -589,9 +481,7 @@ class RetrievalSetting(Base):
     last_test_ok: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     last_test_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     last_test_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
-    last_tested_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
-    )
+    last_tested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_by_user_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
@@ -616,14 +506,6 @@ VERSION_SUGGESTION_DISMISSED = "dismissed"
 
 
 class DocumentProfile(Base):
-    """Extracted document intelligence: real title, category, entities, period, and summary.
-
-    Stored once per canonical document and refreshed on each active processing run.
-    ``search_text`` holds a flattened, lowercase copy of the searchable metadata so
-    both SQLite and PostgreSQL (with a pg_trgm GIN index) can match entity names,
-    aliases, categories, and titles without dialect-specific JSONB queries.
-    """
-
     __tablename__ = "document_profiles"
     __table_args__ = (
         CheckConstraint(
@@ -668,8 +550,6 @@ class DocumentProfile(Base):
 
 
 class DocumentVersionGroup(Base):
-    """A workspace-scoped family of related document revisions or periodic reports."""
-
     __tablename__ = "document_version_groups"
     __table_args__ = (
         CheckConstraint(
@@ -702,8 +582,6 @@ class DocumentVersionGroup(Base):
 
 
 class DocumentVersionMember(Base):
-    """One workspace document's membership and rank inside a version group."""
-
     __tablename__ = "document_version_members"
     __table_args__ = (
         Index("ix_document_version_members_group", "group_id", "version_rank"),
@@ -735,8 +613,6 @@ class DocumentVersionMember(Base):
 
 
 class DocumentVersionSuggestion(Base):
-    """A suggested version link awaiting manual confirmation inside one workspace."""
-
     __tablename__ = "document_version_suggestions"
     __table_args__ = (
         CheckConstraint(
@@ -821,17 +697,8 @@ AGENT_RUN_STATUSES: tuple[str, ...] = (
 
 
 class AgentSession(Base):
-    """A server-persisted chat conversation owned by one user.
-
-    The session's ``id`` doubles as the stable provider ``session_id`` so
-    gateways that key prompt caching or routing on conversation identity see
-    the same session across turns and page reloads.
-    """
-
     __tablename__ = "agent_sessions"
-    __table_args__ = (
-        Index("ix_agent_sessions_user_updated", "user_id", "updated_at"),
-    )
+    __table_args__ = (Index("ix_agent_sessions_user_updated", "user_id", "updated_at"),)
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     user_id: Mapped[UUID] = mapped_column(
@@ -862,8 +729,6 @@ class AgentSession(Base):
 
 
 class AgentRun(Base):
-    """One background execution of the agent loop inside an ``AgentSession``."""
-
     __tablename__ = "agent_runs"
     __table_args__ = (
         CheckConstraint(
@@ -899,8 +764,6 @@ class AgentRun(Base):
 
 
 class AgentMessage(Base):
-    """One persisted turn (user prompt, assistant reply, or error) in a session."""
-
     __tablename__ = "agent_messages"
     __table_args__ = (
         CheckConstraint(
@@ -932,12 +795,8 @@ class AgentMessage(Base):
 
 
 class AgentRunEvent(Base):
-    """Append-only event log for replaying and resuming an ``AgentRun`` stream."""
-
     __tablename__ = "agent_run_events"
-    __table_args__ = (
-        Index("ix_agent_run_events_created", "created_at"),
-    )
+    __table_args__ = (Index("ix_agent_run_events_created", "created_at"),)
 
     run_id: Mapped[UUID] = mapped_column(
         ForeignKey("agent_runs.id", ondelete="CASCADE"), primary_key=True
@@ -948,4 +807,3 @@ class AgentRunEvent(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
-

@@ -26,7 +26,6 @@ export interface ToolStep {
   arguments: Record<string, unknown>
   preview: string
   truncated: boolean
-  /** Client-side timing, shown only while the turn is on screen. */
   startedAt?: number
   durationMs?: number
 }
@@ -375,9 +374,6 @@ export function useAgentConversation(onUnauthorized: () => void, ownerId?: strin
     [attachToRun, onUnauthorized],
   )
 
-  // Hydrate persisted sessions from the server on mount / account change.
-  // If the endpoint is unavailable (e.g. legacy tests mocking only /agent/chat),
-  // stay cleanly in localStorage + ephemeral /agent/chat mode.
   useEffect(() => {
     const controller = new AbortController()
     api
@@ -581,7 +577,6 @@ export function useAgentConversation(onUnauthorized: () => void, ownerId?: strin
       }
     }
 
-    // Legacy ephemeral /v1/agent/chat fallback
     setHistory((current) => ({
       ...current,
       conversations: current.conversations.map((entry) =>

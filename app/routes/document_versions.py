@@ -1,5 +1,3 @@
-"""Workspace-scoped document intelligence & version management routes."""
-
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -410,8 +408,7 @@ async def refresh_document_profile(
             code="document_not_ready",
             title="Document is not ready",
             detail=(
-                "Wait for document extraction to finish before refreshing its "
-                "intelligence profile."
+                "Wait for document extraction to finish before refreshing its intelligence profile."
             ),
         )
     await enrich_document(

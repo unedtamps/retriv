@@ -27,8 +27,6 @@ from app.security.auth import authentication_error
 
 @dataclass(frozen=True)
 class McpPrincipal:
-    """The caller behind an API key, and the workspaces they may search."""
-
     user: User
     workspace_ids: list[UUID]
 

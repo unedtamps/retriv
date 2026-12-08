@@ -23,9 +23,7 @@ from app.documents.json_protocol import JsonLimits, JsonProtocolError, validate_
 
 PDF_MEDIA_TYPE = "application/pdf"
 DOCX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-PPTX_MEDIA_TYPE = (
-    "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-)
+PPTX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
 XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 CSV_MEDIA_TYPE = "text/csv"
 JSON_MEDIA_TYPE = "application/json"
@@ -177,13 +175,6 @@ def validate_document(staged: StagedUpload, settings: Settings) -> ValidationRes
 
 
 def validate_json(path: Path, settings: Settings) -> ValidationResult:
-    """Accept only the retriv-json v1 protocol, not arbitrary JSON.
-
-    The worker re-reads and re-validates the object it downloads; this pass is
-    the upload-time refusal so an unusable file is rejected before it reaches
-    storage and the queue.
-    """
-
     data = path.read_bytes()
     if len(data) > settings.max_json_bytes:
         raise file_too_large_error(settings.max_json_bytes)
@@ -306,12 +297,6 @@ def sniff_delimiter(text: str, *, sample_lines: int = 20) -> str:
 
 
 def uniquify_columns(names: list[str]) -> list[str]:
-    """Give every column a distinct key so no value is silently dropped.
-
-    ``csv`` happily returns repeated header cells, and ``jsonb`` would keep
-    only the last value for a repeated key. Appending the occurrence index
-    turns that collision into something the caller can see.
-    """
     seen: dict[str, int] = {}
     resolved: list[str] = []
     for name in names:
@@ -352,11 +337,6 @@ def count_sheets(workbook_xml: bytes) -> int:
 def too_many_pages_error(
     max_pages: int, *, unit: str = "pages", kind: str = "PDF documents"
 ) -> AppError:
-    """The refusal for a document that carries too many pages or slides.
-
-    A deck is measured in slides and a PDF in pages, but one slide becomes one
-    page, so the same ceiling applies -- only the wording differs.
-    """
     return AppError(
         status_code=422,
         code="too_many_pages",

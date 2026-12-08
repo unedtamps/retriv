@@ -76,8 +76,6 @@ function PdfPageView({
   )
   const [wasEager, setWasEager] = useState(eager)
 
-  // A page can become the current one through the toolbar or a citation. Render
-  // it even when the observer is late, unsupported, or rooted unexpectedly.
   if (eager !== wasEager) {
     setWasEager(eager)
     if (eager) setVisible(true)
@@ -129,9 +127,7 @@ function PdfPageView({
       textContainer === null
         ? null
         : renderPdfTextLayer(pdf, pageNumber, textContainer, scale)
-    textLayer?.promise.catch(() => {
-      // The canvas remains readable when a malformed text layer fails.
-    })
+    textLayer?.promise.catch(() => {})
     return () => {
       cancelled = true
       pageRender.cancel()
@@ -214,9 +210,8 @@ export function DocumentPdfPreview({
   const [lastPageProp, setLastPageProp] = useState(page)
   const scrollRef = useRef<HTMLDivElement>(null)
   const scrollFrame = useRef<number | null>(null)
+  const currentPageRef = useRef(currentPage)
 
-  // A second citation can change the target page while the same document is
-  // open. Adjust during render instead of reloading the whole PDF.
   if (page !== lastPageProp) {
     setLastPageProp(page)
     setCurrentPage(page === undefined ? 1 : Math.max(1, page))
@@ -247,9 +242,7 @@ export function DocumentPdfPreview({
           if (mounted) {
             setDefaultSize({ width: viewport.width, height: viewport.height })
           }
-        } catch {
-          // The fallback page box is enough until the first page renders.
-        }
+        } catch {}
       })
       .catch((caught: unknown) => {
         if (!mounted) return
@@ -271,19 +264,19 @@ export function DocumentPdfPreview({
   }, [])
 
   useEffect(() => {
+    currentPageRef.current = currentPage
+  }, [currentPage])
+
+  useEffect(() => {
     if (loadedPdf === null || pageCount === 0) return
-    const frame = window.requestAnimationFrame(() => scrollToPage(currentPage))
+    const frame = window.requestAnimationFrame(() => scrollToPage(currentPageRef.current))
     return () => window.cancelAnimationFrame(frame)
-    // currentPage is intentionally read, not a dependency: user page actions
-    // already scroll themselves.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loadedPdf, pageCount, page, scrollToPage])
 
   useEffect(() => {
-    const frame = window.requestAnimationFrame(() => scrollToPage(currentPage))
+    const frame = window.requestAnimationFrame(() => scrollToPage(currentPageRef.current))
     return () => window.cancelAnimationFrame(frame)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [zoom])
+  }, [zoom, scrollToPage])
 
   useEffect(() => {
     return () => {

@@ -2,11 +2,13 @@ import asyncio
 import hashlib
 import json
 import logging
+import sqlite3
 import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -224,11 +226,7 @@ class FakeVectorSink:
 
     @property
     def vectors(self) -> dict[str, list[float]]:
-        return {
-            str(chunk_id): vector
-            for batch in self.batches
-            for chunk_id, vector in batch
-        }
+        return {str(chunk_id): vector for batch in self.batches for chunk_id, vector in batch}
 
     async def __call__(
         self,
@@ -238,10 +236,7 @@ class FakeVectorSink:
         if self._error is not None:
             raise self._error
         self.batches.append(
-            [
-                (chunk.id, vector)
-                for (chunk, _), vector in zip(batch, vectors, strict=True)
-            ]
+            [(chunk.id, vector) for (chunk, _), vector in zip(batch, vectors, strict=True)]
         )
 
 
@@ -263,7 +258,7 @@ def build_worker(
         embeddings or FakeEmbeddingProvider(),
         vision,
     )
-    worker._store_vectors = (vectors if vectors is not None else FakeVectorSink())  # type: ignore[method-assign]
+    cast(Any, worker)._store_vectors = vectors if vectors is not None else FakeVectorSink()
     return worker
 
 
@@ -276,7 +271,6 @@ async def seed_document(
     media_type: str = "application/pdf",
     filename: str = "report.pdf",
 ) -> tuple[Document, ProcessingRun]:
-    """Insert the document and its extract run the way the upload route does."""
     document_id = uuid4()
     digest = hashlib.sha256(content).hexdigest()
     object_key = f"workspaces/{workspace_id}/objects/{digest}/{document_id}"
@@ -356,12 +350,6 @@ async def test_a_completed_run_records_its_progress_and_its_attempt(
     settings: Settings,
     entities: SeededEntities,
 ) -> None:
-    """A finished run says how far it got and where its artifacts landed.
-
-    The progress counters are what the dashboard reads, and the artifact
-    key is attempt-scoped so a superseded attempt can clean up after
-    itself without touching the current one.
-    """
     storage = FakeStorage()
     document, run = await seed_document(db_session_factory, entities.finance.id, storage=storage)
     worker = build_worker(db_session_factory, settings, storage=storage, extractor=FakeExtractor())
@@ -393,13 +381,6 @@ async def test_a_queued_delete_is_claimed_ahead_of_queued_extracts(
     settings: Settings,
     entities: SeededEntities,
 ) -> None:
-    """Deletes jump the queue.
-
-    The delete run is the newest row, so FIFO would hand the claim to the
-    first extract. Cleanup carries no parser work and serves a user
-    request, so it is claimed ahead of the extracts it would otherwise
-    wait behind.
-    """
     storage = FakeStorage()
     first_document, _ = await seed_document(
         db_session_factory, entities.finance.id, storage=storage
@@ -424,8 +405,7 @@ async def test_a_queued_delete_is_claimed_ahead_of_queued_extracts(
 
     async with db_session_factory() as session:
         statuses = {
-            run.job_kind: run.status
-            for run in (await session.scalars(select(ProcessingRun))).all()
+            run.job_kind: run.status for run in (await session.scalars(select(ProcessingRun))).all()
         }
     assert statuses[JOB_DELETE] == RUN_DELETING
     assert statuses[JOB_EXTRACT] == RUN_QUEUED
@@ -532,12 +512,6 @@ async def test_a_lossy_extraction_fails_instead_of_indexing_a_partial_document(
     entities: SeededEntities,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A parse that silently drops most of the text must not be indexed.
-
-    Nothing downstream can distinguish a partially parsed document from a genuinely
-    short one, so without an explicit check a parser regression turns into a quietly
-    incomplete index instead of a failed run.
-    """
     storage = FakeStorage()
     _, run = await seed_document(db_session_factory, entities.finance.id, storage=storage)
     extractor = FakeExtractor(
@@ -571,14 +545,6 @@ async def test_extraction_running_out_of_memory_names_the_limit_to_raise(
     entities: SeededEntities,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A parser that ran out of room must not be reported as a lossy parse.
-
-    The sandbox reports a memory ceiling as a non-zero exit carrying an allocator
-    message, so without the distinction the operator sees "extraction kept only
-    0% of the text" and looks for a parser bug. The message has to name the
-    setting that fixes it, and the run must not spend two more parser runs
-    retrying a deterministic failure.
-    """
     storage = FakeStorage()
     _, run = await seed_document(db_session_factory, entities.finance.id, storage=storage)
     extractor = FakeExtractor(
@@ -615,11 +581,6 @@ async def test_extraction_coverage_is_not_enforced_without_a_text_layer(
     settings: Settings,
     entities: SeededEntities,
 ) -> None:
-    """Image-only PDFs have no text layer to compare against, so they are not judged.
-
-    Rejecting them would mean refusing every scan, which is the opposite of what the
-    guardrail is for.
-    """
     storage = FakeStorage()
     _, run = await seed_document(db_session_factory, entities.finance.id, storage=storage)
     extractor = FakeExtractor(
@@ -667,13 +628,6 @@ async def test_delete_removes_the_document_and_everything_that_cascades(
     settings: Settings,
     entities: SeededEntities,
 ) -> None:
-    """The artifacts order around the row, and the vectors go with it.
-
-    The document row must survive until the worker has removed the
-    artifact folder and the raw object it names; the embedding vectors
-    need no step of their own, because they live on chunk_embeddings and
-    cascade with the row delete.
-    """
     storage = FakeStorage()
     document, extract_run = await seed_document(
         db_session_factory, entities.finance.id, storage=storage
@@ -763,8 +717,6 @@ async def test_a_delete_run_is_never_cancelled_by_its_own_enqueue(
     settings: Settings,
     entities: SeededEntities,
 ) -> None:
-    """Deleting twice must not cancel the queued cleanup, or the vectors
-    would be left behind with nothing coming to remove them."""
     from app.processing.service import enqueue_delete
 
     storage = FakeStorage()
@@ -789,8 +741,6 @@ async def test_a_tombstone_sweep_removes_leaked_artifacts(
     settings: Settings,
     entities: SeededEntities,
 ) -> None:
-    """If a delete run is lost, the periodic sweep still cleans the
-    artifacts for any document marked deleted."""
     storage = FakeStorage()
     document, _ = await seed_document(db_session_factory, entities.finance.id, storage=storage)
     storage.objects[
@@ -826,8 +776,6 @@ async def test_embedding_backfill_requeues_a_run_left_half_indexed(
     settings: Settings,
     entities: SeededEntities,
 ) -> None:
-    """A crash between chunking and embedding leaves a ready run with
-    un-indexed chunks. The sweep finds it and finishes the job."""
     storage = FakeStorage()
     document, run = await seed_document(db_session_factory, entities.finance.id, storage=storage)
     vectors = FakeVectorSink()
@@ -864,13 +812,6 @@ async def test_embedding_backfill_finds_a_run_behind_finished_ones(
     settings: Settings,
     entities: SeededEntities,
 ) -> None:
-    """A hundred finished runs must not hide the one that needs fixing.
-
-    The sweep takes the oldest hundred candidates. Fully indexed runs are
-    excluded in SQL rather than skipped in the loop: otherwise a backlog of
-    finished runs fills the window every interval and whatever sits behind
-    them waits forever.
-    """
     storage = FakeStorage()
     document, run = await seed_document(db_session_factory, entities.finance.id, storage=storage)
     vectors = FakeVectorSink()
@@ -1078,9 +1019,7 @@ async def test_worker_stores_json_rows_and_never_embeds_them(
         "customer": {"name": "A"},
     }
     assert stored.manifest_key is not None
-    manifest = json.loads(
-        storage.objects[("context-documents", stored.manifest_key)]
-    )
+    manifest = json.loads(storage.objects[("context-documents", stored.manifest_key)])
     assert manifest["artifact_type"] == "retriv-json"
     assert manifest["protocol"] == "retriv-json"
     assert manifest["protocol_version"] == 1
@@ -1142,13 +1081,6 @@ async def test_a_reingest_removes_the_superseded_rows(
     settings: Settings,
     entities: SeededEntities,
 ) -> None:
-    """A re-uploaded CSV must not leave the old version's rows queryable.
-
-    Row-level security is scoped by workspace and nothing else, so there is
-    no equivalent of the active-processing-run recheck that keeps superseded
-    document chunks out of retrieval results. Without an explicit delete a
-    count or sum would silently span both versions of the file.
-    """
     storage = FakeStorage()
     document, _ = await seed_document(
         db_session_factory,
@@ -1193,14 +1125,6 @@ async def test_a_retry_of_the_same_run_reuses_row_ids(
     settings: Settings,
     entities: SeededEntities,
 ) -> None:
-    """A retried run replaces its rows with identical ids.
-
-    Ids derive from (run_id, row_number), so re-running the same run is
-    idempotent. That matters for a turn still holding a source list from
-    between the two attempts: the ids it recorded resolve to the same rows
-    afterwards. A *new* run gets a new run_id and therefore new ids, which is
-    why this is scoped to a retry rather than to a re-upload.
-    """
     storage = FakeStorage()
     document, run = await seed_document(
         db_session_factory,
@@ -1250,11 +1174,6 @@ async def test_a_semicolon_csv_ingests_with_its_columns_intact(
     settings: Settings,
     entities: SeededEntities,
 ) -> None:
-    """The worker must sniff the delimiter the same way validation did.
-
-    If the two disagreed, this file would be one column wide here and two
-    columns wide there, and every cell would carry the wrong label.
-    """
     storage = FakeStorage()
     document, run = await seed_document(
         db_session_factory,
@@ -1283,9 +1202,7 @@ async def test_a_semicolon_csv_ingests_with_its_columns_intact(
             .all()
         )
 
-    assert stored.csv_columns == [
-        {"sheet": "", "columns": ["id", "status", "amount"], "rows": 2}
-    ]
+    assert stored.csv_columns == [{"sheet": "", "columns": ["id", "status", "amount"], "rows": 2}]
     assert rows[0].data == {"id": "1", "status": "OPEN", "amount": "10"}
 
 
@@ -1321,7 +1238,6 @@ async def test_deleting_a_csv_document_removes_its_rows(
     settings: Settings,
     entities: SeededEntities,
 ) -> None:
-    """Rows cascade with the document, so no orphan rows outlive a delete."""
     storage = FakeStorage()
     document, _ = await seed_document(
         db_session_factory,
@@ -1382,12 +1298,6 @@ async def test_a_picture_description_is_folded_into_the_chunk_that_held_it(
     settings: Settings,
     entities: SeededEntities,
 ) -> None:
-    """A chart's values are in the pixels, so they have to become words.
-
-    The description lands in the chunk the picture was on, and that chunk is
-    what gets embedded: a description that was indexed somewhere else would
-    answer a different question than the one that was asked.
-    """
     storage = FakeStorage()
     document, run = await seed_document(db_session_factory, entities.finance.id, storage=storage)
     extractor = FakeExtractor(
@@ -1432,12 +1342,6 @@ async def test_a_failing_model_leaves_the_document_unindexed(
     settings: Settings,
     entities: SeededEntities,
 ) -> None:
-    """A document indexed without its figures is a document that looks
-    complete and is not, and nothing downstream can tell the difference.
-
-    So the run is handed back for another attempt rather than finished with
-    the pictures missing.
-    """
     storage = FakeStorage()
     document, run = await seed_document(db_session_factory, entities.finance.id, storage=storage)
     extractor = FakeExtractor(
@@ -1475,11 +1379,6 @@ async def test_a_rejected_model_key_fails_the_run_outright(
     settings: Settings,
     entities: SeededEntities,
 ) -> None:
-    """A key the endpoint refuses is a mistake, not a hiccup.
-
-    Retrying it three times would only delay the report that the
-    deployment is misconfigured.
-    """
     storage = FakeStorage()
     document, run = await seed_document(db_session_factory, entities.finance.id, storage=storage)
     extractor = FakeExtractor(
@@ -1509,9 +1408,6 @@ async def test_the_picture_stage_is_skipped_when_it_is_switched_off(
     settings: Settings,
     entities: SeededEntities,
 ) -> None:
-    """With the stage off, the document is indexed exactly as it was before
-    the stage existed: no picture is described and no model is called.
-    """
     off = settings.model_copy(update={"image_processing_enabled": False})
     storage = FakeStorage()
     document, run = await seed_document(db_session_factory, entities.finance.id, storage=storage)
@@ -1582,12 +1478,6 @@ async def test_zero_max_images_means_no_cap(
     settings: Settings,
     entities: SeededEntities,
 ) -> None:
-    """Zero is how the extractor spells "no cap".
-
-    The worker has to read it the same way. Slicing the list at zero would
-    throw away every picture the extractor collected, and the document would
-    be indexed with ``[Image]`` lines where its figures were.
-    """
     no_cap = settings.model_copy(update={"vlm_max_images_per_document": 0})
     storage = FakeStorage()
     document, run = await seed_document(db_session_factory, entities.finance.id, storage=storage)
@@ -1633,7 +1523,6 @@ async def test_adding_a_workspace_link_queues_no_pipeline_job(
     settings: Settings,
     entities: SeededEntities,
 ) -> None:
-    """Adding a link is the whole operation; no pipeline job is queued."""
     storage = FakeStorage()
     document, _ = await seed_document(db_session_factory, entities.finance.id, storage=storage)
     vectors = FakeVectorSink()
@@ -1660,9 +1549,7 @@ async def test_adding_a_workspace_link_queues_no_pipeline_job(
         ).all()
         links = (
             await session.scalars(
-                select(DocumentWorkspace).where(
-                    DocumentWorkspace.document_id == document.id
-                )
+                select(DocumentWorkspace).where(DocumentWorkspace.document_id == document.id)
             )
         ).all()
     assert [run.job_kind for run in runs] == ["extract"]
@@ -1670,14 +1557,10 @@ async def test_adding_a_workspace_link_queues_no_pipeline_job(
         str(entities.finance.id),
         str(entities.legal.id),
     }, "the new link is in the table retrieval reads live"
-    assert len(vectors.batches) == batches_after_extract, (
-        "a link change re-embeds nothing"
-    )
+    assert len(vectors.batches) == batches_after_extract, "a link change re-embeds nothing"
 
 
 class GatedExtractor:
-    """An extractor whose parse blocks in a worker thread until released."""
-
     def __init__(self) -> None:
         self._gate = threading.Event()
         self._lock = threading.Lock()
@@ -1722,8 +1605,6 @@ class GatedExtractor:
 
 
 class GatedEmbeddings(FakeEmbeddingProvider):
-    """Holds every embed call until the test lets the batches through."""
-
     def __init__(self) -> None:
         super().__init__()
         self.gate = asyncio.Event()
@@ -1734,8 +1615,6 @@ class GatedEmbeddings(FakeEmbeddingProvider):
 
 
 class InstrumentedVision(FakeVisionProvider):
-    """Counts how many describe calls were in the air at once."""
-
     def __init__(self, delay: float = 0.0) -> None:
         super().__init__()
         self._delay = delay
@@ -1753,8 +1632,6 @@ class InstrumentedVision(FakeVisionProvider):
 
 
 class SplitExtractor:
-    """Hands each run its own preloaded extraction, by call order."""
-
     def __init__(self, per_call: dict[int, list[ExtractedImage]]) -> None:
         self._per_call = per_call
         self._lock = threading.Lock()
@@ -1798,8 +1675,8 @@ async def concurrent_session_factory(
     )
 
     @event.listens_for(engine.sync_engine, "connect")
-    def _tune(dbapi_connection: object, _record: object) -> None:
-        cursor = dbapi_connection.cursor()  # type: ignore[attr-defined]
+    def _tune(dbapi_connection: sqlite3.Connection, _record: object) -> None:
+        cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA journal_mode=WAL")
         cursor.execute("PRAGMA busy_timeout=30000")
         cursor.execute("PRAGMA foreign_keys=ON")
@@ -1858,17 +1735,6 @@ async def test_a_second_document_starts_parsing_while_the_first_is_still_indexin
     concurrent_session_factory: async_sessionmaker[AsyncSession],
     settings: Settings,
 ) -> None:
-    """The next document is parsed the moment the current one is done parsing.
-
-    Not when it is done indexing: describing and embedding are network work
-    that must not stand between a finished parse and the next one. Which of
-    the two documents claims the parser first is the claim order's business,
-    not the test's, so the roles are read off the runs instead of assumed.
-
-    The waiting run reaches awaiting_parser, which only happens after its
-    download: the fetch therefore completed while the parser slot was still
-    held by the other document, proving it runs outside the slot.
-    """
     session_factory = concurrent_session_factory
     workspace_id = await seed_workspace(session_factory)
     storage = FakeStorage()
@@ -1945,7 +1811,6 @@ async def test_the_pipeline_cap_leaves_a_third_document_queued(
     concurrent_session_factory: async_sessionmaker[AsyncSession],
     settings: Settings,
 ) -> None:
-    """At most ``processing_max_concurrent_runs`` runs leave the queue."""
     session_factory = concurrent_session_factory
     workspace_id = await seed_workspace(session_factory)
     storage = FakeStorage()
@@ -2000,7 +1865,6 @@ async def test_one_extraction_slot_never_parses_two_documents_at_once(
     concurrent_session_factory: async_sessionmaker[AsyncSession],
     settings: Settings,
 ) -> None:
-    """The parser cap is the RAM cap: one sandbox at a time by default."""
     session_factory = concurrent_session_factory
     workspace_id = await seed_workspace(session_factory)
     storage = FakeStorage()
@@ -2048,7 +1912,6 @@ async def test_two_extraction_slots_parse_in_parallel(
     concurrent_session_factory: async_sessionmaker[AsyncSession],
     settings: Settings,
 ) -> None:
-    """Raising the parser cap really does put two sandboxes to work."""
     session_factory = concurrent_session_factory
     workspace_id = await seed_workspace(session_factory)
     storage = FakeStorage()
@@ -2089,13 +1952,6 @@ async def test_two_extraction_slots_parse_in_parallel(
 
 
 class GatedCsvDecoder:
-    """A stand-in for the worker's CSV decode that blocks mid-parse.
-
-    Mirrors GatedExtractor for the in-process CSV path: while the gate is
-    closed, a second run reaching its own decode is proof that the parser
-    cap did not hold.
-    """
-
     def __init__(self, original: Callable[[Path], str]) -> None:
         self._original = original
         self._lock = threading.Lock()
@@ -2122,13 +1978,6 @@ async def test_a_csv_run_holds_the_parser_slot(
     concurrent_session_factory: async_sessionmaker[AsyncSession],
     settings: Settings,
 ) -> None:
-    """The CSV parse is un-sandboxed but not un-capped.
-
-    A CSV decode keeps the whole file in memory until its rows are
-    committed, so the run must hold a parser slot across all of it:
-    without the slot, two large CSVs would decode at once whatever
-    parser_max_concurrent_extractions says.
-    """
     session_factory = concurrent_session_factory
     workspace_id = await seed_workspace(session_factory)
     storage = FakeStorage()
@@ -2155,7 +2004,7 @@ async def test_a_csv_run_holds_the_parser_slot(
         storage=storage,
     )
     decoder = GatedCsvDecoder(worker._decode_csv)
-    worker._decode_csv = decoder  # type: ignore[method-assign]
+    cast(Any, worker)._decode_csv = decoder
 
     stop_event = asyncio.Event()
     runner = asyncio.create_task(worker.run(stop_event))
@@ -2176,12 +2025,6 @@ async def test_describing_runs_share_one_vlm_budget(
     concurrent_session_factory: async_sessionmaker[AsyncSession],
     settings: Settings,
 ) -> None:
-    """Two runs describing at once never exceed the configured concurrency.
-
-    The budget belongs to the worker, not to a run: with a per-run cap, two
-    describing pipelines would open twice the configured number of
-    connections to the model.
-    """
     session_factory = concurrent_session_factory
     workspace_id = await seed_workspace(session_factory)
     storage = FakeStorage()
@@ -2213,7 +2056,7 @@ async def test_describing_runs_share_one_vlm_budget(
         FakeEmbeddingProvider(),
         vision,
     )
-    worker._store_vectors = FakeVectorSink()  # type: ignore[method-assign]
+    cast(Any, worker)._store_vectors = FakeVectorSink()
 
     stop_event = asyncio.Event()
     runner = asyncio.create_task(worker.run(stop_event))
@@ -2232,7 +2075,6 @@ async def test_stopping_drains_the_runs_in_flight(
     concurrent_session_factory: async_sessionmaker[AsyncSession],
     settings: Settings,
 ) -> None:
-    """A stop finishes the run being processed instead of abandoning it."""
     session_factory = concurrent_session_factory
     workspace_id = await seed_workspace(session_factory)
     storage = FakeStorage()
@@ -2275,12 +2117,6 @@ async def test_extracted_pictures_are_persisted_and_mapped(
     settings: Settings,
     entities: SeededEntities,
 ) -> None:
-    """A picture the vision stage described becomes two stored objects and a row.
-
-    The render as extracted is kept for `full` fetches, the preview bounded to
-    a model's useful edge is what an agent gets by default, and the row names
-    both with the checksum, the page and the words the model said about it.
-    """
     storage = FakeStorage()
     document, _run = await seed_document(db_session_factory, entities.finance.id, storage=storage)
     png = a_rendered_png()
@@ -2343,7 +2179,6 @@ async def test_a_reingest_replaces_the_picture_rows(
     settings: Settings,
     entities: SeededEntities,
 ) -> None:
-    """A re-processed document must not leave the old run's picture rows."""
     storage = FakeStorage()
     document, _run = await seed_document(db_session_factory, entities.finance.id, storage=storage)
     extractor = FakeExtractor(
@@ -2382,9 +2217,9 @@ async def test_a_reingest_replaces_the_picture_rows(
             .all()
         )
 
-    assert rows and all(
-        f"runs/{second.id}/" in row.object_key for row in rows
-    ), "the surviving rows are the second run's attempt-scoped objects"
+    assert rows and all(f"runs/{second.id}/" in row.object_key for row in rows), (
+        "the surviving rows are the second run's attempt-scoped objects"
+    )
 
 
 async def test_a_csv_run_stores_no_picture_rows(
@@ -2392,7 +2227,6 @@ async def test_a_csv_run_stores_no_picture_rows(
     settings: Settings,
     entities: SeededEntities,
 ) -> None:
-    """The CSV path never touches the picture stage."""
     storage = FakeStorage()
     document, _run = await seed_document(
         db_session_factory,
@@ -2407,10 +2241,14 @@ async def test_a_csv_run_stores_no_picture_rows(
 
     async with db_session_factory() as session:
         rows = (
-            await session.execute(
-                select(DocumentImage).where(DocumentImage.document_id == document.id)
+            (
+                await session.execute(
+                    select(DocumentImage).where(DocumentImage.document_id == document.id)
+                )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
 
     assert rows == []
 
@@ -2420,11 +2258,6 @@ async def test_activation_sweeps_superseded_run_artifacts(
     settings: Settings,
     entities: SeededEntities,
 ) -> None:
-    """Reindexing piles up one artifact folder per run; activation reclaims the old one.
-
-    The superseded run's database row stays as history -- only its bucket
-    folder goes, the moment the new run takes the document over.
-    """
     storage = FakeStorage()
     document, first_run = await seed_document(
         db_session_factory, entities.finance.id, storage=storage
@@ -2474,13 +2307,6 @@ async def test_superseded_run_rows_stay_as_history_but_lose_the_active_slot(
     settings: Settings,
     entities: SeededEntities,
 ) -> None:
-    """A reindexed document keeps its old embedding rows, and the active run moves.
-
-    The rows stay as history exactly as the artifacts' do. Serving is a
-    retrieval concern: the vector search joins only the document's active
-    processing run, so superseded rows are excluded by construction -- that
-    guarantee is proven against real Postgres in the integration suite.
-    """
     storage = FakeStorage()
     vectors = FakeVectorSink()
     document, first_run = await seed_document(
@@ -2510,16 +2336,12 @@ async def test_superseded_run_rows_stay_as_history_but_lose_the_active_slot(
         assert stored is not None
         old_rows = (
             await session.scalars(
-                select(ChunkEmbedding).where(
-                    ChunkEmbedding.processing_run_id == first_run.id
-                )
+                select(ChunkEmbedding).where(ChunkEmbedding.processing_run_id == first_run.id)
             )
         ).all()
         new_rows = (
             await session.scalars(
-                select(ChunkEmbedding).where(
-                    ChunkEmbedding.processing_run_id == second.id
-                )
+                select(ChunkEmbedding).where(ChunkEmbedding.processing_run_id == second.id)
             )
         ).all()
     assert stored.active_processing_run_id == second.id
@@ -2532,23 +2354,14 @@ async def test_shutdown_hands_back_a_lease_it_cannot_finish(
     settings: Settings,
     entities: SeededEntities,
 ) -> None:
-    """A restart must not strand a run for the whole lease window.
-
-    The sandbox outlives the container's stop grace, so the worker abandons
-    what is still running and returns it to the queue. Without this the run
-    sits in an active status with a lease no living process holds.
-    """
     storage = FakeStorage()
-    document, run = await seed_document(
-        db_session_factory, entities.finance.id, storage=storage
-    )
+    document, run = await seed_document(db_session_factory, entities.finance.id, storage=storage)
     worker = build_worker(db_session_factory, settings, storage=storage)
 
     claimed = await worker._claim_one()
     assert claimed is not None
     assert claimed.lease_token is not None
 
-    # Hold the lease the way an in-flight run does, then release it.
     worker._held_leases[claimed.id] = claimed.lease_token
     released = await worker.release_held_leases()
 
@@ -2567,16 +2380,12 @@ async def test_shutdown_release_does_not_steal_another_workers_lease(
     settings: Settings,
     entities: SeededEntities,
 ) -> None:
-    """Only the attempt that still owns the row may hand it back."""
     storage = FakeStorage()
-    _document, run = await seed_document(
-        db_session_factory, entities.finance.id, storage=storage
-    )
+    _document, run = await seed_document(db_session_factory, entities.finance.id, storage=storage)
     worker = build_worker(db_session_factory, settings, storage=storage)
     claimed = await worker._claim_one()
     assert claimed is not None
 
-    # A recovery sweep already reassigned the run to a different attempt.
     async with db_session_factory() as session, session.begin():
         stored = await session.get(ProcessingRun, run.id)
         assert stored is not None
@@ -2598,23 +2407,15 @@ async def test_release_uses_a_snapshot_when_the_tasks_clear_their_own_entries(
     settings: Settings,
     entities: SeededEntities,
 ) -> None:
-    """The map is empty by the time cancelled tasks finish unwinding.
-
-    Each task drops its own entry in its ``finally``, so releasing from the
-    live map after the cancels would find nothing -- the run would keep its
-    lease and stay stranded, which is the bug this test pins.
-    """
     storage = FakeStorage()
-    _document, run = await seed_document(
-        db_session_factory, entities.finance.id, storage=storage
-    )
+    _document, run = await seed_document(db_session_factory, entities.finance.id, storage=storage)
     worker = build_worker(db_session_factory, settings, storage=storage)
     claimed = await worker._claim_one()
     assert claimed is not None
     assert claimed.lease_token is not None
 
     abandoned = {claimed.id: claimed.lease_token}
-    worker._held_leases.clear()  # what the cancelled tasks leave behind
+    worker._held_leases.clear()
     released = await worker.release_held_leases(held=abandoned)
 
     assert released == 1
@@ -2631,9 +2432,7 @@ def a_jpeg_photo(width: int = 1600, height: int = 1200) -> bytes:
 
     rng = np.random.default_rng(11)
     pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, width, height), False)
-    pix.samples_mv[:] = rng.integers(
-        0, 256, size=(height, width, 3), dtype=np.uint8
-    ).tobytes()
+    pix.samples_mv[:] = rng.integers(0, 256, size=(height, width, 3), dtype=np.uint8).tobytes()
     return pix.tobytes("jpeg", jpg_quality=85)
 
 
@@ -2650,13 +2449,7 @@ def a_png_chart(width: int = 900, height: int = 600) -> bytes:
 
 
 def test_a_jpeg_preview_stays_jpeg_and_gets_smaller() -> None:
-    """A photograph must not be stored losslessly.
-
-    Re-encoding camera pixels as PNG multiplies the file: every gradient the
-    camera compressed cheaply is then stored exactly. The preview keeps the
-    source format so a photo stays small.
-    """
-    worker = ProcessingWorker.__new__(ProcessingWorker)  # pure method under test
+    worker = ProcessingWorker.__new__(ProcessingWorker)
     source = a_jpeg_photo(2000, 1400)
 
     preview, media_type = worker._preview_png(source, "image/jpeg")
@@ -2667,7 +2460,6 @@ def test_a_jpeg_preview_stays_jpeg_and_gets_smaller() -> None:
 
 
 def test_a_png_preview_stays_lossless() -> None:
-    """Charts and screenshots keep their format: lossy artefacts blur labels."""
     worker = ProcessingWorker.__new__(ProcessingWorker)
     source = a_png_chart()
 
@@ -2678,7 +2470,6 @@ def test_a_png_preview_stays_lossless() -> None:
 
 
 def test_a_wide_picture_is_shrunk_to_the_model_edge() -> None:
-    """The shrink target comes from the header, not from DPI-scaled points."""
     worker = ProcessingWorker.__new__(ProcessingWorker)
     source = a_jpeg_photo(4000, 1000)
 
@@ -2693,7 +2484,6 @@ def test_a_wide_picture_is_shrunk_to_the_model_edge() -> None:
 
 
 def test_an_undecodable_picture_keeps_its_own_bytes() -> None:
-    """A bad file must not fail a run at the artifact stage."""
     worker = ProcessingWorker.__new__(ProcessingWorker)
 
     preview, media_type = worker._preview_png(b"not an image at all", "image/png")
@@ -2707,7 +2497,6 @@ async def test_multi_batch_pipelined_embedding_indexes_all_chunks(
     settings: Settings,
     entities: SeededEntities,
 ) -> None:
-    """Pipelined embedding claims, embeds, and commits every batch in order."""
     storage = FakeStorage()
     document, run = await seed_document(db_session_factory, entities.finance.id, storage=storage)
     texts = [f"Chunk paragraph number {i} with distinct content." for i in range(5)]

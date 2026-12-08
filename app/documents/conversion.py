@@ -96,9 +96,7 @@ def convert_to_pdf(source: Path, *, timeout_seconds: int = CONVERSION_TIMEOUT_SE
             )
         except subprocess.TimeoutExpired as exc:
             shutil.rmtree(output_dir, ignore_errors=True)
-            raise ConversionError(
-                f"The deck did not convert within {timeout_seconds}s"
-            ) from exc
+            raise ConversionError(f"The deck did not convert within {timeout_seconds}s") from exc
 
         produced = output_dir / f"{source.stem}.pdf"
         if completed.returncode != 0 or not produced.is_file() or produced.stat().st_size == 0:

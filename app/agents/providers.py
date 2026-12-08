@@ -1,11 +1,3 @@
-"""The provider presets: base URLs an admin should not have to know.
-
-Each preset is an OpenAI-compatible endpoint whose address, default model
-and key provenance the server owns. The admin picks a preset and supplies
-an API key; only the ``custom`` entry asks for a base URL, and it exists
-so a preset lagging behind a real gateway never blocks anyone.
-"""
-
 from dataclasses import dataclass
 
 
@@ -38,11 +30,9 @@ CUSTOM_PROVIDER = "custom"
 
 
 def session_header_for(provider: str) -> str | None:
-    """The per-conversation header this provider wants, if it names one.
-
-    OpenCode Go rejects requests that do not carry one stable session id
+    """OpenCode Go rejects requests that do not carry one stable session id
     per conversation -- the id is how it routes and keeps its prompt cache
-    warm. Presets without such a rule return None.
+    warm.
     """
     preset = BUILTIN_PROVIDERS.get(provider)
     return preset.session_header if preset is not None else None

@@ -253,13 +253,11 @@ describe('document intelligence and versioning UI', () => {
       />,
     )
 
-    // Metadata subtitle + version badges render in the table
     const table = screen.getByRole('table')
     expect(within(table).getByText('PT Nusantara · HR Leave Policy · FY2024')).toBeInTheDocument()
     expect(within(table).getByRole('button', { name: 'Superseded · v1/2' })).toBeInTheDocument()
     expect(within(table).getByRole('button', { name: 'Latest · v2/2' })).toBeInTheDocument()
 
-    // Pending suggestions banner loads and can be expanded & confirmed
     const banner = await screen.findByRole('region', { name: 'Pending version suggestions' })
     expect(within(banner).getByText('1 potential version match detected')).toBeInTheDocument()
     await user.click(within(banner).getByRole('button', { name: 'Review' }))
@@ -274,7 +272,6 @@ describe('document intelligence and versioning UI', () => {
     })
     expect(onNotice).toHaveBeenCalledWith('Version link confirmed.')
 
-    // Hide superseded filter hides v1 and restores when clicked again
     const hideBtn = screen.getByRole('button', { name: 'Hide superseded (1)' })
     await user.click(hideBtn)
     expect(within(table).queryByText('SOP_Cuti_2024.pdf')).not.toBeInTheDocument()
@@ -282,7 +279,6 @@ describe('document intelligence and versioning UI', () => {
     await user.click(hideBtn)
     expect(within(table).getByText('SOP_Cuti_2024.pdf')).toBeInTheDocument()
 
-    // Search input matches extracted entity/period metadata, not just filename
     const searchInput = screen.getByLabelText('Filter documents by name, entity, type, or period')
     await user.type(searchInput, 'FY2024')
     expect(within(table).getByText('SOP_Cuti_2024.pdf')).toBeInTheDocument()

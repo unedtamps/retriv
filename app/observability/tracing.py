@@ -1,16 +1,3 @@
-"""OpenTelemetry tracing for the API and the worker.
-
-Off by default: with ``tracing_enabled`` unset nothing is configured and
-spans are no-ops. When enabled, spans export over OTLP/HTTP to a Jaeger
-endpoint, and the instrumentors cover FastAPI requests, SQLAlchemy
-queries, httpx clients and boto3 without per-call-site code. The worker
-adds a handful of manual spans around the pipeline stages; see
-``app.processing.worker``.
-
-The extraction sandbox subprocess is deliberately never traced: it has
-no network. Its cost is visible in the worker's ``extract`` span.
-"""
-
 from __future__ import annotations
 
 from typing import Any
@@ -35,12 +22,6 @@ def configure_tracing(
     engine: Any = None,
     span_processor: SpanProcessor | None = None,
 ) -> None:
-    """Install the provider and instrumentors, unless tracing is disabled.
-
-    ``span_processor`` replaces the default OTLP batch processor so tests
-    can hand in an in-memory exporter. The call is idempotent per process
-    and must happen before the first request or run.
-    """
     global _provider
     if not settings.tracing_enabled:
         return
@@ -73,12 +54,10 @@ def configure_tracing(
 
 
 def get_tracer(name: str) -> trace.Tracer:
-    """A tracer under the configured provider; a no-op when disabled."""
     return trace.get_tracer(name)
 
 
 def shutdown_tracing() -> None:
-    """Flush and release the provider so trailing spans are not lost."""
     global _provider
     if _provider is None:
         return

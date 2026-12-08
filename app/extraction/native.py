@@ -1,16 +1,3 @@
-"""The native extractor: markdown in, chunks out, no models in between.
-
-A PDF is read page by page -- its text layer where it has one, its raster
-where it has none -- and a DOCX is walked by its styles. The pages become
-one block stream in reading order, the stream is packed into chunks, and
-the pictures are lifted out for the vision stage. Nothing here loads
-weights: the whole run is CPU-bound parsing, which is why it finishes in
-seconds where a model pipeline took minutes per page.
-
-The stored artifact is the markdown itself with a page map, so what the
-extractor made of the file can be read directly by a person.
-"""
-
 import json
 from pathlib import Path
 
@@ -93,7 +80,6 @@ class NativeMarkdownExtractor:
             raise ExtractionError(f"The document could not be parsed: {exc}") from exc
 
     def _figure_finder(self) -> LayoutFigureFinder | None:
-        """The layout model, when a scanned page's figures would be used."""
         if not (self._picture_images_enabled and self._scan_page_describe):
             return None
         return LayoutFigureFinder(
@@ -154,9 +140,7 @@ class NativeMarkdownExtractor:
                 pre_cropped_scan_figures=pre_cropped_scan_figures,
             )
             used_bytes = sum(len(image.data) for image in images)
-            remaining_images = (
-                max(0, self._max_images - len(images)) if self._max_images else 0
-            )
+            remaining_images = max(0, self._max_images - len(images)) if self._max_images else 0
             remaining_bytes = max(0, self._max_total_image_bytes - used_bytes)
             if not (self._max_images and remaining_images == 0) and remaining_bytes > 0:
                 images.extend(
@@ -174,9 +158,7 @@ class NativeMarkdownExtractor:
                 )
         blocks: list[DocumentBlock] = []
         for page in pages:
-            blocks.extend(
-                parse_markdown_blocks(page.markdown, page.page_no, page.lines)
-            )
+            blocks.extend(parse_markdown_blocks(page.markdown, page.page_no, page.lines))
         image_regions = {
             image.ref: SourceRegion(
                 page_no=image.page_number,

@@ -57,13 +57,11 @@ describe('VisualCard', () => {
     expect(screen.getByText('USD M')).toBeInTheDocument()
     expect(screen.getByRole('img', { name: 'Quarterly Revenue' })).toBeInTheDocument()
 
-    // Toggle series visibility via legend
     const fy24Legend = screen.getByRole('button', { name: 'FY24' })
     expect(fy24Legend).toHaveAttribute('aria-pressed', 'true')
     fireEvent.click(fy24Legend)
     expect(fy24Legend).toHaveAttribute('aria-pressed', 'false')
 
-    // Hovering a bar group shows the floating tooltip and leaving hides it
     const svg = screen.getByRole('img', { name: 'Quarterly Revenue' })
     const firstBar = svg.querySelector('rect.cursor-pointer')
     expect(firstBar).not.toBeNull()
@@ -75,12 +73,10 @@ describe('VisualCard', () => {
     fireEvent.mouseLeave(svg.parentElement!)
     expect(screen.queryByRole('tooltip')).not.toBeInTheDocument()
 
-    // Switch chart -> data table view
     fireEvent.click(screen.getByRole('button', { name: 'Data' }))
     expect(screen.getByRole('table')).toBeInTheDocument()
     expect(screen.getByText('165')).toBeInTheDocument()
 
-    // Click citation chip in footer
     fireEvent.click(screen.getByRole('button', { name: '[1]' }))
     expect(onCitationClick).toHaveBeenCalledWith(1)
   })
@@ -93,11 +89,9 @@ describe('VisualCard', () => {
     expect(screen.getByText('EMEA')).toBeInTheDocument()
     expect(screen.queryByText('APAC')).not.toBeInTheDocument()
 
-    // Clear filter and sort by Revenue ascending
     fireEvent.change(search, { target: { value: '' } })
     fireEvent.click(screen.getByRole('button', { name: 'Revenue' }))
     const rows = screen.getAllByRole('row')
-    // Header + 6 data rows; lowest revenue (MEA = 95) should be first
     expect(rows[1]).toHaveTextContent('MEA')
   })
 
@@ -133,7 +127,6 @@ describe('VisualCard', () => {
     )
     expect(screen.getByRole('img', { name: 'Quarterly Revenue' })).toBeInTheDocument()
 
-    // Clicking [1] in prose opens the source directly without expanding footer
     const proseMarker = await screen.findByRole('link', { name: '[1]' })
     fireEvent.click(proseMarker)
     expect(onOpenSource).toHaveBeenCalledWith({
@@ -143,13 +136,11 @@ describe('VisualCard', () => {
       page: 7,
       ordinal: 4,
     })
-    // Sources are visible by default so cited filenames are immediately scannable
     expect(screen.getByRole('button', { name: /1 source/ })).toHaveAttribute(
       'aria-expanded',
       'true',
     )
 
-    // Clicking [1] in the visual card footer also opens the source directly
     onOpenSource.mockClear()
     fireEvent.click(screen.getByRole('button', { name: '[1]' }))
     expect(onOpenSource).toHaveBeenCalledWith({

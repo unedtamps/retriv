@@ -228,7 +228,6 @@ export function AppShell({
         Skip to content
       </a>
 
-      {/* Mobile backdrop */}
       {!isDesktop && navigationOpen ? (
         <button
           type="button"
@@ -238,7 +237,6 @@ export function AppShell({
         />
       ) : null}
 
-      {/* Unified collapsible left sidebar (desktop) / slide-out drawer (mobile) */}
       {!isDesktop || desktopSidebarOpen ? (
         <aside
           id="primary-navigation"
@@ -288,13 +286,11 @@ export function AppShell({
         </aside>
       ) : null}
 
-      {/* Main work column */}
       <div
         className={`min-h-svh transition-[padding] duration-200 ${
           sidebarVisibleOnDesktop ? 'lg:pl-64' : ''
         }`}
       >
-        {/* Quiet top bar */}
         <header
           className={`sticky top-0 z-20 flex h-[3.25rem] items-center gap-2.5 bg-paper/90 px-4 backdrop-blur-sm lg:px-5 ${
             isChatView ? '' : 'border-b border-line'
@@ -477,7 +473,6 @@ function SidebarNavigation({
 
   return (
     <>
-      {/* Sidebar header (Brand + Collapse/Close) */}
       <div className="flex h-[3.25rem] shrink-0 items-center justify-between px-3.5">
         <BrandLockup />
         {isDesktop ? (
@@ -504,7 +499,6 @@ function SidebarNavigation({
       </div>
 
       <nav className="min-h-0 flex-1 overflow-y-auto px-2.5 py-2" aria-label="Main navigation">
-        {/* Global cross-workspace chat section */}
         {!adminMode && hasMembership ? (
           <div className="space-y-0.5 pb-3">
             {isDesktop && conversation !== undefined ? (
@@ -537,7 +531,6 @@ function SidebarNavigation({
           </div>
         ) : null}
 
-        {/* Workspace-scoped section anchored by ghost Workspace Switcher */}
         {adminMode ? null : (
           <div className={hasMembership ? 'border-t border-line pt-3' : undefined}>
             <p className="px-2.5 text-xs font-medium text-ink-faint">Workspace</p>
@@ -673,7 +666,6 @@ function SidebarNavigation({
           </ul>
         </div>
 
-        {/* Integrated desktop chat history (eliminates inner double-sidebar) */}
         {isDesktop && !adminMode && hasMembership && conversation !== undefined ? (
           <div className="mt-4 border-t border-line pt-3">
             <p className="px-2.5 text-xs font-medium text-ink-faint">Your chats</p>
@@ -745,7 +737,6 @@ function SidebarNavigation({
         ) : null}
       </nav>
 
-      {/* Account, theme, and sign-out footer */}
       <div className="border-t border-line p-2.5">
         <div className="flex items-center gap-2.5 rounded-lg px-1.5 py-1">
           <Avatar name={user.username} seed={user.id} size="sm" />

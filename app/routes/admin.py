@@ -153,6 +153,26 @@ async def reset_user_password(
     return AdminPasswordResponse(user_id=user.id, initial_password=initial_password)
 
 
+async def _lock_owned_workspaces(session: AsyncSession, user_id: UUID) -> list[UUID]:
+    workspace_ids = list(
+        await session.scalars(
+            select(WorkspaceMembership.workspace_id).where(
+                WorkspaceMembership.user_id == user_id,
+                WorkspaceMembership.role == "owner",
+            )
+        )
+    )
+    if not workspace_ids:
+        return []
+    await session.execute(
+        select(Workspace)
+        .where(Workspace.id.in_(workspace_ids))
+        .order_by(Workspace.id)
+        .with_for_update()
+    )
+    return workspace_ids
+
+
 @router.delete("/users/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_user(
     user_id: UUID,
@@ -165,26 +185,8 @@ async def delete_user(
     if user is None:
         raise user_not_found_error()
 
-    # Deleting a user removes their memberships by cascade. A workspace whose
-    # only owner is this user would be left with nobody who can manage it, so
-    # the same last-owner rule the member-removal routes enforce applies here.
-    # Lock the workspaces in id order before counting, matching the lock order
-    # of the other membership routes.
-    owner_workspace_ids = list(
-        await session.scalars(
-            select(WorkspaceMembership.workspace_id).where(
-                WorkspaceMembership.user_id == user_id,
-                WorkspaceMembership.role == "owner",
-            )
-        )
-    )
+    owner_workspace_ids = await _lock_owned_workspaces(session, user_id)
     if owner_workspace_ids:
-        await session.execute(
-            select(Workspace)
-            .where(Workspace.id.in_(owner_workspace_ids))
-            .order_by(Workspace.id)
-            .with_for_update()
-        )
         owner_memberships = (
             await session.scalars(
                 select(WorkspaceMembership).where(
@@ -241,9 +243,9 @@ async def list_admin_workspaces(
     ).all()
     workspace_ids = [workspace.id for workspace, _ in workspaces]
     empty_membership_rows: list[tuple[WorkspaceMembership, User]] = []
-    membership_rows: Result[tuple[WorkspaceMembership, User]] | list[
-        tuple[WorkspaceMembership, User]
-    ] = (
+    membership_rows: (
+        Result[tuple[WorkspaceMembership, User]] | list[tuple[WorkspaceMembership, User]]
+    ) = (
         await session.execute(
             select(WorkspaceMembership, User)
             .join(User, User.id == WorkspaceMembership.user_id)
@@ -507,7 +509,6 @@ def member_not_found_error() -> AppError:
 
 
 def _provider_choices() -> list[AgentProviderInfo]:
-    """The provider options an admin picks from, custom first."""
     return [
         AgentProviderInfo(
             key="custom",
@@ -535,9 +536,7 @@ async def get_agent_model(
     """The harness's configured chat model, with the key shown only masked."""
     row = await session.get(AgentModelSetting, 1)
     if row is None:
-        return AgentModelSettingsResponse(
-            configured=False, available_providers=_provider_choices()
-        )
+        return AgentModelSettingsResponse(configured=False, available_providers=_provider_choices())
     return AgentModelSettingsResponse(
         configured=True,
         provider=row.provider,
@@ -559,13 +558,7 @@ async def set_agent_model(
     admin: PlatformAdmin,
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> AgentModelSettingsResponse:
-    """Save the harness's chat model, then test it and record the outcome.
-
-    The settings are kept even when the connection test fails: the endpoint
-    may be temporarily down, and refusing to save would leave the previous
-    configuration standing with no record of the attempt. The response
-    carries the test result so the admin sees a broken endpoint immediately.
-    """
+    """Save the harness's chat model, then test it and record the outcome."""
     api_key = payload.api_key
     if api_key is None:
         existing = await session.get(AgentModelSetting, 1)
@@ -639,12 +632,7 @@ async def test_agent_model(
     _admin: PlatformAdmin,
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> AgentModelTestResult:
-    """Try a candidate configuration without saving anything.
-
-    ``api_key`` may be omitted to test the endpoint and model against the
-    key already stored, which is how an admin checks an edit before committing
-    to it.
-    """
+    """Try a candidate configuration without saving anything."""
     api_key = payload.api_key
     if api_key is None:
         existing = await session.get(AgentModelSetting, 1)
@@ -705,16 +693,11 @@ def _retrieval_response(
 
 
 async def _test_laya(settings: Settings, model: str) -> RetrievalTestResult:
-    """One real decision request, so the admin sees the same path retrieval uses."""
     started = time.perf_counter()
     try:
         async with httpx.AsyncClient(
             base_url=f"{settings.embedding_base_url.rstrip('/')}/",
-            headers={
-                "Authorization": (
-                    f"Bearer {settings.embedding_api_key.get_secret_value()}"
-                )
-            },
+            headers={"Authorization": (f"Bearer {settings.embedding_api_key.get_secret_value()}")},
             timeout=5,
         ) as client:
             response = await client.post(
@@ -760,7 +743,6 @@ async def _test_laya(settings: Settings, model: str) -> RetrievalTestResult:
 
 
 async def _test_bge(settings: Settings, model: str) -> RetrievalTestResult:
-    """One real rerank request, so the admin sees the llama.cpp path."""
     started = time.perf_counter()
     try:
         async with httpx.AsyncClient(

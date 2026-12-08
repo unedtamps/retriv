@@ -322,9 +322,7 @@ async def test_admin_can_delete_user_and_memberships_repoint(
         json={"username": "erin", "role": "user"},
     )
     erin_headers = await login_headers(client, "admin", "admin-correct-password")
-    erin_listing = await client.get(
-        "/v1/admin/users?search=erin", headers=erin_headers
-    )
+    erin_listing = await client.get("/v1/admin/users?search=erin", headers=erin_headers)
     erin_id = erin_listing.json()["items"][0]["id"]
 
     workspace = await client.post(
@@ -347,15 +345,10 @@ async def test_admin_can_delete_user_and_memberships_repoint(
     )
     assert granted.status_code == 200
 
-    # Dave is the only owner. Deleting him would leave the workspace with no
-    # one who can manage it, so the delete is refused until another owner is
-    # assigned.
     refused = await client.delete(f"/v1/admin/users/{dave_id}", headers=admin_headers)
     assert refused.status_code == 409
     assert refused.json()["code"] == "last_owner_required"
 
-    # Only a platform admin can assign an owner; a workspace owner can add
-    # editors and viewers but not a peer owner.
     promoted = await client.put(
         f"/v1/admin/workspaces/{workspace_id}/members/{erin_id}",
         headers=admin_headers,

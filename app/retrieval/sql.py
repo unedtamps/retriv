@@ -63,13 +63,6 @@ CATALOGUE_PAGE = 100
 
 
 def _render_cell(value: object) -> str:
-    """Render a cell as text without losing structured JSON values.
-
-    CSV and workbook cells are strings. A retriv-json cell may be an object or
-    an array, and Python's default repr is neither valid JSON nor pleasant to
-    read in a citation.
-    """
-
     if value is None:
         return ""
     if isinstance(value, (dict, list)):
@@ -78,7 +71,6 @@ def _render_cell(value: object) -> str:
 
 
 def escape_like(value: str) -> str:
-    """Escape LIKE wildcards in a user-provided search term."""
     for character in ("\\", "%", "_"):
         value = value.replace(character, "\\" + character)
     return value
@@ -123,8 +115,6 @@ class RowQueryError(Exception):
 
 @dataclass(frozen=True)
 class RowResult:
-    """One row back from SQL, in the shape the citation path already uses."""
-
     chunk_id: UUID
     workspace_id: UUID
     document_id: UUID
@@ -135,13 +125,6 @@ class RowResult:
     sheet: str = ""
 
     def as_source(self, filename: str | None) -> "ContextSource":
-        """Render this row as evidence.
-
-        The text is built here rather than stored, because a row's cells are
-        the only copy and duplicating them per row would cost 100k copies of
-        a header. Column names come from the run, which is why they are on
-        the result: a row alone cannot say what its keys mean.
-        """
         from app.retrieval.schemas import ContextSource
 
         rendered = " | ".join(
@@ -164,12 +147,6 @@ class RowResult:
 
 @dataclass(frozen=True)
 class CatalogueEntry:
-    """One queryable table the model is allowed to see and query.
-
-    A workbook contributes one entry per sheet; the sheet name is what a
-    query has to filter on when there is more than one.
-    """
-
     document_id: UUID
     workspace_id: UUID
     processing_run_id: UUID
@@ -191,8 +168,6 @@ class Catalogue:
 
 @dataclass(frozen=True)
 class RowQueryResult:
-    """What one statement produced, split by whether it can be cited."""
-
     sources: list[RowResult]
     values: list[dict[str, Any]]
     columns: list[str]
@@ -202,18 +177,6 @@ class RowQueryResult:
 
 
 def _require_one_document(result: RowQueryResult) -> None:
-    """Refuse a result whose rows came from more than one file or sheet.
-
-    This lives here rather than in each caller so that no tool can forget it.
-    Row-level security narrows a statement to a workspace, not to a file or
-    a sheet, and a result spanning two is a number computed over data the
-    question never asked about -- reported with a confidence no part of it
-    deserves.
-
-    The statement's own text is not enough: a ``document_id`` or a ``sheet``
-    that appears without narrowing the read passes any presence test. The
-    rows are the only honest witness, so they are the thing checked.
-    """
     sources = {(source.document_id, source.sheet) for source in result.sources}
     if len(sources) <= 1:
         return
@@ -227,16 +190,7 @@ def _require_one_document(result: RowQueryResult) -> None:
     )
 
 
-def catalogue_entries(
-    csv_columns: object, total_rows: int
-) -> list[tuple[str, list[str], int]]:
-    """Per-sheet ``(name, columns, rows)`` from a run's catalogue column.
-
-    Runs written before workbooks existed carry a plain list of column
-    names for the document's single table; those become one unnamed entry
-    whose row count is the run's total. The shape is data, not schema, so
-    both forms stay readable for as long as old rows exist.
-    """
+def catalogue_entries(csv_columns: object, total_rows: int) -> list[tuple[str, list[str], int]]:
     if not isinstance(csv_columns, list) or not csv_columns:
         return [("", [], total_rows)]
     entries: list[tuple[str, list[str], int]] = []
@@ -254,8 +208,6 @@ def catalogue_entries(
 
 
 class CatalogueReader:
-    """Lists queryable row files using the application session."""
-
     def __init__(self, session_factory: Any) -> None:
         self._session_factory = session_factory
 
@@ -320,11 +272,6 @@ class CatalogueReader:
     async def filenames(
         self, *, workspace_ids: tuple[UUID, ...], document_ids: set[UUID]
     ) -> dict[UUID, str]:
-        """Name the documents a row query returned, by primary-key lookup.
-
-        The citation needs one name per returned row, so this fetches only the
-        ids the query produced rather than the whole catalogue.
-        """
         from sqlalchemy import select as sa_select
 
         from app.db.models import Document, DocumentWorkspace
@@ -353,8 +300,6 @@ class CatalogueReader:
 
 
 class RowQuery:
-    """Runs one statement against the rows, inside a scope the caller sets."""
-
     def __init__(
         self,
         engine: AsyncEngine,
@@ -397,15 +342,6 @@ class RowQuery:
             )
 
     async def run(self, sql: str, *, workspace_ids: tuple[UUID, ...]) -> RowQueryResult:
-        """Run one statement, separating citable rows from computed values.
-
-        Two different kinds of result come back and they must not be conflated.
-        A row of a CSV carries the columns that make it citable, so it becomes
-        evidence. An aggregate carries a count or a total and nothing to point
-        at, so it cannot be cited -- but it is very often the entire answer,
-        and returning only the column names for it made the tool report "no
-        rows matched" to a question whose answer it had just computed.
-        """
         self._validate(sql)
         if not workspace_ids:
             raise RowQueryError("No workspace scope was provided")
@@ -444,12 +380,6 @@ class RowQuery:
         keys: tuple[str, ...],
         workspace_ids: tuple[UUID, ...],
     ) -> dict[UUID, UUID]:
-        """Pick the workspace link a returned row should cite.
-
-        ``document_rows.origin_workspace_id`` is the document's origin. A shared
-        document may be visible through a different workspace, so the link
-        table is the authority for the label the caller sees.
-        """
         if "document_id" not in keys:
             return {}
         document_ids = {

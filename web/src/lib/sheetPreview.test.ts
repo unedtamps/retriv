@@ -42,8 +42,6 @@ describe('sheet preview', () => {
       'csv',
     )
     expect(preview.markup).toContain('Smith, John')
-    // A newline inside a cell is emitted as the markup that draws one, so the
-    // two halves stay in the same cell rather than becoming separate rows.
     expect(preview.markup).toContain('two<br/>lines')
   })
 

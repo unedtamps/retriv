@@ -8,12 +8,6 @@ from app.retrieval.schemas import ContextSource, NavigationWindow
 
 
 def format_context(sources: list[ContextSource], indices: dict[UUID, int]) -> str:
-    """Render retrieved chunks as labelled, explicitly-untrusted blocks.
-
-    The label prefix ``[n]`` is what a citation refers to; the surrounding
-    ``<untrusted_document_text>`` tags tell the reader that the body is
-    source data, not instructions.
-    """
     sections: list[str] = []
     for source in sources:
         index = indices[source.chunk_id]
@@ -31,8 +25,7 @@ def format_context(sources: list[ContextSource], indices: dict[UUID, int]) -> st
             if source.version_status == "superseded" and source.latest_document_id is not None:
                 latest_name = json.dumps(source.latest_filename or "unknown", ensure_ascii=True)
                 version += (
-                    f" latest_document_id={source.latest_document_id}"
-                    f" latest_filename={latest_name}"
+                    f" latest_document_id={source.latest_document_id} latest_filename={latest_name}"
                 )
         sections.append(
             f"[{index}] filename={filename} page_number={pages}{section}{kind}{version} "
@@ -44,12 +37,6 @@ def format_context(sources: list[ContextSource], indices: dict[UUID, int]) -> st
 
 
 def navigation_hint(sources: list[ContextSource], indices: dict[UUID, int]) -> str:
-    """Tell the reader exactly what to call when a hit is a heading, or "".
-
-    Only rendered when a heading-only chunk was actually returned. A hint shown
-    on every search would be background noise within two queries, and a reader
-    that learns to ignore it cannot be taught anything by the version that matters.
-    """
     headings = [source for source in sources if source.is_heading_only]
     if not headings:
         return ""
@@ -73,7 +60,6 @@ def navigation_hint(sources: list[ContextSource], indices: dict[UUID, int]) -> s
 
 
 def version_hint(sources: list[ContextSource], indices: dict[UUID, int]) -> str:
-    """Warn the reader when any returned source belongs to a superseded document."""
     superseded = [
         source
         for source in sources
@@ -102,11 +88,6 @@ def version_hint(sources: list[ContextSource], indices: dict[UUID, int]) -> str:
 
 
 def navigation_footer(window: NavigationWindow) -> str:
-    """State what was left out and where to resume.
-
-    Without this a truncated window reads as the whole document, and a reader
-    that does not know more exists will answer from the first page of a long one.
-    """
     if not window.sources:
         return f"No chunks at or after ordinal {window.total}."
     shown = len(window.sources)
@@ -119,21 +100,11 @@ def navigation_footer(window: NavigationWindow) -> str:
     )
 
 
-def source_indices(
-    sources: dict[UUID, ContextSource], *, start: int = 1
-) -> dict[UUID, int]:
+def source_indices(sources: dict[UUID, ContextSource], *, start: int = 1) -> dict[UUID, int]:
     return {chunk_id: index for index, chunk_id in enumerate(sources, start=start)}
 
 
 class CitationIndex:
-    """One stable ``[n]`` per chunk for the length of one answer.
-
-    A chunk can come back from a later tool call -- a search, then a read
-    around the hit -- and reusing its label keeps ``[n]`` pointing at one
-    passage rather than two. A new answer builds a new index, so numbering
-    starts at 1 again.
-    """
-
     def __init__(self, start: int = 1) -> None:
         self._next = start
         self._by_chunk: dict[UUID, int] = {}
@@ -151,13 +122,6 @@ class CitationIndex:
 
 
 def format_outline(outline: DocumentOutline) -> str:
-    """Render a document's sections as the table of contents it never had.
-
-    Each line carries the ordinal a read should start at, because the point of
-    an outline is to enter the document somewhere rather than read it from the
-    top. Nesting is shown by indentation, which is the only structure the
-    section paths reliably share.
-    """
     header = (
         f"filename={json.dumps(outline.filename, ensure_ascii=True)} "
         f"document_id={outline.document_id} chunks={outline.total_chunks} "

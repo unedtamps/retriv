@@ -184,7 +184,6 @@ export function Dashboard({
         })
         .catch((caught: unknown) => {
           if (isUnauthorized(caught)) onUnauthorized()
-          // A chunk from an older run has no regions; the page still opens.
         })
     }
     const loaded = documents.data?.items.find(

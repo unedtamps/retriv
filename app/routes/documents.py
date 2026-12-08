@@ -126,14 +126,7 @@ async def ingest_json_data(
     scanner: ScannerDependency,
     filename: Annotated[str, Query(min_length=1, max_length=255)] = "data.json",
 ) -> DocumentResponse:
-    """Ingest a ``retriv-json`` v1 payload sent as the request body.
-
-    The endpoint is a thin wrapper around the file path: the body is validated,
-    staged as a ``.json`` document, scanned, stored, and enqueued exactly like
-    an uploaded file. That keeps deduplication, reindexing, download links and
-    the worker in one place.
-    """
-
+    """Ingest a ``retriv-json`` v1 payload sent as the request body."""
     content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     if content_type != JSON_MEDIA_TYPE:
         raise AppError(
@@ -186,6 +179,7 @@ async def ingest_json_data(
 
     staged = None
     try:
+
         async def body_chunks() -> AsyncIterator[bytes]:
             yield body
 
@@ -312,17 +306,11 @@ async def get_chunk_regions(
     ordinal: int,
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> ChunkRegionsResponse:
-    """The source regions a chunk was extracted from.
-
-    The chat citation already carries the document and chunk ordinal. This
-    route keeps the viewer independent of retrieval's row shape: it can ask for
-    the regions only when a PDF is actually opened.
-    """
+    """The source regions a chunk was extracted from."""
     provenance = await session.scalar(
         select(DocumentChunk.provenance).where(
             DocumentChunk.document_id == document.document.id,
-            DocumentChunk.processing_run_id
-            == document.document.active_processing_run_id,
+            DocumentChunk.processing_run_id == document.document.active_processing_run_id,
             DocumentChunk.ordinal == ordinal,
         )
     )
@@ -380,18 +368,12 @@ async def get_document_text_layer(
     document: DocumentContext,
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> DocumentTextLayerResponse:
-    """OCR lines for scanned pages, reconstructed from chunk provenance.
-
-    Born-digital pages already have PDF.js's own text layer; this route is
-    only the fallback for pages whose words came from OCR. Bounding boxes are
-    normalized so the viewer can place the text over the page it belongs to.
-    """
+    """OCR lines for scanned pages, reconstructed from chunk provenance."""
     provenances = (
         await session.scalars(
             select(DocumentChunk.provenance).where(
                 DocumentChunk.document_id == document.document.id,
-                DocumentChunk.processing_run_id
-                == document.document.active_processing_run_id,
+                DocumentChunk.processing_run_id == document.document.active_processing_run_id,
             )
         )
     ).all()
@@ -441,13 +423,7 @@ async def download_document(
     storage: StorageDependency,
     disposition: Annotated[Literal["inline", "attachment"], Query()] = "attachment",
 ) -> StreamingResponse:
-    """Stream the original file, either as a download or for inline viewing.
-
-    ``inline`` is what the dashboard's preview needs: the browser renders the
-    PDF instead of saving it. It also earns a short private cache and an
-    ``ETag`` -- the bytes under a given sha256 never change, so a revalidation
-    costs a 304 rather than another full stream out of the object store.
-    """
+    """Stream the original file, either as a download or for inline viewing."""
     if document.deleted_at is not None:
         raise AppError(
             status_code=409,
@@ -492,11 +468,7 @@ async def delete_document(
     storage: StorageDependency,
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> Response:
-    """Accept a delete and let the worker finish it.
-
-    The permission check happened in the dependency; this only queues the
-    work and removes the raw object.
-    """
+    """Accept a delete and let the worker finish it."""
     await accept_document_delete(
         session=session,
         storage=storage,
@@ -517,14 +489,7 @@ async def reindex_document(
     session: Annotated[AsyncSession, Depends(get_session)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> DocumentResponse:
-    """Re-run extraction with the current pipeline, on the owner's order.
-
-    The raw file never moves: the worker fetches it again, re-extracts,
-    re-describes the pictures and re-embeds, and the new run supersedes the
-    old one in place. This is how a document gains whatever the pipeline
-    has learned since it was first uploaded -- its images, its tables, its
-    reading order.
-    """
+    """Re-run extraction with the current pipeline, on the owner's order."""
     run = await accept_document_reindex(
         session=session,
         document_id=document.document.id,

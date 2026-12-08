@@ -36,7 +36,6 @@ function evictUntilWithinBudget(protectedKey?: string): void {
 export function cachedDocument(document: DocumentUpload): DocumentFile | null {
   const entry = entries.get(document.sha256)
   if (entry === undefined) return null
-  // Touch: re-insert so the most recently used entry is last in insertion order.
   entries.delete(document.sha256)
   entries.set(document.sha256, entry)
   return { url: entry.url, blob: entry.blob }

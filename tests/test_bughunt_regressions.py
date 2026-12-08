@@ -1,10 +1,8 @@
-"""Regression tests for bugs identified in the multi-agent OpenDesign bug hunt."""
-
 from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
 import httpx
@@ -40,11 +38,13 @@ from app.extraction.tables import is_separator_row, markdown_table_cells
 from app.extraction.xlsx_charts import ChartData, ChartSeries, render_chart
 from app.mcp.runtime import McpRuntime
 from app.processing.worker import ProcessingWorker
+from app.retrieval.context import ContextRetriever
 from app.retrieval.navigation import DocumentNavigator
-from app.retrieval.sql import RowQuery, RowQueryError
+from app.retrieval.sql import CatalogueReader, RowQuery, RowQueryError
 from app.visuals.renderer import _format_cell, _nice_ticks
 from app.visuals.spec import VisualSpec
 from tests.conftest import InMemoryObjectStorage, SeededEntities
+from tests.test_worker import FakeEmbeddingProvider, FakeExtractor
 
 
 async def _login(client: httpx.AsyncClient, username: str, password: str) -> dict[str, str]:
@@ -54,6 +54,23 @@ async def _login(client: httpx.AsyncClient, username: str, password: str) -> dic
     )
     assert response.status_code == 200, response.text
     return {"Authorization": f"Bearer {response.json()['access_token']}"}
+
+
+def _runtime(
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+    object_storage: InMemoryObjectStorage,
+) -> McpRuntime:
+    return McpRuntime(
+        settings=settings,
+        session_factory=session_factory,
+        retriever=cast(ContextRetriever, None),
+        navigator=cast(DocumentNavigator, None),
+        row_query=None,
+        catalogue_reader=cast(CatalogueReader, None),
+        storage=object_storage,
+        artifact_storage=object_storage,
+    )
 
 
 async def test_admin_test_endpoints_require_platform_admin(
@@ -77,20 +94,14 @@ async def test_admin_test_endpoints_require_platform_admin(
         "rerank_timeout_ms": 5000,
     }
 
-    # Unauthenticated calls must be rejected with 401.
     r1 = await client.post("/v1/admin/agent-model/test", json=model_payload)
     assert r1.status_code == 401
     r2 = await client.post("/v1/admin/retrieval/test", json=retrieval_payload)
     assert r2.status_code == 401
 
-    # Regular (non-admin) authenticated user must be rejected with 403.
-    r3 = await client.post(
-        "/v1/admin/agent-model/test", headers=auth_headers, json=model_payload
-    )
+    r3 = await client.post("/v1/admin/agent-model/test", headers=auth_headers, json=model_payload)
     assert r3.status_code == 403
-    r4 = await client.post(
-        "/v1/admin/retrieval/test", headers=auth_headers, json=retrieval_payload
-    )
+    r4 = await client.post("/v1/admin/retrieval/test", headers=auth_headers, json=retrieval_payload)
     assert r4.status_code == 403
 
 
@@ -110,7 +121,6 @@ async def test_password_reset_revokes_active_api_keys(
     assert created.status_code == 201, created.text
     raw_key = created.json()["key"]
 
-    # Confirm the API key authenticates before password reset.
     async with db_session_factory() as db:
         before = await authenticate_api_key(db, raw_key)
         assert before is not None
@@ -123,7 +133,6 @@ async def test_password_reset_revokes_active_api_keys(
     )
     assert reset.status_code == 200, reset.text
 
-    # API key must now be revoked and refused.
     async with db_session_factory() as db:
         assert await authenticate_api_key(db, raw_key) is None
         keys = list(
@@ -141,18 +150,7 @@ async def test_non_ascii_agent_session_id_is_rejected_with_422(
     db_session_factory: async_sessionmaker[AsyncSession],
     object_storage: InMemoryObjectStorage,
 ) -> None:
-    app.state.mcp.set(
-        McpRuntime(
-            settings=settings,
-            session_factory=db_session_factory,
-            retriever=None,  # type: ignore[arg-type]
-            navigator=None,  # type: ignore[arg-type]
-            row_query=None,
-            catalogue_reader=None,  # type: ignore[arg-type]
-            storage=object_storage,
-            artifact_storage=object_storage,
-        )
-    )
+    app.state.mcp.set(_runtime(settings, db_session_factory, object_storage))
     response = await client.post(
         "/v1/agent/chat",
         headers=auth_headers,
@@ -186,16 +184,7 @@ async def test_runner_provider_build_failure_finalizes_run_and_clears_active_run
         raise UnicodeEncodeError("ascii", "k", 0, 1, "non-ascii header")
 
     manager = AgentRunManager(db_session_factory, provider_factory=exploding_factory)
-    runtime = McpRuntime(
-        settings=settings,
-        session_factory=db_session_factory,
-        retriever=None,  # type: ignore[arg-type]
-        navigator=None,  # type: ignore[arg-type]
-        row_query=None,
-        catalogue_reader=None,  # type: ignore[arg-type]
-        storage=object_storage,
-        artifact_storage=object_storage,
-    )
+    runtime = _runtime(settings, db_session_factory, object_storage)
     config = AgentModelConfig(
         provider="custom",
         base_url="https://models.example/v1",
@@ -302,16 +291,7 @@ async def test_runner_does_not_carry_stale_resume_context_after_completed_run(
             )
 
     manager = CapturingManager(db_session_factory)
-    runtime = McpRuntime(
-        settings=settings,
-        session_factory=db_session_factory,
-        retriever=None,  # type: ignore[arg-type]
-        navigator=None,  # type: ignore[arg-type]
-        row_query=None,
-        catalogue_reader=None,  # type: ignore[arg-type]
-        storage=object_storage,
-        artifact_storage=object_storage,
-    )
+    runtime = _runtime(settings, db_session_factory, object_storage)
     config = AgentModelConfig(
         provider="custom",
         base_url="https://models.example/v1",
@@ -356,7 +336,6 @@ def test_grounding_failure_visual_citations_and_dangling_empty_served() -> None:
             page_numbers=[1],
         )
     ]
-    # Chart-only answer grounded via visual citation should pass.
     assert (
         _grounding_failure(
             "See the chart above.",
@@ -367,7 +346,6 @@ def test_grounding_failure_visual_citations_and_dangling_empty_served() -> None:
         )
         is None
     )
-    # Dangling inline citation when no sources were served must be refused.
     assert (
         _grounding_failure(
             "There are 12 documents [5].",
@@ -389,7 +367,6 @@ def test_visuals_reject_extreme_floats_and_format_percent() -> None:
                 "series": [{"name": "S1", "values": [1e308, -1e308]}],
             }
         )
-    # _nice_ticks must never raise OverflowError even if called directly.
     lo, hi, ticks = _nice_ticks(-1e308, 1e308)
     assert len(ticks) >= 2
     assert lo <= hi
@@ -456,15 +433,13 @@ def test_row_query_blocks_quoted_table_allowlist_bypass_and_duplicate_columns() 
         'select * from "public"."workspaces"',
         'select * from /* comment */ "pg_authid"',
         'select * from only "workspaces"',
-        "select * from document_rows join \"users\" on true",
+        'select * from document_rows join "users" on true',
     ):
         with pytest.raises(RowQueryError):
             rq._validate(bad_sql)
 
-    # Quoted allowlisted table remains valid.
     rq._validate('select * from "public"."document_rows"')
 
-    # Duplicate required columns across a join must be rejected.
     doc_id = uuid4()
     row_id = uuid4()
     ws_id = uuid4()
@@ -522,9 +497,9 @@ async def test_reconcile_deleted_artifacts_removes_zombie_tombstoned_document(
     worker = ProcessingWorker(
         session_factory=db_session_factory,
         storage=object_storage,
-        extractor=None,  # type: ignore[arg-type]
+        extractor=FakeExtractor(),
         settings=settings,
-        embedding_provider=None,  # type: ignore[arg-type]
+        embedding_provider=FakeEmbeddingProvider(),
     )
     worker._next_artifact_reconciliation = datetime.now(UTC)
     await worker._reconcile_deleted_artifacts()
@@ -607,9 +582,7 @@ async def test_sandbox_extract_async_kills_child_process_on_cancel(
         lambda _path, *, media_type, output_dir: [sys.executable, "-c", script],
     )
 
-    task = asyncio.create_task(
-        extractor.extract_async(sample, media_type="application/pdf")
-    )
+    task = asyncio.create_task(extractor.extract_async(sample, media_type="application/pdf"))
     for _ in range(50):
         if pid_file.exists() and pid_file.read_text().strip():
             break
@@ -621,6 +594,5 @@ async def test_sandbox_extract_async_kills_child_process_on_cancel(
     with pytest.raises(asyncio.CancelledError):
         await task
 
-    # Confirm the child process is dead and reaped.
     with pytest.raises(ProcessLookupError):
         os.kill(child_pid, 0)

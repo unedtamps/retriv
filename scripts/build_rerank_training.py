@@ -72,9 +72,7 @@ async def run(args: argparse.Namespace) -> int:
             row.rerank_enabled = False
             await session.commit()
 
-    chat = json.loads(
-        await asyncio.to_thread(Path(args.chat_queries).read_text)
-    )["queries"]
+    chat = json.loads(await asyncio.to_thread(Path(args.chat_queries).read_text))["queries"]
     golden = json.loads(await asyncio.to_thread(Path(args.golden).read_text))["queries"]
 
     questions: list[dict[str, object]] = []
@@ -107,9 +105,9 @@ async def run(args: argparse.Namespace) -> int:
     golden_questions = [q for q in questions if q["source"] == "golden"]
     rng.shuffle(golden_questions)
     eval_golden_count = max(1, round(len(golden_questions) * args.eval_fraction))
-    eval_questions = {
-        id(q) for q in golden_questions[:eval_golden_count]
-    } | {id(q) for q in questions if q["source"] == "chat"}
+    eval_questions = {id(q) for q in golden_questions[:eval_golden_count]} | {
+        id(q) for q in questions if q["source"] == "chat"
+    }
 
     rows: dict[str, list[dict[str, object]]] = {"train": [], "eval": []}
     for question in questions:

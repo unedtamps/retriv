@@ -1,5 +1,6 @@
 import hashlib
 import os
+import sqlite3
 
 os.environ["RETRIV_TRACING_ENABLED"] = "false"
 
@@ -72,12 +73,6 @@ class InMemoryObjectStorage:
             raise ObjectNotFoundError("Object does not exist") from exc
 
     def presign_get(self, *, bucket: str, key: str, expires_in: int) -> str:
-        """A stand-in for a SigV4 URL, with the shape the tool depends on.
-
-        The expiry and signature parameters are real in the URL a test sees,
-        so a test can assert the tool handed out a time-limited address rather
-        than a permanent one. No signature is actually computed.
-        """
         self.presigned.append((bucket, key, expires_in))
         if self.presign_error:
             raise StorageError("Injected presign failure")
@@ -188,8 +183,8 @@ async def db_engine() -> AsyncIterator[AsyncEngine]:
     )
 
     @event.listens_for(engine.sync_engine, "connect")
-    def _enable_foreign_keys(dbapi_connection: object, _record: object) -> None:
-        cursor = dbapi_connection.cursor()  # type: ignore[attr-defined]
+    def _enable_foreign_keys(dbapi_connection: sqlite3.Connection, _record: object) -> None:
+        cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
         cursor.close()
 

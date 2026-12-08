@@ -41,9 +41,6 @@ export function UserSearchRoster({
     return () => window.clearTimeout(timer)
   }, [searching])
 
-  // The entrance animation belongs to the first list that appears. Replaying
-  // it on every keystroke is what made typing feel like the whole dialog was
-  // re-rendering, so it runs once and then the rows simply swap.
   const [entering, setEntering] = useState(true)
   useEffect(() => {
     if (!entering || candidates.length === 0) return

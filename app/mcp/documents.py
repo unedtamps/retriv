@@ -11,7 +11,6 @@ def format_documents(
     pattern: str | None,
     queryable: bool = True,
 ) -> str:
-    """Render document matches as one labelled line per document."""
     if not summaries:
         if pattern:
             return (
