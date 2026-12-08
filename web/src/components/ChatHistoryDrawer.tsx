@@ -50,7 +50,7 @@ export function ChatHistoryDrawer({ open, onClose, conversation }: ChatHistoryDr
             aria-label="Close chat history"
             onClick={onClose}
           >
-            <X aria-hidden="true" size={15} />
+            <X aria-hidden="true" size={16} strokeWidth={1.65} />
           </button>
         </div>
 

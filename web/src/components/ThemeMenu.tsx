@@ -42,20 +42,20 @@ export function ThemeMenu({ preference, resolved, onSelect }: ThemeMenuProps) {
     <div ref={containerRef} className="relative">
       <button
         type="button"
-        className="btn-icon h-8 w-8 border-transparent bg-transparent"
+        className="btn-icon"
         aria-label={`Theme: ${preference === 'system' ? `system (${resolved})` : preference}`}
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => setOpen((current) => !current)}
       >
-        <TriggerIcon aria-hidden="true" size={15} />
+        <TriggerIcon aria-hidden="true" size={16} strokeWidth={1.65} />
       </button>
 
       {open ? (
         <div
           role="menu"
           aria-label="Theme"
-          className="popover-enter absolute bottom-[calc(100%+6px)] right-0 z-50 w-40 overflow-hidden rounded-control border border-line bg-surface py-1 shadow-raised"
+          className="popover-enter absolute bottom-[calc(100%+6px)] right-0 z-50 w-40 overflow-hidden rounded-card border border-line bg-surface p-1 shadow-raised"
         >
           {OPTIONS.map(({ id, label, icon: Icon }) => {
             const active = preference === id
@@ -65,17 +65,17 @@ export function ThemeMenu({ preference, resolved, onSelect }: ThemeMenuProps) {
                 type="button"
                 role="menuitemradio"
                 aria-checked={active}
-                className={`flex w-full items-center gap-2.5 px-2.5 py-2 text-left text-sm transition-colors hover:bg-sunken ${
-                  active ? 'font-semibold text-ink' : 'text-ink-muted'
+                className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm transition-colors hover:bg-[var(--color-nav-hover)] ${
+                  active ? 'font-medium text-ink' : 'text-ink-muted'
                 }`}
                 onClick={() => {
                   setOpen(false)
                   onSelect(id)
                 }}
               >
-                <Icon aria-hidden="true" size={14} />
+                <Icon aria-hidden="true" size={15} strokeWidth={1.65} />
                 <span className="min-w-0 flex-1">{label}</span>
-                {active ? <Check aria-hidden="true" size={13} /> : null}
+                {active ? <Check aria-hidden="true" size={14} strokeWidth={1.75} /> : null}
               </button>
             )
           })}

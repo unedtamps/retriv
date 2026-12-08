@@ -83,25 +83,26 @@ export function PipelinePopover({
       <button
         ref={buttonRef}
         type="button"
-        className={`inline-flex h-9 items-center gap-2 rounded-control border px-3 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent ${
+        className={`inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent ${
           running
-            ? 'border-accent/40 bg-accent-soft text-accent hover:bg-accent-soft/70'
-            : 'border-line bg-surface text-ink-muted hover:bg-sunken hover:text-ink'
+            ? 'border-accent/30 bg-accent-soft text-accent-ink hover:bg-accent-soft/80'
+            : 'border-transparent bg-transparent text-ink-muted hover:bg-[var(--color-nav-hover)] hover:text-ink'
         }`}
         aria-label="Pipeline status"
         aria-haspopup="dialog"
         aria-expanded={open}
         onClick={() => changeOpen(!open)}
       >
-        <span className="font-condensed text-[0.6875rem] font-bold uppercase tracking-[0.09em]">
-          Runs
-        </span>
+        <Activity aria-hidden="true" size={16} strokeWidth={1.65} />
         {running ? (
-          <span className="font-mono text-[0.65rem] font-semibold uppercase tracking-[0.04em]">
-            {workspaceRuns.length} active
-          </span>
+          <>
+            <span className="h-1.5 w-1.5 rounded-full bg-accent" aria-hidden="true" />
+            <span className="font-mono text-[0.6875rem] font-medium">
+              {workspaceRuns.length} active
+            </span>
+          </>
         ) : (
-          <Activity aria-hidden="true" size={14} />
+          <span className="hidden sm:inline">Activity</span>
         )}
       </button>
       {open

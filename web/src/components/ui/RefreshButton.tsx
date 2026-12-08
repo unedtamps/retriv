@@ -26,7 +26,7 @@ export function RefreshButton({ label, loading, onRefresh }: RefreshButtonProps)
   return (
     <button
       type="button"
-      className="btn-icon h-8 w-8 border-transparent bg-transparent hover:border-line"
+      className="btn-icon"
       aria-label={label}
       disabled={spinning}
       onClick={() => {
@@ -35,7 +35,12 @@ export function RefreshButton({ label, loading, onRefresh }: RefreshButtonProps)
         onRefresh()
       }}
     >
-      <RefreshCw aria-hidden="true" size={15} className={spinning ? 'animate-spin' : undefined} />
+      <RefreshCw
+        aria-hidden="true"
+        size={16}
+        strokeWidth={1.65}
+        className={spinning ? 'animate-spin' : undefined}
+      />
     </button>
   )
 }

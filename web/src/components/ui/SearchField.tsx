@@ -21,8 +21,9 @@ export function SearchField({
     <div className={`relative ${className}`}>
       <Search
         aria-hidden="true"
-        className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-ink-faint"
+        className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-ink-faint"
         size={16}
+        strokeWidth={1.65}
       />
       <label className="sr-only" htmlFor={id}>
         {label}
@@ -30,7 +31,7 @@ export function SearchField({
       <input
         id={id}
         type="search"
-        className="field pl-9"
+        className="field rounded-full bg-sunken pl-9 hover:border-line-strong focus:bg-surface"
         value={value}
         placeholder={placeholder}
         onChange={(event) => onChange(event.target.value)}

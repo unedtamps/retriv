@@ -213,7 +213,7 @@ export function WorkspaceDocumentsPage({
           )}
           {workspace.can_upload ? (
             <button type="button" className="btn btn-primary shrink-0" onClick={onUpload}>
-              <FileUp aria-hidden="true" size={16} />
+              <FileUp aria-hidden="true" size={16} strokeWidth={1.65} />
               Upload document
             </button>
           ) : null}
@@ -354,11 +354,12 @@ export function WorkspaceDocumentsPage({
             <Search
               aria-hidden="true"
               className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-ink-faint"
-              size={15}
+              size={16}
+              strokeWidth={1.65}
             />
             <input
               type="search"
-              className="field pl-9"
+              className="field rounded-full bg-sunken pl-10 hover:border-line-strong focus:bg-surface"
               placeholder="Filter by name, entity, type, or period"
               aria-label="Filter documents by name, entity, type, or period"
               value={nameFilter}
@@ -400,7 +401,7 @@ export function WorkspaceDocumentsPage({
                 </button>
               ) : null}
               <select
-                className="field w-auto py-1.5 text-xs font-medium text-ink-muted"
+                className="field h-7 w-auto rounded-full py-0 pl-3 pr-7 text-xs font-medium text-ink-muted"
                 aria-label="Filter by status"
                 value={statusFilter}
                 onChange={(event) => setStatusFilter(event.target.value as StatusFilter)}

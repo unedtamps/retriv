@@ -94,6 +94,11 @@ export function MarkdownText({
               </a>
             )
           },
+          table: ({ children, node: _node, ...props }) => (
+            <div className="retriv-table-wrap">
+              <table {...props}>{children}</table>
+            </div>
+          ),
           td: ({ children, node: _node, ...props }) => {
             const label = textOf(children).trim().toUpperCase()
             const tone = label.startsWith('OVER')

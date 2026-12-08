@@ -1,4 +1,4 @@
-import { CirclePlus, Trash2 } from 'lucide-react'
+import { SquarePen, Trash2 } from 'lucide-react'
 import type { AgentConversation } from '../hooks/useAgentConversation'
 
 interface ChatHistoryPanelProps {
@@ -17,14 +17,14 @@ export function ChatHistoryPanel({ conversation, onDone }: ChatHistoryPanelProps
       <button
         type="button"
         className="chat-history-new"
-        aria-label="New task"
+        aria-label="New chat"
         onClick={() => {
           newConversation()
           onDone?.()
         }}
       >
-        <CirclePlus aria-hidden="true" size={14} />
-        New task
+        <SquarePen aria-hidden="true" size={16} strokeWidth={1.65} />
+        New chat
       </button>
 
       {orderedSessions.length === 0 ? (
@@ -60,7 +60,7 @@ export function ChatHistoryPanel({ conversation, onDone }: ChatHistoryPanelProps
                     deleteSession(session.id)
                   }}
                 >
-                  <Trash2 aria-hidden="true" size={12} />
+                  <Trash2 aria-hidden="true" size={13} strokeWidth={1.65} />
                 </button>
               </li>
             )

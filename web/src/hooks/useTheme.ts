@@ -7,8 +7,8 @@ const STORAGE_KEY = 'retriv.theme'
 const DARK_QUERY = '(prefers-color-scheme: dark)'
 
 const THEME_COLOR: Record<ResolvedTheme, string> = {
-  light: '#F7F9FC',
-  dark: '#05070C',
+  light: '#FFFFFF',
+  dark: '#212121',
 }
 
 function readPreference(): ThemePreference {

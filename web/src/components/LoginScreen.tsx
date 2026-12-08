@@ -53,7 +53,7 @@ export function LoginScreen({ onLogin, setup }: LoginScreenProps) {
           />
           <div className="relative flex w-full flex-col justify-between p-8 xl:p-10">
             <div className="flex items-center gap-2.5">
-              <BrandMark />
+              <BrandMark inverted />
               <p className="text-[0.9375rem] font-semibold tracking-[-0.02em]">Retriv</p>
             </div>
 
@@ -92,10 +92,10 @@ export function LoginScreen({ onLogin, setup }: LoginScreenProps) {
               <p className="text-[0.9375rem] font-semibold tracking-[-0.02em] text-ink">Retriv</p>
             </div>
 
-            <div className="flex h-10 w-10 items-center justify-center rounded-control border border-line bg-sunken text-ink">
-              <LockKeyhole aria-hidden="true" size={18} strokeWidth={1.8} />
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-line bg-sunken text-ink">
+              <LockKeyhole aria-hidden="true" size={18} strokeWidth={1.65} />
             </div>
-            <h2 className="mt-4 text-lg font-semibold tracking-[-0.02em] text-ink">
+            <h2 className="mt-4 text-xl font-medium tracking-[-0.02em] text-ink">
               {isSetup ? 'Create the first administrator' : 'Sign in to the dashboard'}
             </h2>
             <p className="mt-2 text-sm leading-6 text-ink-muted">
@@ -136,6 +136,7 @@ export function LoginScreen({ onLogin, setup }: LoginScreenProps) {
                       aria-hidden="true"
                       className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-ink-faint"
                       size={16}
+                      strokeWidth={1.65}
                     />
                     <input
                       id="password"
@@ -190,7 +191,7 @@ export function LoginScreen({ onLogin, setup }: LoginScreenProps) {
                         ? 'Create administrator'
                         : 'Continue'}
                   </span>
-                  <ArrowRight aria-hidden="true" size={18} />
+                  <ArrowRight aria-hidden="true" size={17} strokeWidth={1.65} />
                 </button>
               </form>
             )}

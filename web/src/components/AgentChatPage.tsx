@@ -1,15 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { CirclePlus, PanelLeft, Square } from 'lucide-react'
+import { ArrowUp, PanelLeft, Square, SquarePen } from 'lucide-react'
 import type { AgentConversation, ChatItem, ToolStep } from '../hooks/useAgentConversation'
 import type { ProcessingRuns } from '../hooks/useProcessingRuns'
 import type { AgentChatSource, AgentVisualSpec, ProcessingRun, Workspace } from '../types'
 import { useIsDesktop } from '../hooks/useIsDesktop'
 import { ChatAnswerCard, type CitationTarget } from './ChatAnswerCard'
 import { ChatHistoryDrawer } from './ChatHistoryDrawer'
-import { ChatSidebar } from './ChatSidebar'
 import { ChatProcessingBanner } from './ChatProcessingBanner'
 
-const SIDEBAR_KEY = 'retriv.chat.sidebar'
 /** Distance from the bottom that still counts as "following the stream". */
 const FOLLOW_THRESHOLD_PX = 48
 
@@ -102,10 +100,6 @@ export function AgentChatPage({
 }) {
   const { items, draft, setDraft, busy, send, stop, newConversation } = conversation
   const isDesktop = useIsDesktop()
-  const [sidebarOpen, setSidebarOpen] = useState(() => {
-    if (typeof localStorage === 'undefined') return true
-    return localStorage.getItem(SIDEBAR_KEY) !== 'collapsed'
-  })
   const [historyOpen, setHistoryOpen] = useState(false)
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const inputRef = useRef<HTMLTextAreaElement | null>(null)
@@ -138,12 +132,8 @@ export function AgentChatPage({
     if (followRef.current) scrollToBottom()
   }, [items, busy, scrollToBottom])
 
-  useEffect(() => {
-    localStorage.setItem(SIDEBAR_KEY, sidebarOpen ? 'open' : 'collapsed')
-  }, [sidebarOpen])
-
   // The chat is its own viewport: the page around it stays put and only the
-  // transcript, sidebar list and composer scroll area move.
+  // transcript and composer scroll area move.
   useEffect(() => {
     document.body.classList.add('chat-viewport')
     return () => document.body.classList.remove('chat-viewport')
@@ -153,7 +143,7 @@ export function AgentChatPage({
     const el = inputRef.current
     if (el === null) return
     el.style.height = 'auto'
-    el.style.height = `${Math.min(el.scrollHeight, 160)}px`
+    el.style.height = `${Math.min(el.scrollHeight, 168)}px`
   }, [draft])
 
   const sendMessage = () => {
@@ -187,17 +177,17 @@ export function AgentChatPage({
         }}
       />
       {busy ? (
-        <button type="button" className="chat-stop" onClick={stop}>
-          <Square aria-hidden="true" size={12} />
-          Stop
+        <button type="button" className="chat-stop" aria-label="Stop" onClick={stop}>
+          <Square aria-hidden="true" size={12} fill="currentColor" strokeWidth={0} />
         </button>
       ) : (
         <button
           type="submit"
           className="chat-send"
+          aria-label="Send"
           disabled={draft.trim() === ''}
         >
-          Send
+          <ArrowUp aria-hidden="true" size={17} strokeWidth={2} />
         </button>
       )}
     </form>
@@ -207,15 +197,7 @@ export function AgentChatPage({
     <div className="chat-room">
       <h1 className="sr-only">Chat</h1>
 
-      {isDesktop ? (
-        <ChatSidebar
-          conversation={conversation}
-          collapsed={!sidebarOpen}
-          onToggle={() => setSidebarOpen((open) => !open)}
-        />
-      ) : null}
-
-      <div className="chat-main">
+      <div className={`chat-main${empty ? ' chat-main-empty' : ''}`}>
         {isDesktop ? null : (
           <div className="chat-topbar">
             <button
@@ -225,22 +207,22 @@ export function AgentChatPage({
               aria-expanded={historyOpen}
               onClick={() => setHistoryOpen(true)}
             >
-              <PanelLeft aria-hidden="true" size={13} />
+              <PanelLeft aria-hidden="true" size={15} strokeWidth={1.65} />
               History
             </button>
 
             <button
               type="button"
               className="chat-new-task"
-              aria-label="New task"
+              aria-label="New chat"
               onClick={() => {
                 followRef.current = true
                 newConversation()
                 setHistoryOpen(false)
               }}
             >
-              <CirclePlus aria-hidden="true" size={13} />
-              New task
+              <SquarePen aria-hidden="true" size={15} strokeWidth={1.65} />
+              New chat
             </button>
           </div>
         )}
@@ -248,15 +230,15 @@ export function AgentChatPage({
         <div
           ref={scrollRef}
           data-testid="chat-transcript"
-          className="chat-scroll"
+          className={`chat-scroll${empty ? ' chat-scroll-empty' : ''}`}
           onScroll={handleScroll}
         >
-          <div className="chat-column">
+          <div className={`chat-column${empty ? ' chat-column-empty' : ''}`}>
             {activeRun === null ? null : <ChatProcessingBanner run={activeRun} />}
 
             {empty ? (
               <div className="chat-empty">
-                <div className="inline-flex items-center gap-2 rounded-control border border-line bg-surface px-2.5 py-1 font-mono text-[0.7rem] text-ink-muted">
+                <div className="inline-flex items-center gap-2 rounded-full border border-line bg-surface px-3 py-1 text-xs font-medium text-ink-muted">
                   <span
                     className={`h-1.5 w-1.5 rounded-full ${
                       activeRun !== null ? 'bg-warn' : 'bg-accent'
@@ -274,28 +256,10 @@ export function AgentChatPage({
                     <span className="text-ink-faint">· Ready</span>
                   )}
                 </div>
+
                 <h2 className="chat-empty-title">
                   {multiWorkspace ? 'Ask across your workspaces' : 'Ask this workspace'}
                 </h2>
-                <p className="chat-empty-copy">
-                  Search documents, query tabular sheets, and verify every claim with direct
-                  page-level citations.
-                </p>
-                <div className="chat-suggestions">
-                  {suggestions.map((suggestion) => (
-                    <button
-                      key={suggestion}
-                      type="button"
-                      className="chat-suggestion"
-                      onClick={() => {
-                        setDraft(suggestion)
-                        inputRef.current?.focus()
-                      }}
-                    >
-                      {suggestion}
-                    </button>
-                  ))}
-                </div>
               </div>
             ) : (
               turns.map((turn) => {
@@ -333,8 +297,25 @@ export function AgentChatPage({
           </div>
         </div>
 
-        <div className="chat-composer-area">
+        <div className={`chat-composer-area${empty ? ' chat-composer-area-centered' : ''}`}>
           <div className="chat-composer-wrap">{composer}</div>
+          {empty ? (
+            <div className="chat-suggestions">
+              {suggestions.map((suggestion) => (
+                <button
+                  key={suggestion}
+                  type="button"
+                  className="chat-suggestion"
+                  onClick={() => {
+                    setDraft(suggestion)
+                    inputRef.current?.focus()
+                  }}
+                >
+                  {suggestion}
+                </button>
+              ))}
+            </div>
+          ) : null}
         </div>
       </div>
 

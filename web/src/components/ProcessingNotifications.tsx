@@ -59,7 +59,7 @@ export function ProcessingNotifications({
       <button
         ref={bellButtonRef}
         type="button"
-        className="relative inline-flex h-9 w-9 items-center justify-center rounded-control text-ink-muted transition-colors hover:bg-sunken hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+        className="btn-icon relative"
         aria-label={
           count === 0
             ? 'Open processing notifications'
@@ -69,7 +69,7 @@ export function ProcessingNotifications({
         aria-expanded={open}
         onClick={() => changeOpen(!open)}
       >
-        <Bell aria-hidden="true" size={17} />
+        <Bell aria-hidden="true" size={17} strokeWidth={1.65} />
         {count === 0 ? null : (
           <span
             aria-hidden="true"

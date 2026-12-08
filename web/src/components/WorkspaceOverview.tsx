@@ -75,24 +75,24 @@ function StatPane({
   const valueClass =
     tone === 'danger' ? 'text-danger' : tone === 'accent' ? 'text-accent-ink' : 'text-ink'
   return (
-    <div className="rounded-card border border-line bg-surface px-4 py-3.5 shadow-card">
-      <p className="eyebrow">{label}</p>
+    <div className="rounded-card border border-line bg-surface px-5 py-4 shadow-card">
+      <p className="text-xs font-medium text-ink-muted">{label}</p>
       {loading ? (
-        <div className="mt-2 h-7 w-16 animate-pulse rounded-control bg-sunken" aria-hidden="true" />
+        <div className="mt-2 h-7 w-16 animate-pulse rounded-lg bg-sunken" aria-hidden="true" />
       ) : (
-        <p className={`mt-1.5 font-mono text-[1.375rem] font-semibold leading-7 ${valueClass}`}>
+        <p className={`mt-1.5 text-2xl font-semibold tracking-[-0.02em] leading-7 ${valueClass}`}>
           {value}
         </p>
       )}
-      <p className="mt-1 truncate text-xs text-ink-muted">{loading ? 'Loading…' : meta}</p>
+      <p className="mt-1.5 truncate text-xs text-ink-faint">{loading ? 'Loading…' : meta}</p>
     </div>
   )
 }
 
 function PaneHead({ label, children }: { label: string; children?: ReactNode }) {
   return (
-    <div className="flex items-center gap-2.5 border-b border-line px-4 py-2.5">
-      <p className="eyebrow">{label}</p>
+    <div className="flex items-center gap-2.5 border-b border-line px-5 py-3">
+      <p className="text-sm font-medium text-ink">{label}</p>
       <span className="ml-auto">{children}</span>
     </div>
   )
@@ -101,9 +101,9 @@ function PaneHead({ label, children }: { label: string; children?: ReactNode }) 
 function TickBar({ share, tone }: { share: number; tone: 'go' | 'urgent' | 'idle' }) {
   const width = Math.max(0, Math.min(100, Math.round(share * 100)))
   return (
-    <div className="relative h-[5px] overflow-hidden rounded-stamp border border-line bg-sunken">
+    <div className="relative h-1.5 overflow-hidden rounded-full bg-sunken">
       <span
-        className={`block h-full ${tone === 'urgent' ? 'bg-accent' : tone === 'go' ? 'bg-success' : 'bg-transparent'}`}
+        className={`block h-full rounded-full ${tone === 'urgent' ? 'bg-accent' : tone === 'go' ? 'bg-success' : 'bg-transparent'}`}
         style={{ width: `${width}%` }}
       />
     </div>
@@ -198,7 +198,7 @@ export function WorkspaceOverview({
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <p className="eyebrow">Workspace overview</p>
-              <span className="stamp">{workspace.membership_role ?? 'catalog only'}</span>
+              <span className="stamp capitalize">{workspace.membership_role ?? 'catalog only'}</span>
             </div>
             <h1 className="mt-1.5 truncate text-xl font-semibold tracking-[-0.02em] text-ink">
               {workspace.name}
@@ -218,7 +218,7 @@ export function WorkspaceOverview({
           )}
           {workspace.can_upload ? (
             <button type="button" className="btn btn-primary" onClick={onUpload}>
-              <FileUp aria-hidden="true" size={16} />
+              <FileUp aria-hidden="true" size={16} strokeWidth={1.65} />
               Upload document
             </button>
           ) : null}
@@ -421,11 +421,11 @@ export function WorkspaceOverview({
               <PaneHead label="Recently answered">
                 <button
                   type="button"
-                  className="inline-flex items-center gap-1 text-xs font-medium text-ink-muted transition-colors hover:text-accent-ink"
+                  className="inline-flex items-center gap-1 text-xs font-medium text-ink-muted transition-colors hover:text-ink"
                   onClick={onOpenChat}
                 >
                   Open chat
-                  <ArrowRight aria-hidden="true" size={12} />
+                  <ArrowRight aria-hidden="true" size={13} strokeWidth={1.65} />
                 </button>
               </PaneHead>
               {questions.length === 0 ? (
@@ -477,8 +477,8 @@ export function WorkspaceOverview({
                   </tbody>
                 </table>
               )}
-              <p className="border-t border-line px-4 py-2 font-mono text-[0.65rem] text-ink-faint">
-                across workspaces · kept in this browser — the server stores no questions
+              <p className="border-t border-line px-5 py-2.5 text-xs text-ink-faint">
+                Across workspaces · kept in this browser — the server stores no questions
               </p>
             </section>
           </div>

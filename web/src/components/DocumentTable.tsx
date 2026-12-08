@@ -167,8 +167,8 @@ export function DocumentTable({
           <table ref={tableRef} className="w-full min-w-[40rem] border-collapse text-left">
             <caption className="sr-only">Documents</caption>
             <thead>
-              <tr className="border-b border-line-strong text-left">
-                <th className="px-4 py-2.5 text-[0.6875rem] font-semibold uppercase tracking-[0.06em] text-ink-muted sm:px-5">
+              <tr className="border-b border-line text-left">
+                <th className="px-4 py-3 text-xs font-medium text-ink-muted sm:px-5">
                   <button
                     type="button"
                     className="inline-flex items-center gap-1 hover:text-ink"
@@ -177,10 +177,10 @@ export function DocumentTable({
                     Name {sortIcon('name')}
                   </button>
                 </th>
-                <th className="hidden px-3 py-2.5 text-[0.6875rem] font-semibold uppercase tracking-[0.06em] text-ink-muted sm:table-cell">
+                <th className="hidden px-3 py-3 text-xs font-medium text-ink-muted sm:table-cell">
                   Type
                 </th>
-                <th className="hidden px-3 py-2.5 text-[0.6875rem] font-semibold uppercase tracking-[0.06em] text-ink-muted md:table-cell">
+                <th className="hidden px-3 py-3 text-xs font-medium text-ink-muted md:table-cell">
                   <button
                     type="button"
                     className="inline-flex items-center gap-1 hover:text-ink"
@@ -189,7 +189,7 @@ export function DocumentTable({
                     Size {sortIcon('size')}
                   </button>
                 </th>
-                <th className="hidden px-3 py-2.5 text-[0.6875rem] font-semibold uppercase tracking-[0.06em] text-ink-muted md:table-cell">
+                <th className="hidden px-3 py-3 text-xs font-medium text-ink-muted md:table-cell">
                   <button
                     type="button"
                     className="inline-flex items-center gap-1 hover:text-ink"
@@ -198,7 +198,7 @@ export function DocumentTable({
                     Updated {sortIcon('updated')}
                   </button>
                 </th>
-                <th className="px-3 py-2.5 text-[0.6875rem] font-semibold uppercase tracking-[0.06em] text-ink-muted">
+                <th className="px-3 py-3 text-xs font-medium text-ink-muted">
                   <button
                     type="button"
                     className="inline-flex items-center gap-1 hover:text-ink"
@@ -207,7 +207,7 @@ export function DocumentTable({
                     State {sortIcon('state')}
                   </button>
                 </th>
-                <th className="w-12 px-4 py-2.5 sm:px-5">
+                <th className="w-12 px-4 py-3 sm:px-5">
                   <span className="sr-only">Actions</span>
                 </th>
               </tr>
@@ -367,18 +367,18 @@ export function DocumentTable({
                         <p className="mt-1 text-[0.7rem] text-danger/90">{failText}</p>
                       ) : null}
                     </td>
-                    <td className="px-4 py-3 align-middle sm:px-5">
-                      <div className="flex items-center justify-end gap-1">
+                    <td className="px-4 py-3.5 align-middle sm:px-5">
+                      <div className="flex items-center justify-end gap-0.5">
                         {onInspectVersions !== undefined ? (
                           <button
                             type="button"
-                            className="relative flex h-8 w-8 items-center justify-center rounded-control border border-transparent text-ink-faint transition-colors hover:border-line hover:bg-surface hover:text-ink disabled:opacity-40"
+                            className="relative flex h-8 w-8 items-center justify-center rounded-full border border-transparent text-ink-faint transition-colors hover:bg-[var(--color-nav-hover)] hover:text-ink disabled:opacity-40"
                             aria-label={`Intelligence and versions for ${document.original_filename}`}
                             title="Intelligence & versions"
                             disabled={isDeleting}
                             onClick={() => onInspectVersions(document)}
                           >
-                            <GitBranch aria-hidden="true" size={15} />
+                            <GitBranch aria-hidden="true" size={16} strokeWidth={1.65} />
                             {pendingSuggestions > 0 ? (
                               <span
                                 aria-hidden="true"
@@ -390,19 +390,19 @@ export function DocumentTable({
                         {canView && onView !== undefined ? (
                           <button
                             type="button"
-                            className="flex h-8 w-8 items-center justify-center rounded-control border border-transparent text-ink-faint transition-colors hover:border-line hover:bg-surface hover:text-ink disabled:opacity-40"
+                            className="flex h-8 w-8 items-center justify-center rounded-full border border-transparent text-ink-faint transition-colors hover:bg-[var(--color-nav-hover)] hover:text-ink disabled:opacity-40"
                             aria-label={`Preview ${document.original_filename}`}
                             title="Preview document"
                             disabled={isDeleting}
                             onClick={() => onView(document)}
                           >
-                            <Eye aria-hidden="true" size={15} />
+                            <Eye aria-hidden="true" size={16} strokeWidth={1.65} />
                           </button>
                         ) : null}
                         {canReindex && onReindex !== undefined ? (
                           <button
                             type="button"
-                            className="flex h-8 w-8 items-center justify-center rounded-control border border-transparent text-ink-faint transition-colors hover:border-line hover:bg-surface hover:text-ink disabled:opacity-40"
+                            className="flex h-8 w-8 items-center justify-center rounded-full border border-transparent text-ink-faint transition-colors hover:bg-[var(--color-nav-hover)] hover:text-ink disabled:opacity-40"
                             aria-label={`Reindex ${document.original_filename}`}
                             disabled={
                               reindexingId === document.id ||
@@ -418,7 +418,8 @@ export function DocumentTable({
                           >
                             <RotateCcw
                               aria-hidden="true"
-                              size={15}
+                              size={16}
+                              strokeWidth={1.65}
                               className={reindexingId === document.id ? 'animate-spin' : undefined}
                             />
                           </button>
@@ -428,13 +429,13 @@ export function DocumentTable({
                             <span className="mx-1 h-4 w-px bg-line" aria-hidden="true" />
                             <button
                               type="button"
-                              className="flex h-8 w-8 items-center justify-center rounded-control border border-transparent text-ink-faint transition-colors hover:border-danger/30 hover:bg-danger-soft hover:text-danger disabled:opacity-40"
+                              className="flex h-8 w-8 items-center justify-center rounded-full border border-transparent text-ink-faint transition-colors hover:bg-danger-soft hover:text-danger disabled:opacity-40"
                               aria-label={`Delete ${document.original_filename}`}
                               title="Delete document"
                               disabled={isDeleting}
                               onClick={() => onDelete(document)}
                             >
-                              <Trash2 aria-hidden="true" size={15} />
+                              <Trash2 aria-hidden="true" size={16} strokeWidth={1.65} />
                             </button>
                           </>
                         ) : null}

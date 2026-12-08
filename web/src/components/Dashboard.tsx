@@ -314,6 +314,7 @@ export function Dashboard({
       user={user}
       workspaces={workspaces}
       runs={runs}
+      conversation={conversation}
       documentCount={adminMode || selectedWorkspace === null ? null : documents.data?.total ?? null}
       selectedWorkspace={selectedWorkspace}
       searchQuery={searchQuery}

@@ -139,11 +139,12 @@ export function DocumentSearch({
   }
 
   return (
-    <div ref={containerRef} className="relative hidden w-64 md:block xl:w-72">
+    <div ref={containerRef} className="relative hidden w-60 md:block xl:w-72">
       <Search
         aria-hidden="true"
         className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-ink-faint"
         size={15}
+        strokeWidth={1.65}
       />
       <label className="sr-only" htmlFor="global-search">
         Search documents
@@ -153,7 +154,7 @@ export function DocumentSearch({
         id="global-search"
         type="search"
         role="combobox"
-        className="field h-9 py-1.5 pl-8 pr-12 text-xs"
+        className="field h-8 rounded-full border-transparent bg-sunken py-1 pl-8 pr-11 text-xs hover:border-line focus:border-line-strong focus:bg-surface"
         value={value}
         placeholder="Search documents…"
         autoComplete="off"
@@ -170,7 +171,7 @@ export function DocumentSearch({
         }}
         onKeyDown={handleKeyDown}
       />
-      <kbd className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 rounded border border-line bg-sunken px-1.5 py-0.5 font-mono text-[0.6rem] text-ink-faint">
+      <kbd className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 rounded-full border border-line bg-surface px-1.5 py-0.5 font-mono text-[0.58rem] text-ink-faint">
         ⌘K
       </kbd>
 

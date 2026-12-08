@@ -1377,11 +1377,11 @@ describe('dashboard application', () => {
     ).toBeInTheDocument()
     expect(screen.getAllByText('What is in this workspace?').length).toBeGreaterThan(0)
     expect(
-      screen.getByRole('button', { name: 'New task' }),
+      screen.getByRole('button', { name: 'New chat' }),
     ).toBeInTheDocument()
   })
 
-  it('starts a fresh conversation when New task is pressed', async () => {
+  it('starts a fresh conversation when New chat is pressed', async () => {
     window.history.replaceState(null, '', '/dashboard?view=chat')
     installApi()
     writeSessionToken('member-token')
@@ -1393,7 +1393,7 @@ describe('dashboard application', () => {
     await user.keyboard('{Enter}')
     await screen.findByText('The workspace holds one report.')
 
-    await user.click(screen.getByRole('button', { name: 'New task' }))
+    await user.click(screen.getByRole('button', { name: 'New chat' }))
 
     expect(
       await screen.findByPlaceholderText('Ask this workspace…'),
@@ -1461,19 +1461,19 @@ describe('dashboard application', () => {
       await new Promise((resolve) => setTimeout(resolve, 450))
     })
 
-    expect(screen.getByRole('complementary', { name: 'Chat history' })).toBeInTheDocument()
+    expect(screen.getByRole('complementary', { name: 'Sidebar' })).toBeInTheDocument()
     expect(screen.getByRole('list', { name: 'Chat sessions' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'New task' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'New chat' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'History' })).not.toBeInTheDocument()
 
-    await user.click(screen.getByRole('button', { name: 'Collapse chat history' }))
+    await user.click(screen.getByRole('button', { name: 'Collapse sidebar' }))
     expect(screen.queryByRole('list', { name: 'Chat sessions' })).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Show chat history' })).toBeInTheDocument()
-    await waitFor(() => expect(localStorage.getItem('retriv.chat.sidebar')).toBe('collapsed'))
+    expect(screen.getByRole('button', { name: 'Show sidebar' })).toBeInTheDocument()
+    await waitFor(() => expect(localStorage.getItem('retriv.sidebar')).toBe('collapsed'))
 
-    await user.click(screen.getByRole('button', { name: 'Show chat history' }))
+    await user.click(screen.getByRole('button', { name: 'Show sidebar' }))
     expect(await screen.findByRole('list', { name: 'Chat sessions' })).toBeInTheDocument()
-    await waitFor(() => expect(localStorage.getItem('retriv.chat.sidebar')).toBe('open'))
+    await waitFor(() => expect(localStorage.getItem('retriv.sidebar')).toBe('open'))
   })
 
   it('lists past sessions in the sidebar and restores the one picked', async () => {
@@ -1488,7 +1488,7 @@ describe('dashboard application', () => {
     await user.keyboard('{Enter}')
     await screen.findByText('The workspace holds one report.')
 
-    await user.click(screen.getByRole('button', { name: 'New task' }))
+    await user.click(screen.getByRole('button', { name: 'New chat' }))
     const fresh = await screen.findByPlaceholderText('Ask this workspace…')
     await user.type(fresh, 'second conversation question')
     await user.keyboard('{Enter}')

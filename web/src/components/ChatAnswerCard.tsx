@@ -84,11 +84,6 @@ function serverSources(sources: AgentChatSource[]): SourceRef[] {
     .sort((left, right) => left.index - right.index)
 }
 
-function documentRef(source: SourceRef | undefined): string | null {
-  if (source?.documentId === undefined) return null
-  return `DOC-${source.documentId.replaceAll('-', '').slice(-4).toUpperCase()}`
-}
-
 function citationTarget(source: SourceRef): CitationTarget | null {
   if (source.documentId === undefined) return null
   return {
@@ -148,17 +143,6 @@ export function ChatAnswerCard({
   const hasAnswer = answer.trim() !== ''
   const sources =
     citedSources === undefined ? parseSources(calls) : serverSources(citedSources)
-  const firstSource = sources[0]
-  const reference = documentRef(firstSource)
-  const location =
-    sources.length > 1
-      ? `${sources.length} sources`
-      : firstSource?.page !== undefined
-        ? `page ${firstSource.page}`
-        : firstSource?.ordinal !== undefined
-          ? `source ${firstSource.index}`
-          : null
-  const stamp = hasAnswer ? 'Answer' : busy ? 'Working' : 'Answer'
   const lastCall = calls[calls.length - 1]
   const running = busy && lastCall !== undefined && lastCall.preview === ''
   const totalMs = calls.reduce((total, call) => total + (call.durationMs ?? 0), 0)
@@ -197,20 +181,10 @@ export function ChatAnswerCard({
     revealCitation(index)
   }
 
+  const hasProvenance = calls.length > 0 || sources.length > 0
+
   return (
     <article className="chat-answer-card" aria-label="Answer">
-      <header className="chat-answer-header">
-        <span className="chat-answer-stamp">{stamp}</span>
-        {firstSource === undefined ? null : (
-          <span className="chat-doc-chip" title={reference ?? firstSource.filename}>
-            {firstSource.filename}
-          </span>
-        )}
-        {location === null ? null : (
-          <span className="chat-answer-location">{location}</span>
-        )}
-      </header>
-
       <div className="chat-answer-body">
         {visuals.length === 0 ? null : (
           <div className="chat-visuals">
@@ -262,35 +236,64 @@ export function ChatAnswerCard({
         ))}
       </div>
 
-      {calls.length === 0 ? null : (
-        <div className="chat-tool-trail" aria-label="Tool activity">
-          <button
-            type="button"
-            className="chat-tool-summary"
-            aria-expanded={trailOpen}
-            onClick={() => setTrailOpen((open) => !open)}
-          >
-            <span
-              className={`chat-tool-dot ${running ? 'chat-tool-dot-running' : ''}`}
-              aria-hidden="true"
-            />
-            <span className="chat-tool-name">
-              {running
-                ? lastCall.name
-                : `${calls.length} tool call${calls.length === 1 ? '' : 's'}`}
-            </span>
-            {running ? <span className="chat-tool-arg">running</span> : null}
-            {running || totalDuration === '' ? null : (
-              <span className="chat-tool-time">{totalDuration}</span>
+      {hasProvenance ? (
+        <div className="chat-provenance">
+          <div className="chat-provenance-controls">
+            {sources.length === 0 ? null : (
+              <div aria-label="Sources">
+                <button
+                  type="button"
+                  className="chat-sources-summary"
+                  aria-expanded={sourcesOpen}
+                  onClick={() => setSourcesOpen((open) => !open)}
+                >
+                  <FileText aria-hidden="true" size={13} strokeWidth={1.65} className="chat-sources-icon" />
+                  <span className="chat-tool-name">
+                    {sources.length} source{sources.length === 1 ? '' : 's'}
+                  </span>
+                  <ChevronDown
+                    aria-hidden="true"
+                    size={13}
+                    strokeWidth={1.65}
+                    className={`chat-tool-chevron${sourcesOpen ? ' chat-tool-chevron-open' : ''}`}
+                  />
+                </button>
+              </div>
             )}
-            <ChevronDown
-              aria-hidden="true"
-              size={12}
-              className={`chat-tool-chevron${trailOpen ? ' chat-tool-chevron-open' : ''}`}
-            />
-          </button>
 
-          {trailOpen ? (
+            {calls.length === 0 ? null : (
+              <div aria-label="Tool activity">
+                <button
+                  type="button"
+                  className="chat-tool-summary"
+                  aria-expanded={trailOpen}
+                  onClick={() => setTrailOpen((open) => !open)}
+                >
+                  <span
+                    className={`chat-tool-dot ${running ? 'chat-tool-dot-running' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span className="chat-tool-name">
+                    {running
+                      ? lastCall.name
+                      : `${calls.length} tool call${calls.length === 1 ? '' : 's'}`}
+                  </span>
+                  {running ? <span className="chat-tool-arg">running</span> : null}
+                  {running || totalDuration === '' ? null : (
+                    <span className="chat-tool-time">{totalDuration}</span>
+                  )}
+                  <ChevronDown
+                    aria-hidden="true"
+                    size={13}
+                    strokeWidth={1.65}
+                    className={`chat-tool-chevron${trailOpen ? ' chat-tool-chevron-open' : ''}`}
+                  />
+                </button>
+              </div>
+            )}
+          </div>
+
+          {trailOpen && calls.length > 0 ? (
             <div className="chat-tool-list">
               {calls.map((call, index) => {
                 const callRunning = running && index === calls.length - 1
@@ -314,37 +317,17 @@ export function ChatAnswerCard({
               })}
             </div>
           ) : null}
-        </div>
-      )}
 
-      {sources.length === 0 ? null : (
-        <div className="chat-sources" aria-label="Sources">
-          <button
-            type="button"
-            className="chat-sources-summary"
-            aria-expanded={sourcesOpen}
-            onClick={() => setSourcesOpen((open) => !open)}
-          >
-            <FileText aria-hidden="true" size={12} className="chat-sources-icon" />
-            <span className="chat-tool-name">
-              {sources.length} source{sources.length === 1 ? '' : 's'}
-            </span>
-            <ChevronDown
-              aria-hidden="true"
-              size={12}
-              className={`chat-tool-chevron${sourcesOpen ? ' chat-tool-chevron-open' : ''}`}
-            />
-          </button>
-
-          {sourcesOpen ? (
+          {sourcesOpen && sources.length > 0 ? (
             <div className="chat-citations" aria-label="Cited sources">
               {sources.map((source) => {
                 const target = citationTarget(source)
                 const label = `${source.filename}, ${citationLocation(source)}`
                 const content = (
                   <>
+                    <FileText aria-hidden="true" size={12} strokeWidth={1.65} className="chat-sources-icon" />
                     <span className="chat-citation-index">[{source.index}]</span>
-                    {label}
+                    <span>{label}</span>
                   </>
                 )
                 const key = `${source.documentId ?? source.filename}-${source.ordinal ?? source.index}`
@@ -376,7 +359,7 @@ export function ChatAnswerCard({
             </div>
           ) : null}
         </div>
-      )}
+      ) : null}
     </article>
   )
 }
