@@ -34,14 +34,24 @@ screen recording. The same clip is committed at
 [`docs/media/retriv-promo.mp4`](docs/media/retriv-promo.mp4) with
 [`retriv-promo-poster.jpg`](docs/media/retriv-promo-poster.jpg) beside it.
 
-The chat surface answers across workspaces, shows the tool calls behind an
-answer, and keeps citations attached to the evidence:
+The chat surface answers across workspaces, renders interactive KPI/chart/table
+visuals, shows the tool calls behind an answer, and keeps citations attached to
+the evidence:
 
-![Retriv chat answering a Microsoft 10-K question with a cited TL;DR](docs/images/retriv-chat-answer.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/retriv-chat-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/retriv-chat-answer.png" />
+  <img alt="Retriv chat answering a Microsoft 10-K question with KPI metrics and cited TL;DR" src="docs/images/retriv-chat-answer.png" />
+</picture>
 
 *The in-browser agent answers a Microsoft FY2026 10-K question with cited
-headline numbers, and flags a filename trap in the same repository: the file
+headline metrics, and flags a filename trap in the same repository: the file
 named `10-K-2025-As-Filed.pdf` is Apple's filing, not Microsoft's.*
+
+Each workspace manages its indexed PDF, Office, CSV, and JSON catalogue with
+instant filtering, version tracking, and inline document preview:
+
+![Retriv workspace documents catalogue](docs/images/retriv-documents.png)
 
 ## Architecture
 
