@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -22,10 +23,10 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_HISTORY_TOKEN_BUDGET = 8_000
 MIN_RECENT_MESSAGES = 6
-COMPACTION_MIN_OLDER_MESSAGES = 4
-COMPACTION_TRIGGER_TOKENS = 2_500
+COMPACTION_MIN_OLDER_MESSAGES = 6
+COMPACTION_TRIGGER_TOKENS = 4_500
 MAX_SUMMARY_CHARS = 2_500
-MAX_REFERENCED_DOCS = 12
+MAX_REFERENCED_DOCS = 8
 
 _COMPACTION_SYSTEM_PROMPT = (
     "You maintain a concise, factual rolling memory for an enterprise document Q&A session.\n"
@@ -41,7 +42,24 @@ _COMPACTION_SYSTEM_PROMPT = (
 def estimate_tokens(text: str) -> int:
     if not text:
         return 0
-    return max(1, len(text) // 4)
+    # Measured ~3.2 chars/token for prose and ~2.7 for UUIDs; ``// 4`` undercounts
+    # real prompt cost by 25-50%, which lets histories overshoot the budget.
+    return max(1, (len(text) + 2) // 3)
+
+
+def _normalise_doc_source(source: Any) -> tuple[tuple[str, str], dict[str, Any]] | None:
+    if not isinstance(source, dict):
+        return None
+    doc_id = source.get("document_id")
+    ws_id = source.get("workspace_id")
+    filename = source.get("filename")
+    if not isinstance(doc_id, str) or not isinstance(ws_id, str) or not doc_id or not ws_id:
+        return None
+    return (ws_id, doc_id), {
+        "document_id": doc_id,
+        "workspace_id": ws_id,
+        "filename": str(filename or ""),
+    }
 
 
 def merge_referenced_docs(
@@ -50,31 +68,129 @@ def merge_referenced_docs(
     *,
     max_docs: int = MAX_REFERENCED_DOCS,
 ) -> list[dict[str, Any]]:
-    merged: list[dict[str, Any]] = []
-    seen: set[tuple[str, str]] = set()
+    """Merge newly referenced documents into a stable, append-ordered list.
 
-    for source in [*new_sources, *existing]:
-        if not isinstance(source, dict):
+    ``existing`` keeps its order, newly seen documents are appended at the end,
+    and re-citing an already tracked document only refreshes its filename in
+    place. This keeps the serialized session metadata (and therefore the warm
+    prompt prefix) stable across turns.
+    """
+    merged: list[dict[str, Any]] = []
+    positions: dict[tuple[str, str], int] = {}
+
+    for source in existing:
+        normalised = _normalise_doc_source(source)
+        if normalised is None:
             continue
-        doc_id = source.get("document_id")
-        ws_id = source.get("workspace_id")
-        filename = source.get("filename")
-        if not isinstance(doc_id, str) or not isinstance(ws_id, str) or not doc_id or not ws_id:
+        key, entry = normalised
+        if key in positions:
             continue
-        key = (ws_id, doc_id)
-        if key in seen:
+        positions[key] = len(merged)
+        merged.append(entry)
+
+    for source in new_sources:
+        normalised = _normalise_doc_source(source)
+        if normalised is None:
             continue
-        seen.add(key)
-        merged.append(
-            {
-                "document_id": doc_id,
-                "workspace_id": ws_id,
-                "filename": str(filename or ""),
-            }
-        )
-        if len(merged) >= max_docs:
-            break
+        key, entry = normalised
+        position = positions.get(key)
+        if position is not None:
+            if entry["filename"]:
+                merged[position]["filename"] = entry["filename"]
+            continue
+        positions[key] = len(merged)
+        merged.append(entry)
+
+    if max_docs <= 0:
+        return []
+    if len(merged) > max_docs:
+        merged = merged[-max_docs:]
     return merged
+
+
+@dataclass(frozen=True)
+class SessionContextParts:
+    """Prompt components for one agent turn, split by how stable they are.
+
+    ``summary_prompt`` only changes when compaction advances an epoch, while
+    ``turn_context`` can change every turn. Keeping them separate lets callers
+    place the stable block where a gateway's prefix cache can reuse it.
+    """
+
+    history: list[dict[str, str]]
+    summary_prompt: str | None
+    turn_context: str | None
+
+
+def _recent_history(
+    dialogue: Sequence[AgentMessage],
+    *,
+    token_budget: int,
+) -> list[dict[str, str]]:
+    selected_reversed: list[AgentMessage] = []
+    used_tokens = 0
+    for msg in reversed(dialogue):
+        cost = estimate_tokens(msg.content) + 8
+        if len(selected_reversed) >= MIN_RECENT_MESSAGES and used_tokens + cost > token_budget:
+            break
+        selected_reversed.append(msg)
+        used_tokens += cost
+    return [{"role": msg.role, "content": msg.content} for msg in reversed(selected_reversed)]
+
+
+def build_session_context_parts(
+    agent_session: AgentSession,
+    messages: Sequence[AgentMessage],
+    *,
+    exclude_message_id: UUID | None = None,
+    token_budget: int = DEFAULT_HISTORY_TOKEN_BUDGET,
+) -> SessionContextParts:
+    """Return the history and prompt blocks for the next agent run."""
+    dialogue = [
+        msg
+        for msg in messages
+        if msg.role in (AGENT_MESSAGE_USER, AGENT_MESSAGE_ASSISTANT)
+        and msg.id != exclude_message_id
+        and msg.content.strip()
+    ]
+
+    summary = agent_session.summary.strip() if agent_session.summary else ""
+    if summary:
+        # Summarised turns are already billed through ``summary``; resending
+        # them as history double-bills the prompt and makes the history slide
+        # by one message per turn instead of staying fixed per compaction epoch.
+        through_seq = int(agent_session.summary_through_seq or 0)
+        uncompacted = [msg for msg in dialogue if msg.seq > through_seq]
+        if len(uncompacted) < MIN_RECENT_MESSAGES and len(dialogue) >= MIN_RECENT_MESSAGES:
+            uncompacted = dialogue[-MIN_RECENT_MESSAGES:]
+        dialogue = uncompacted
+
+    history = _recent_history(dialogue, token_budget=token_budget)
+
+    summary_prompt: str | None = None
+    if summary:
+        summary_prompt = (
+            "Earlier conversation summary (context only; verify factual claims with tools):\n"
+            + summary
+        )
+
+    turn_context: str | None = None
+    referenced = (agent_session.referenced_docs or [])[-MAX_REFERENCED_DOCS:]
+    doc_lines = [
+        f"- {entry.get('filename') or 'document'} (document_id={entry['document_id']})"
+        for entry in referenced
+        if isinstance(entry, dict) and entry.get("document_id")
+    ]
+    if doc_lines:
+        turn_context = "Recently referenced documents (re-verify via tools):\n" + "\n".join(
+            doc_lines
+        )
+
+    return SessionContextParts(
+        history=history,
+        summary_prompt=summary_prompt,
+        turn_context=turn_context,
+    )
 
 
 def build_session_context(
@@ -85,48 +201,14 @@ def build_session_context(
     token_budget: int = DEFAULT_HISTORY_TOKEN_BUDGET,
 ) -> tuple[list[dict[str, str]], str | None]:
     """Return ``(history_messages, session_context_prompt)`` for the next agent run."""
-    dialogue = [
-        msg
-        for msg in messages
-        if msg.role in (AGENT_MESSAGE_USER, AGENT_MESSAGE_ASSISTANT)
-        and msg.id != exclude_message_id
-        and msg.content.strip()
-    ]
-
-    selected_reversed: list[AgentMessage] = []
-    used_tokens = 0
-    for msg in reversed(dialogue):
-        cost = estimate_tokens(msg.content) + 8
-        if len(selected_reversed) >= MIN_RECENT_MESSAGES and used_tokens + cost > token_budget:
-            break
-        selected_reversed.append(msg)
-        used_tokens += cost
-
-    history = [{"role": msg.role, "content": msg.content} for msg in reversed(selected_reversed)]
-
-    context_blocks: list[str] = []
-    if agent_session.summary and agent_session.summary.strip():
-        context_blocks.append(
-            "Earlier conversation summary (context only; verify factual claims with tools):\n"
-            f"{agent_session.summary.strip()}"
-        )
-
-    referenced = agent_session.referenced_docs or []
-    if referenced:
-        doc_lines = [
-            f"- {entry.get('filename') or 'document'} "
-            f"(document_id={entry['document_id']}, workspace_id={entry['workspace_id']})"
-            for entry in referenced[:MAX_REFERENCED_DOCS]
-            if isinstance(entry, dict) and entry.get("document_id") and entry.get("workspace_id")
-        ]
-        if doc_lines:
-            context_blocks.append(
-                "Documents recently referenced in this session (re-verify access via tools):\n"
-                + "\n".join(doc_lines)
-            )
-
-    session_context = "\n\n".join(context_blocks) if context_blocks else None
-    return history, session_context
+    parts = build_session_context_parts(
+        agent_session,
+        messages,
+        exclude_message_id=exclude_message_id,
+        token_budget=token_budget,
+    )
+    blocks = [block for block in (parts.summary_prompt, parts.turn_context) if block]
+    return parts.history, ("\n\n".join(blocks) if blocks else None)
 
 
 async def maybe_compact_session_summary(
@@ -184,9 +266,9 @@ async def maybe_compact_session_summary(
     user_prompt = "\n\n".join(prompt_parts)
 
     provider = (
-        provider_factory(config, str(session_id))
+        provider_factory(config, f"{session_id}:compaction")
         if provider_factory is not None
-        else provider_for(config, str(session_id))
+        else provider_for(config, f"{session_id}:compaction")
     )
     try:
         turn = await provider.complete(

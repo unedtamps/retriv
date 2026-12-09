@@ -7,33 +7,115 @@ from app.retrieval.navigation import DocumentOutline
 from app.retrieval.schemas import ContextSource, NavigationWindow
 
 
-def format_context(sources: list[ContextSource], indices: dict[UUID, int]) -> str:
-    sections: list[str] = []
+def _page_label(source: ContextSource) -> str:
+    return ", ".join(str(page) for page in source.page_numbers) or "unknown"
+
+
+def _filename_label(source: ContextSource) -> str:
+    return json.dumps(source.filename or "unknown", ensure_ascii=True)
+
+
+def _section_label(source: ContextSource) -> str:
+    if not source.section_path:
+        return ""
+    return f" section={json.dumps(list(source.section_path), ensure_ascii=True)}"
+
+
+def _version_label(source: ContextSource) -> str:
+    if not source.version_status:
+        return ""
+    version = f" version={source.version_status}"
+    if source.version_status == "superseded" and source.latest_document_id is not None:
+        latest_name = json.dumps(source.latest_filename or "unknown", ensure_ascii=True)
+        version += f" latest_document_id={source.latest_document_id} latest_filename={latest_name}"
+    return version
+
+
+def format_context(
+    sources: list[ContextSource],
+    indices: dict[UUID, int],
+    *,
+    already_seen: set[UUID] | None = None,
+    already_seen_docs: set[tuple[UUID, UUID]] | None = None,
+) -> str:
+    """Render retrieved chunks for the model, compacting repeated metadata.
+
+    Chunks from one document that arrive together share a single
+    ``<untrusted_document_text>`` envelope, and the document-level metadata
+    (filename, workspace_id, document_id, version) is written once. A chunk
+    the caller already showed in an earlier call (``already_seen``) collapses
+    to a one-line back-reference, and a document whose ids were already shown
+    in an earlier call (``already_seen_docs``) omits the repeated UUIDs.
+    """
+    seen_before = already_seen or set()
+    pieces: list[str] = []
+    open_doc: tuple[UUID, UUID] | None = None
+    seen_docs: set[tuple[UUID, UUID]] = set(already_seen_docs or ())
+    last_section_by_doc: dict[tuple[UUID, UUID], tuple[str, ...]] = {}
+
+    def add(text: str) -> None:
+        if pieces:
+            pieces.append("\n\n")
+        pieces.append(text)
+
+    def close_envelope() -> None:
+        nonlocal open_doc
+        if open_doc is not None:
+            pieces.append("\n</untrusted_document_text>")
+            open_doc = None
+
     for source in sources:
         index = indices[source.chunk_id]
-        pages = ", ".join(str(page) for page in source.page_numbers) or "unknown"
-        filename = json.dumps(source.filename or "unknown", ensure_ascii=True)
-        section = (
-            f" section={json.dumps(source.section_path, ensure_ascii=True)}"
-            if source.section_path
-            else ""
-        )
+        pages = _page_label(source)
         kind = " kind=heading" if source.is_heading_only else ""
-        version = ""
-        if source.version_status:
-            version = f" version={source.version_status}"
-            if source.version_status == "superseded" and source.latest_document_id is not None:
-                latest_name = json.dumps(source.latest_filename or "unknown", ensure_ascii=True)
-                version += (
-                    f" latest_document_id={source.latest_document_id} latest_filename={latest_name}"
-                )
-        sections.append(
-            f"[{index}] filename={filename} page_number={pages}{section}{kind}{version} "
-            f"ordinal={source.ordinal} workspace_id={source.workspace_id} "
-            f"document_id={source.document_id}\n"
-            f"<untrusted_document_text>\n{escape(source.text)}\n</untrusted_document_text>"
-        )
-    return "\n\n".join(sections)
+
+        if source.chunk_id in seen_before:
+            close_envelope()
+            add(
+                f"[{index}] filename={_filename_label(source)} page_number={pages} "
+                f"ordinal={source.ordinal} (already shown above)"
+            )
+            continue
+
+        doc_key = (source.workspace_id, source.document_id)
+        section = _section_label(source)
+        section_path = tuple(source.section_path)
+
+        if doc_key not in seen_docs:
+            close_envelope()
+            add(
+                f"[{index}] filename={_filename_label(source)} page_number={pages}{section}{kind}"
+                f"{_version_label(source)} ordinal={source.ordinal} "
+                f"workspace_id={source.workspace_id} document_id={source.document_id}\n"
+                f"<untrusted_document_text>\n{escape(source.text)}"
+            )
+            seen_docs.add(doc_key)
+            last_section_by_doc[doc_key] = section_path
+            open_doc = doc_key
+            continue
+
+        repeated_section = "" if last_section_by_doc.get(doc_key) == section_path else section
+        if open_doc == doc_key:
+            # Contiguous with the chunk above: keep the same text envelope and
+            # write only the per-chunk label.
+            add(
+                f"[{index}] page_number={pages}{repeated_section}{kind} "
+                f"ordinal={source.ordinal}\n{escape(source.text)}"
+            )
+        else:
+            # The document reappears later in the batch: open a fresh envelope,
+            # but repeat only the filename, not the ids or version.
+            close_envelope()
+            add(
+                f"[{index}] filename={_filename_label(source)} page_number={pages}"
+                f"{repeated_section}{kind} ordinal={source.ordinal}\n"
+                f"<untrusted_document_text>\n{escape(source.text)}"
+            )
+        last_section_by_doc[doc_key] = section_path
+        open_doc = doc_key
+
+    close_envelope()
+    return "".join(pieces)
 
 
 def navigation_hint(sources: list[ContextSource], indices: dict[UUID, int]) -> str:
@@ -108,6 +190,11 @@ class CitationIndex:
     def __init__(self, start: int = 1) -> None:
         self._next = start
         self._by_chunk: dict[UUID, int] = {}
+        self._seen_docs: set[tuple[UUID, UUID]] = set()
+
+    @property
+    def seen_docs(self) -> set[tuple[UUID, UUID]]:
+        return set(self._seen_docs)
 
     def indices_for(self, sources: Iterable[ContextSource]) -> dict[UUID, int]:
         indices: dict[UUID, int] = {}
@@ -117,8 +204,24 @@ class CitationIndex:
                 label = self._next
                 self._next += 1
                 self._by_chunk[source.chunk_id] = label
+            self._seen_docs.add((source.workspace_id, source.document_id))
             indices[source.chunk_id] = label
         return indices
+
+    def assign(self, sources: Iterable[ContextSource]) -> tuple[dict[UUID, int], set[UUID]]:
+        """Register ``sources`` and report which were already shown before.
+
+        The mapping is identical to :meth:`indices_for`; the second element is
+        the set of chunk ids that were already registered *before* this call,
+        so the caller can render those as compact back-references.
+        """
+        source_list = list(sources)
+        seen_in_prior = set(self._by_chunk)
+        indices = self.indices_for(source_list)
+        already_seen = {
+            source.chunk_id for source in source_list if source.chunk_id in seen_in_prior
+        }
+        return indices, already_seen
 
 
 def format_outline(outline: DocumentOutline) -> str:

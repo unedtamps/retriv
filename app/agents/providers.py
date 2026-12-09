@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from urllib.parse import urlparse
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,24 @@ def session_header_for(provider: str) -> str | None:
     """
     preset = BUILTIN_PROVIDERS.get(provider)
     return preset.session_header if preset is not None else None
+
+
+def prompt_cache_key_for(provider: str, base_url: str, session_id: str | None) -> str | None:
+    """Stable prompt-cache routing key for providers that accept it.
+
+    Only ``api.openai.com`` honors ``prompt_cache_key``; other OpenAI-compatible
+    gateways (DeepSeek, OpenCode Go, or unknown custom hosts) may reject
+    unrecognized request fields with HTTP 400.
+    """
+    if not session_id or not session_id.strip():
+        return None
+    if provider in BUILTIN_PROVIDERS:
+        preset_host = urlparse(BUILTIN_PROVIDERS[provider].base_url).hostname
+        if preset_host != "api.openai.com":
+            return None
+    if urlparse(base_url).hostname == "api.openai.com":
+        return f"retriv:{session_id}"
+    return None
 
 
 def resolve_base_url(provider: str, base_url: str | None) -> str:

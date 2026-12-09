@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agents.chat import ChatProvider
 from app.agents.context import (
-    build_session_context,
+    build_session_context_parts,
     maybe_compact_session_summary,
     merge_referenced_docs,
 )
@@ -278,7 +278,7 @@ class AgentRunManager:
                         )
                     ).all()
                 )
-                history, session_context = build_session_context(
+                ctx = build_session_context_parts(
                     agent_session,
                     messages,
                     exclude_message_id=user_message_id,
@@ -293,11 +293,12 @@ class AgentRunManager:
             async for event in run_agent(
                 provider=provider,
                 kit=kit,
-                history=history,
+                history=ctx.history,
                 message=message,
                 max_turns=settings.agent_max_turns,
                 resume_context=resume_context,
-                session_context=session_context,
+                session_summary=ctx.summary_prompt,
+                turn_context=ctx.turn_context,
             ):
                 event_type = str(event.get("type") or "")
                 if event_type == "message_delta":
@@ -332,6 +333,12 @@ class AgentRunManager:
 
                 if event_type == "final":
                     completed = True
+                    usage = event.get("usage")
+                    if isinstance(usage, dict):
+                        logger.info(
+                            "Agent run usage",
+                            extra={"run_id": str(run_id), "session_id": str(session_id), **usage},
+                        )
                     content = str(event.get("content") or "")
                     sources = list(event.get("sources") or [])
                     visuals = list(event.get("visuals") or [])

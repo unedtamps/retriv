@@ -24,9 +24,70 @@ class ToolCall:
 
 
 @dataclass(frozen=True)
+class UsageStats:
+    """Token counts and prompt-cache telemetry for one or more model turns."""
+
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cached_tokens: int = 0
+    cache_write_tokens: int = 0
+
+    def add(self, other: "UsageStats | None") -> "UsageStats":
+        if other is None:
+            return self
+        return UsageStats(
+            prompt_tokens=self.prompt_tokens + other.prompt_tokens,
+            completion_tokens=self.completion_tokens + other.completion_tokens,
+            cached_tokens=self.cached_tokens + other.cached_tokens,
+            cache_write_tokens=self.cache_write_tokens + other.cache_write_tokens,
+        )
+
+    @property
+    def cache_hit_ratio(self) -> float:
+        return self.cached_tokens / self.prompt_tokens if self.prompt_tokens > 0 else 0.0
+
+
+def _non_neg_int(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+def _parse_usage(raw: Any) -> UsageStats | None:
+    if not isinstance(raw, dict):
+        return None
+    prompt = _non_neg_int(raw.get("prompt_tokens"))
+    completion = _non_neg_int(raw.get("completion_tokens"))
+    details = raw.get("prompt_tokens_details")
+    details_cached = details.get("cached_tokens") if isinstance(details, dict) else None
+    cached = next(
+        (
+            value
+            for value in (
+                _non_neg_int(details_cached),
+                _non_neg_int(raw.get("prompt_cache_hit_tokens")),
+                _non_neg_int(raw.get("cache_read_input_tokens")),
+            )
+            if value is not None
+        ),
+        None,
+    )
+    cache_write = _non_neg_int(raw.get("cache_creation_input_tokens"))
+    if prompt is None and completion is None and cached is None and cache_write is None:
+        return None
+    return UsageStats(
+        prompt_tokens=prompt or 0,
+        completion_tokens=completion or 0,
+        cached_tokens=cached or 0,
+        cache_write_tokens=cache_write or 0,
+    )
+
+
+@dataclass(frozen=True)
 class ChatTurn:
     content: str | None
     tool_calls: list[ToolCall] = field(default_factory=list)
+    usage: UsageStats | None = None
 
 
 class ChatProvider(Protocol):
@@ -42,6 +103,8 @@ class ChatProvider(Protocol):
 
 
 class OpenAICompatibleChatProvider:
+    supports_tool_choice: bool = True
+
     def __init__(
         self,
         *,
@@ -51,10 +114,13 @@ class OpenAICompatibleChatProvider:
         timeout_seconds: float = 180.0,
         session_header: str | None = None,
         session_id: str | None = None,
+        prompt_cache_key: str | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._url = chat_completions_url(base_url)
         self._model = model
+        self._prompt_cache_key = prompt_cache_key or None
+        self._stream_options_supported = True
         headers = {"Authorization": f"Bearer {api_key}"}
         if session_header and session_id:
             headers[session_header] = session_id
@@ -73,13 +139,16 @@ class OpenAICompatibleChatProvider:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
         temperature: float | None = None,
+        tool_choice: str | None = None,
     ) -> ChatTurn:
         body: dict[str, Any] = {"model": self._model, "messages": messages}
         if temperature is not None:
             body["temperature"] = temperature
         if tools:
             body["tools"] = tools
-            body["tool_choice"] = "auto"
+            body["tool_choice"] = tool_choice or "auto"
+        if self._prompt_cache_key is not None:
+            body["prompt_cache_key"] = self._prompt_cache_key
         parsed = await self._post(body)
         return self._read_turn(parsed)
 
@@ -88,6 +157,7 @@ class OpenAICompatibleChatProvider:
         *,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
+        tool_choice: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """One model turn over a streaming response.
 
@@ -106,27 +176,45 @@ class OpenAICompatibleChatProvider:
         }
         if tools:
             body["tools"] = tools
-            body["tool_choice"] = "auto"
+            body["tool_choice"] = tool_choice or "auto"
+        if self._prompt_cache_key is not None:
+            body["prompt_cache_key"] = self._prompt_cache_key
 
         async def frames() -> AsyncIterator[dict[str, Any]]:
             try:
-                async with self._client.stream("POST", self._url, json=body) as response:
-                    if response.status_code >= 400:
-                        await response.aread()
-                        raise self._error_for_status(response)
-                    async for line in response.aiter_lines():
-                        if not line.startswith("data:"):
-                            continue
-                        payload = line[len("data:") :].strip()
-                        if not payload or payload == "[DONE]":
-                            continue
-                        try:
-                            yield json.loads(payload)
-                        except ValueError as exc:
-                            raise ChatProviderError(
-                                "The model endpoint streamed a frame that is not JSON",
-                                retryable=True,
-                            ) from exc
+                for attempt in range(2):
+                    request_body = dict(body)
+                    sent_stream_options = self._stream_options_supported and attempt == 0
+                    if sent_stream_options:
+                        request_body["stream_options"] = {"include_usage": True}
+                    retry_without_stream_options = False
+                    async with self._client.stream(
+                        "POST", self._url, json=request_body
+                    ) as response:
+                        if response.status_code >= 400:
+                            await response.aread()
+                            if sent_stream_options and response.status_code in {400, 422}:
+                                # Strict gateways reject stream_options with 400/422; remember
+                                # that and retry once without it before any delta is yielded.
+                                self._stream_options_supported = False
+                                retry_without_stream_options = True
+                            else:
+                                raise self._error_for_status(response)
+                        if not retry_without_stream_options:
+                            async for line in response.aiter_lines():
+                                if not line.startswith("data:"):
+                                    continue
+                                payload = line[len("data:") :].strip()
+                                if not payload or payload == "[DONE]":
+                                    continue
+                                try:
+                                    yield json.loads(payload)
+                                except ValueError as exc:
+                                    raise ChatProviderError(
+                                        "The model endpoint streamed a frame that is not JSON",
+                                        retryable=True,
+                                    ) from exc
+                            return
             except httpx.TimeoutException as exc:
                 raise ChatProviderError("The model endpoint timed out", retryable=True) from exc
             except httpx.HTTPError as exc:
@@ -138,10 +226,14 @@ class OpenAICompatibleChatProvider:
         fragments: dict[int, dict[str, Any]] = {}
         fragment_order: list[int] = []
         answered_by: str | None = None
+        latest_usage: UsageStats | None = None
         async for frame in frames():
             model = frame.get("model")
             if isinstance(model, str) and model.strip():
                 answered_by = model.strip()
+            frame_usage = _parse_usage(frame.get("usage"))
+            if frame_usage is not None:
+                latest_usage = frame_usage
             choices = frame.get("choices")
             if not isinstance(choices, list) or not choices:
                 continue
@@ -211,7 +303,10 @@ class OpenAICompatibleChatProvider:
                     arguments=arguments,
                 )
             )
-        yield {"kind": "turn", "turn": ChatTurn(content=content, tool_calls=calls)}
+        yield {
+            "kind": "turn",
+            "turn": ChatTurn(content=content, tool_calls=calls, usage=latest_usage),
+        }
 
     async def test_connection(self) -> str:
         """One minimal completion; answers with the model that produced it.
@@ -311,7 +406,11 @@ class OpenAICompatibleChatProvider:
                         arguments=arguments,
                     )
                 )
-        return ChatTurn(content=content, tool_calls=calls)
+        return ChatTurn(
+            content=content,
+            tool_calls=calls,
+            usage=_parse_usage(body.get("usage")),
+        )
 
     def _error_for_status(self, response: httpx.Response) -> ChatProviderError:
         status = response.status_code

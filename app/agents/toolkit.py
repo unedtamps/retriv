@@ -127,6 +127,28 @@ def _served_sources(
     )
 
 
+def _format_served_context(
+    sources: list[ContextSource],
+    *,
+    start_index: int,
+    citations: CitationIndex | None,
+) -> tuple[str, dict[UUID, int]]:
+    if citations is not None:
+        seen_docs: set[tuple[UUID, UUID]] | None = citations.seen_docs
+        indices, already_seen = citations.assign(sources)
+    else:
+        seen_docs = None
+        indices = CitationIndex(start_index).indices_for(sources)
+        already_seen = None
+    body = format_context(
+        sources,
+        indices,
+        already_seen=already_seen,
+        already_seen_docs=seen_docs,
+    )
+    return body, indices
+
+
 async def _scoped_document(
     session: AsyncSession,
     *,
@@ -222,9 +244,10 @@ class AgentToolKit:
         )
         if not sources:
             return ToolOutcome(text="No relevant sources were found.")
-        registry = citations if citations is not None else CitationIndex(start_index)
-        indices = registry.indices_for(sources)
-        parts = [format_context(sources, indices)]
+        body, indices = _format_served_context(
+            sources, start_index=start_index, citations=citations
+        )
+        parts = [body]
         for extra_hint in (navigation_hint(sources, indices), version_hint(sources, indices)):
             if extra_hint:
                 parts.append(extra_hint)
@@ -259,9 +282,10 @@ class AgentToolKit:
                     "for a paraphrase."
                 )
             )
-        registry = citations if citations is not None else CitationIndex(start_index)
-        indices = registry.indices_for(sources)
-        parts = [format_context(sources, indices)]
+        body, indices = _format_served_context(
+            sources, start_index=start_index, citations=citations
+        )
+        parts = [body]
         v_hint = version_hint(sources, indices)
         if v_hint:
             parts.append(v_hint)
@@ -289,9 +313,10 @@ class AgentToolKit:
         )
         if not window.sources:
             return ToolOutcome(text=navigation_footer(window))
-        registry = citations if citations is not None else CitationIndex(start_index)
-        indices = registry.indices_for(window.sources)
-        parts = [format_context(window.sources, indices)]
+        body, indices = _format_served_context(
+            window.sources, start_index=start_index, citations=citations
+        )
+        parts = [body]
         v_hint = version_hint(window.sources, indices)
         if v_hint:
             parts.append(v_hint)
@@ -606,9 +631,9 @@ class AgentToolKit:
             sources = [
                 result.as_source(filenames.get(result.document_id)) for result in outcome.sources
             ]
-            registry = citations if citations is not None else CitationIndex(start_index)
-            indices = registry.indices_for(sources)
-            body = format_context(sources, indices)
+            body, indices = _format_served_context(
+                sources, start_index=start_index, citations=citations
+            )
             return ToolOutcome(
                 text=f"{body}{computed}",
                 sources=_served_sources(sources, indices),
