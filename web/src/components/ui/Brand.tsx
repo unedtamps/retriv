@@ -1,23 +1,32 @@
-const MARK_PATH =
-  'M20.6 5.9H12.85c-.31 0-.6-.13-.8-.37L10.66 3.9A1.55 1.55 0 0 0 9.47 3.35H3.4A1.65 1.65 0 0 0 1.75 5v13.35A1.65 1.65 0 0 0 3.4 20h17.2a1.65 1.65 0 0 0 1.65-1.65V7.55A1.65 1.65 0 0 0 20.6 5.9ZM12 8.5c.26 0 .51.1.69.29l2.93 3.08c.5.53.13 1.41-.59 1.41h-1.62v3.1c0 .59-.48 1.07-1.07 1.07h-.68c-.59 0-1.07-.48-1.07-1.07v-3.1H8.97c-.72 0-1.09-.88-.59-1.41l2.93-3.08c.18-.19.43-.29.69-.29Z'
-
 export function BrandMark({
-  size = 15,
+  size = 28,
   inverted = false,
 }: {
   size?: number
   inverted?: boolean
 }) {
   return (
-    <span
-      className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg ${
-        inverted ? 'bg-white text-[#171717]' : 'bg-ink text-paper'
-      }`}
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 64 64"
+      width={size}
+      height={size}
+      className="shrink-0"
     >
-      <svg aria-hidden="true" viewBox="0 0 24 24" width={size} height={size} fill="currentColor">
-        <path fillRule="evenodd" d={MARK_PATH} />
-      </svg>
-    </span>
+      <rect
+        x="1"
+        y="1"
+        width="62"
+        height="62"
+        rx="14"
+        fill="#141615"
+        stroke={inverted ? '#3B423F' : '#282D2B'}
+        strokeWidth="2"
+      />
+      <path fill="#F7F9F8" d="M13 13H47.5L40 20.5H20.5V40L13 47.5Z" />
+      <path fill="#F7F9F8" d="M51 51H16.5L24 43.5H43.5V24L51 16.5Z" />
+      <rect x="25" y="25" width="14" height="14" fill="#10B981" />
+    </svg>
   )
 }
 
