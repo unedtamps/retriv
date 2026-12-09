@@ -402,6 +402,8 @@ async def test_agent_harness_recovers_when_create_visual_args_are_invalid(
     tool_results = [event for event in events if event["type"] == "tool_result"]
     assert tool_results[0]["preview"].startswith("Rejected: Invalid visual specification:")
     assert "Visual vis-1 created" in tool_results[1]["preview"]
+    assert "Already rendered to the user as an interactive card." in tool_results[1]["preview"]
+    assert "Do not repeat its table or rows in Markdown" in tool_results[1]["preview"]
     assert events[-1]["type"] == "final"
     assert len(events[-1]["visuals"]) == 1
     assert events[-1]["visuals"][0]["title"] == "Fixed"

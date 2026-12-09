@@ -235,6 +235,25 @@ export function useAgentConversation(onUnauthorized: () => void, ownerId?: strin
           const sources = event.type === 'final' ? event.sources : undefined
           const visuals = event.type === 'final' ? event.visuals : undefined
           setItems((current) => {
+            if (event.type === 'final') {
+              let lastUserIdx = -1
+              for (let i = current.length - 1; i >= 0; i -= 1) {
+                if (current[i].kind === 'user') {
+                  lastUserIdx = i
+                  break
+                }
+              }
+              let lastStreamingText = ''
+              const cleaned = current.filter((item, index) => {
+                if (index <= lastUserIdx || item.kind !== 'assistant') return true
+                if (item.streaming === true) lastStreamingText = item.text
+                return false
+              })
+              return [
+                ...cleaned,
+                { kind: 'assistant', text: event.content ?? lastStreamingText, sources, visuals },
+              ]
+            }
             const last = current[current.length - 1]
             if (last !== undefined && last.kind === 'assistant' && last.streaming === true) {
               return [

@@ -391,4 +391,8 @@ def summarize_visual(spec: VisualSpec) -> str:
         parts.append(f"Unit: {spec.unit}")
     if spec.citations:
         parts.append("Citations: " + ", ".join(f"[{c}]" for c in spec.citations))
+    parts.append(
+        "Already rendered to the user as an interactive card. Do not repeat its table "
+        "or rows in Markdown; only add brief takeaways or extra notes with citations."
+    )
     return "\n".join(parts)

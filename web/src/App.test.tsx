@@ -1194,9 +1194,10 @@ describe('dashboard application', () => {
     expect(await screen.findByText('find_documents')).toBeInTheDocument()
   })
 
-  it('settles streamed prose when the turn hands over to tools', async () => {
+  it('shows pre-tool prose while tools run and replaces it with the canonical final answer', async () => {
     window.history.replaceState(null, '', '/dashboard?view=chat')
     installApi(admin, [workspace], undefined, {}, {}, {}, {}, {
+      holdBeforeFinalMs: 250,
       preToolDeltas: ["I'll locate the prospectus and dig into its risk factors."],
       toolCalls: [
         { name: 'find_documents', arguments: { pattern: 'risk' }, preview: 'found the 10-K' },
@@ -1218,6 +1219,9 @@ describe('dashboard application', () => {
     )
     const transcript = screen.getByTestId('chat-transcript')
     expect(within(transcript).getByText(/The workspace holds one report\./)).toBeInTheDocument()
+    expect(
+      within(transcript).queryByText("I'll locate the prospectus and dig into its risk factors."),
+    ).not.toBeInTheDocument()
     expect(transcript.querySelector('.animate-pulse')).toBeNull()
   })
 

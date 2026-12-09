@@ -125,6 +125,114 @@ function formatDuration(call: ToolStep, running: boolean): string {
   return `${(call.durationMs / 1000).toFixed(1)}s`
 }
 
+const TABLE_SEPARATOR_RE = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/
+
+function normalizeTableText(value: unknown): string {
+  if (value === null || value === undefined) return ''
+  return String(value)
+    .toLowerCase()
+    .replace(/\[(\d+)\]/g, '')
+    .replace(/[*_`~]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+}
+
+function splitMarkdownTableRow(line: string): string[] {
+  const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '')
+  return trimmed.split('|').map((cell) => cell.trim())
+}
+
+function matchesTableVisual(
+  headers: string[],
+  rows: string[][],
+  visual: AgentVisualSpec,
+): boolean {
+  if (visual.kind !== 'table') return false
+  const visualHeaders = (visual.columns ?? []).map((col) => normalizeTableText(col.label))
+  const mdHeaders = headers.map((header) => normalizeTableText(header))
+
+  if (visualHeaders.length >= 2 && visualHeaders.length === mdHeaders.length) {
+    let matchedHeaders = 0
+    for (let i = 0; i < visualHeaders.length; i += 1) {
+      const vh = visualHeaders[i]
+      const mh = mdHeaders[i]
+      if (vh !== '' && mh !== '' && (vh === mh || vh.includes(mh) || mh.includes(vh))) {
+        matchedHeaders += 1
+      }
+    }
+    if (matchedHeaders >= Math.ceil(visualHeaders.length / 2)) {
+      return true
+    }
+  }
+
+  const visualFirstCells = new Set(
+    (visual.rows ?? [])
+      .map((row) => normalizeTableText(row[0]))
+      .filter((cell) => cell !== ''),
+  )
+  if (visualFirstCells.size === 0 || rows.length === 0) return false
+  let matchedRows = 0
+  for (const row of rows) {
+    const first = normalizeTableText(row[0])
+    if (first !== '' && visualFirstCells.has(first)) {
+      matchedRows += 1
+    }
+  }
+  return matchedRows >= Math.ceil(rows.length / 2)
+}
+
+export function stripDuplicateVisualTables(
+  markdown: string,
+  visuals: AgentVisualSpec[],
+): string {
+  const tableVisuals = visuals.filter((visual) => visual.kind === 'table')
+  if (tableVisuals.length === 0 || !markdown.includes('|')) return markdown
+
+  const lines = markdown.split('\n')
+  const output: string[] = []
+  let inFence = false
+  let i = 0
+
+  while (i < lines.length) {
+    const line = lines[i]
+    if (/^\s*(```|~~~)/.test(line)) {
+      inFence = !inFence
+      output.push(line)
+      i += 1
+      continue
+    }
+
+    if (
+      !inFence &&
+      i + 1 < lines.length &&
+      line.includes('|') &&
+      TABLE_SEPARATOR_RE.test(lines[i + 1])
+    ) {
+      const headers = splitMarkdownTableRow(line)
+      if (headers.length >= 2) {
+        const bodyRows: string[][] = []
+        let end = i + 2
+        while (end < lines.length && lines[end].includes('|') && lines[end].trim() !== '') {
+          bodyRows.push(splitMarkdownTableRow(lines[end]))
+          end += 1
+        }
+        if (
+          bodyRows.length > 0 &&
+          tableVisuals.some((visual) => matchesTableVisual(headers, bodyRows, visual))
+        ) {
+          i = end
+          continue
+        }
+      }
+    }
+
+    output.push(line)
+    i += 1
+  }
+
+  return output.join('\n').replace(/\n{3,}/g, '\n\n').trim()
+}
+
 export function ChatAnswerCard({
   calls,
   texts,
@@ -139,7 +247,8 @@ export function ChatAnswerCard({
   const [trailOpen, setTrailOpen] = useState(false)
   const [sourcesOpen, setSourcesOpen] = useState(true)
   const citationPrefix = `citation-${useId().replaceAll(':', '')}`
-  const answer = texts.join('\n\n')
+  const rawAnswer = texts.join('\n\n')
+  const answer = streaming ? rawAnswer : stripDuplicateVisualTables(rawAnswer, visuals)
   const hasAnswer = answer.trim() !== ''
   const sources =
     citedSources === undefined ? parseSources(calls) : serverSources(citedSources)

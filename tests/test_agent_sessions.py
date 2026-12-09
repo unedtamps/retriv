@@ -409,7 +409,7 @@ async def test_context_builder_and_rolling_summary_compaction(
         )
         db.add(row)
         await db.flush()
-        for i in range(1, 13):
+        for i in range(1, 25):
             await append_session_message(
                 db,
                 agent_session=row,
@@ -440,7 +440,7 @@ async def test_context_builder_and_rolling_summary_compaction(
         refreshed = await db.get(AgentSession, session_id)
         assert refreshed is not None
         assert refreshed.summary == "- Discussed DDIA 2026 simplicity section."
-        assert refreshed.summary_through_seq == 6
+        assert refreshed.summary_through_seq == 16
         messages = list(
             (
                 await db.scalars(
@@ -451,7 +451,7 @@ async def test_context_builder_and_rolling_summary_compaction(
             ).all()
         )
         history, preamble = build_session_context(refreshed, messages, token_budget=600)
-        assert len(history) >= 6
+        assert len(history) >= 8
         assert preamble is not None
         assert "DDIA 2026 simplicity" in preamble
         assert "DDIA_2026.pdf" in preamble

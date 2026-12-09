@@ -21,10 +21,11 @@ from app.db.models import (
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_HISTORY_TOKEN_BUDGET = 8_000
-MIN_RECENT_MESSAGES = 6
-COMPACTION_MIN_OLDER_MESSAGES = 6
-COMPACTION_TRIGGER_TOKENS = 4_500
+DEFAULT_HISTORY_TOKEN_BUDGET = 16_000
+MIN_RECENT_MESSAGES = 8
+COMPACTION_MIN_OLDER_MESSAGES = 16
+COMPACTION_MIN_OLDER_TOKENS = 1_500
+COMPACTION_TRIGGER_TOKENS = 8_000
 MAX_SUMMARY_CHARS = 2_500
 MAX_REFERENCED_DOCS = 8
 
@@ -217,6 +218,7 @@ async def maybe_compact_session_summary(
     session_id: UUID,
     config: AgentModelConfig,
     min_older_messages: int = COMPACTION_MIN_OLDER_MESSAGES,
+    min_older_tokens: int = COMPACTION_MIN_OLDER_TOKENS,
     trigger_tokens: int = COMPACTION_TRIGGER_TOKENS,
     provider_factory: Callable[[AgentModelConfig, str], ChatProvider] | None = None,
 ) -> bool:
@@ -252,7 +254,9 @@ async def maybe_compact_session_summary(
         if not older:
             return False
         older_tokens = sum(estimate_tokens(msg.content) for msg in older)
-        if len(older) < min_older_messages and older_tokens < trigger_tokens:
+        by_count = len(older) >= min_older_messages and older_tokens >= min_older_tokens
+        by_tokens = older_tokens >= trigger_tokens
+        if not (by_count or by_tokens):
             return False
 
         prior_summary = (agent_session.summary or "").strip()

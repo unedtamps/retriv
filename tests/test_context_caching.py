@@ -130,13 +130,13 @@ def test_build_session_context_parts_excludes_summarised_turns() -> None:
 
 
 def test_build_session_context_parts_keeps_min_recent_messages_guard() -> None:
-    messages = [_message(seq) for seq in range(1, 9)]
-    session = _session(summary="Everything compacted.", summary_through_seq=6)
+    messages = [_message(seq) for seq in range(1, 11)]
+    session = _session(summary="Everything compacted.", summary_through_seq=8)
 
     parts = build_session_context_parts(session, messages)
 
     assert len(parts.history) >= MIN_RECENT_MESSAGES
-    assert parts.history[-1]["content"].startswith("Turn 8:")
+    assert parts.history[-1]["content"].startswith("Turn 10:")
 
 
 def test_build_session_context_parts_history_is_stable_across_turns() -> None:
@@ -181,12 +181,12 @@ async def test_maybe_compact_session_summary_uses_compaction_session_key(
         row = AgentSession(user_id=entities.user.id, title="Compaction key", referenced_docs=[])
         db.add(row)
         await db.flush()
-        for seq in range(1, 13):
+        for seq in range(1, 25):
             await append_session_message(
                 db,
                 agent_session=row,
                 role=AGENT_MESSAGE_USER if seq % 2 == 1 else AGENT_MESSAGE_ASSISTANT,
-                content=f"Turn {seq}: " + ("analysis " * 25),
+                content=f"Turn {seq}: " + ("detailed analysis " * 25),
                 commit=False,
             )
         await db.commit()
@@ -215,3 +215,123 @@ async def test_maybe_compact_session_summary_uses_compaction_session_key(
     assert seen_session_ids == [f"{session_id}:compaction"]
     assert provider.closed is True
     assert DEFAULT_HISTORY_TOKEN_BUDGET > 0
+
+
+async def test_maybe_compact_skips_short_sessions_to_preserve_prefix_cache(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    entities: SeededEntities,
+) -> None:
+    async with db_session_factory() as db:
+        row = AgentSession(user_id=entities.user.id, title="Moderate chat", referenced_docs=[])
+        db.add(row)
+        await db.flush()
+        for seq in range(1, 17):
+            await append_session_message(
+                db,
+                agent_session=row,
+                role=AGENT_MESSAGE_USER if seq % 2 == 1 else AGENT_MESSAGE_ASSISTANT,
+                content=f"Turn {seq}: " + ("detailed analysis " * 20),
+                commit=False,
+            )
+        await db.commit()
+        session_id = row.id
+
+    called = False
+
+    def factory(_config: AgentModelConfig, _session_key: str) -> FakeChatProvider:
+        nonlocal called
+        called = True
+        return FakeChatProvider([ChatTurn(content="- Should not run.", tool_calls=[])])
+
+    compacted = await maybe_compact_session_summary(
+        db_session_factory,
+        session_id=session_id,
+        config=AgentModelConfig(
+            provider="custom",
+            base_url="https://models.example/v1",
+            api_key="test-key",
+            model="test-model",
+        ),
+        provider_factory=factory,
+    )
+
+    assert compacted is False
+    assert called is False
+
+
+async def test_maybe_compact_skips_many_tiny_messages_below_token_floor(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    entities: SeededEntities,
+) -> None:
+    async with db_session_factory() as db:
+        row = AgentSession(user_id=entities.user.id, title="Short banter", referenced_docs=[])
+        db.add(row)
+        await db.flush()
+        for seq in range(1, 29):
+            await append_session_message(
+                db,
+                agent_session=row,
+                role=AGENT_MESSAGE_USER if seq % 2 == 1 else AGENT_MESSAGE_ASSISTANT,
+                content=f"ok {seq}",
+                commit=False,
+            )
+        await db.commit()
+        session_id = row.id
+
+    called = False
+
+    def factory(_config: AgentModelConfig, _session_key: str) -> FakeChatProvider:
+        nonlocal called
+        called = True
+        return FakeChatProvider([ChatTurn(content="- Should not run.", tool_calls=[])])
+
+    compacted = await maybe_compact_session_summary(
+        db_session_factory,
+        session_id=session_id,
+        config=AgentModelConfig(
+            provider="custom",
+            base_url="https://models.example/v1",
+            api_key="test-key",
+            model="test-model",
+        ),
+        provider_factory=factory,
+    )
+
+    assert compacted is False
+    assert called is False
+
+
+async def test_maybe_compact_triggers_by_token_threshold_on_long_turns(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    entities: SeededEntities,
+) -> None:
+    async with db_session_factory() as db:
+        row = AgentSession(user_id=entities.user.id, title="Deep research", referenced_docs=[])
+        db.add(row)
+        await db.flush()
+        # 16 messages total -> 8 older messages (< 16 count threshold) but > 8,000 tokens.
+        for seq in range(1, 17):
+            await append_session_message(
+                db,
+                agent_session=row,
+                role=AGENT_MESSAGE_USER if seq % 2 == 1 else AGENT_MESSAGE_ASSISTANT,
+                content=f"Turn {seq}: " + ("comprehensive financial analysis " * 110),
+                commit=False,
+            )
+        await db.commit()
+        session_id = row.id
+
+    provider = FakeChatProvider([ChatTurn(content="- Summarized deep research.", tool_calls=[])])
+    compacted = await maybe_compact_session_summary(
+        db_session_factory,
+        session_id=session_id,
+        config=AgentModelConfig(
+            provider="custom",
+            base_url="https://models.example/v1",
+            api_key="test-key",
+            model="test-model",
+        ),
+        provider_factory=lambda _c, _s: provider,
+    )
+
+    assert compacted is True

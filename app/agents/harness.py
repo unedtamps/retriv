@@ -222,12 +222,13 @@ def _tool_specs_tuple(row_queries: bool) -> tuple[dict[str, Any], ...]:
             "function": {
                 "name": "create_visual",
                 "description": (
-                    "Plot chart/table/KPI from tool-returned numbers only (aggregate large sheets "
-                    "with query_rows first). Charts: labels+series[{name,values,color?}]; "
+                    "Plot chart/KPI/exportable numeric table from tool-returned numbers "
+                    "(aggregate large sheets with query_rows first); use Markdown for small "
+                    "text tables, and never repeat a created visual in Markdown. "
+                    "Charts: labels+series[{name,values,color?}]; "
                     "scatter: scatter_series[{name,points:[{x,y,label?}]}]; "
                     "table: columns[{label,align?,format?}]+rows; "
-                    "kpi: metrics[{label,value,delta?,tone?,note?}]. "
-                    "Cite backing labels in citations."
+                    "kpi: metrics[{label,value,delta?,tone?,note?}]. Cite in citations."
                 ),
                 "parameters": {
                     "type": "object",

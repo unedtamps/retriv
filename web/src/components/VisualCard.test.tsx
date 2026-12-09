@@ -1,6 +1,6 @@
 import { fireEvent, render, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
-import { ChatAnswerCard } from './ChatAnswerCard'
+import { ChatAnswerCard, stripDuplicateVisualTables } from './ChatAnswerCard'
 import { VisualCard } from './VisualCard'
 import type { AgentVisualSpec } from '../types'
 
@@ -150,5 +150,45 @@ describe('VisualCard', () => {
       page: 7,
       ordinal: 4,
     })
+  })
+
+  it('strips a duplicate Markdown table when a matching table visual is already shown', () => {
+    const visitingTable: AgentVisualSpec = {
+      id: 'vis-1',
+      kind: 'table',
+      title: 'Jam Melawat',
+      columns: [{ label: 'Bangsal / Unit' }, { label: 'Jam Melawat' }],
+      rows: [
+        ['General Wards (bangsal umum)', '12.00pm - 2.00pm'],
+        ['Intensive Care Unit (ICU)', '12.00pm - 2.00pm'],
+      ],
+      citations: [1],
+    }
+
+    const duplicated = [
+      'Berikut jam melawat menurut panduan [1]:',
+      '',
+      '| Bangsal / Unit | Jam Melawat |',
+      '| --- | --- |',
+      '| General Wards (bangsal umum) | 12.00pm - 2.00pm |',
+      '| Intensive Care Unit (ICU) | 12.00pm - 2.00pm |',
+      '',
+      'Catatan tambahan dari dokumen [1].',
+    ].join('\n')
+
+    const cleaned = stripDuplicateVisualTables(duplicated, [visitingTable])
+    expect(cleaned).toBe(
+      'Berikut jam melawat menurut panduan [1]:\n\nCatatan tambahan dari dokumen [1].',
+    )
+
+    const unrelatedTable = [
+      'Ringkasan kontak:',
+      '',
+      '| Departemen | Ekstensi |',
+      '| --- | --- |',
+      '| Farmasi | 101 |',
+      '| Radiologi | 202 |',
+    ].join('\n')
+    expect(stripDuplicateVisualTables(unrelatedTable, [visitingTable])).toBe(unrelatedTable)
   })
 })
