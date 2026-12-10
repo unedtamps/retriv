@@ -293,29 +293,50 @@ RETRIV_TELEGRAM_OWNER_USER_ID=<retriv-user-uuid>
 RETRIV_TELEGRAM_ALLOWED_CHAT_IDS='[-1001234567890]'
 ```
 
-The bot serves exactly one Telegram owner, mapped to one existing retriv
-user. If a token is set, both owner values are required and the application
-refuses to start without them; any other Telegram sender is refused. The
-owner's retriv account owns every session and supplies the workspace scope,
-so there is no group-chat multi-user sharing to resolve. Create the bot with
-@BotFather and send it a message once. The refusal reply and `/start` both
-print the numeric Telegram user id and chat id. There is no web linking UI in
-v1; the owner pair is operator configuration.
+The optional owner pair is a static bootstrap identity, so that Telegram
+account needs no login. Everyone else connects by sending
+`/login <api-key>` in a **private chat** with the bot. The key must be an
+active retriv API key; the bot deletes the message that carried it, verifies
+it, and binds that Telegram account to the key's retriv user. The plaintext
+key is never stored: the chat mapping keeps only the `api_keys.id` and the
+`users.id`. On every later message the key is loaded again, and a revoked or
+inactive key clears the binding and asks the user to log in again. `/logout`
+also clears it. Because the key's owner supplies the workspace scope, each
+person sees exactly that account's workspaces. Session rows are keyed by
+`(chat id, forum topic/thread id, Telegram user id)`, so two people in one
+group can never share a conversation. Create the bot with @BotFather and send
+it a message once. The login refusal and `/help` both print the numeric
+Telegram user id and chat id.
+
+Commands:
+
+- `/login <api-key>` — connect this Telegram account in a private chat.
+- `/logout` — forget the connection and force `/login` again.
+- `/new` — start a fresh conversation for this chat and Telegram user.
+- `/start`, `/help` — show these instructions and the current ids.
 
 Decisions for v1:
 
-- **Authorization:** one owner pair (`telegram owner id` + retriv user id).
-  Setting a token without the pair is a startup configuration error; every
-  other sender is refused before a run is created. The optional chat ids add
-  a second gate but do not identify anyone.
+- **Authorization:** an optional static owner pair (`telegram owner id` +
+  retriv user id) plus per-user API-key login for everyone else. Setting a
+  token without the owner pair is still a startup configuration error, so a
+  fresh deployment always has one working identity. `/login` is refused in
+  groups, and the key message is deleted on success. Login attempts are rate
+  limited; invalid, revoked and inactive accounts get one generic refusal that
+  never echoes the key. The optional chat ids add a second gate but do not
+  identify anyone.
 - **Transport:** long polling through the Telegram Bot API using the existing
   `httpx` dependency (`getUpdates`), started as an optional lifespan task.
   Webhooks are not built. Run the poller on one API process only: Telegram's
   confirmed offset is global to the bot, so two pollers on one token can
-  starve each other.
-- **Sessions:** one agent session per Telegram chat, keyed by chat id and forum
-  topic/thread id, so different topics stay separate. `/new` starts a fresh
-  session and leaves the old one visible in the existing session storage.
+  starve each other. Updates are dispatched concurrently behind a per-chat
+  lock and a bounded global semaphore, so one long run does not stop other
+  chats from polling or running. Shutdown cancels in-flight handlers.
+- **Sessions:** one agent session per Telegram chat, forum topic/thread and
+  Telegram user, so different topics and different people stay separate.
+  `/new` starts a fresh session and leaves the old one visible in the existing
+  session storage. A `/login` replaces the Telegram user's existing mapping,
+  so switching accounts does not leave the previous account's chats reachable.
 - **Replies:** final answers only; no edit-in-place streaming. A typing action
   is sent while the run executes. Long answers are split on paragraph,
   newline or space boundaries, and code fences are closed and reopened so no
@@ -325,12 +346,15 @@ Decisions for v1:
 - **Failures:** a run failure is surfaced in the chat and stays recorded in
   `agent_runs`/`agent_run_events`. Unauthorized senders and rate-limited
   senders never create a run.
-- **Idempotency:** processed Telegram update ids are persisted in
-  `telegram_processed_updates`, so a retried update cannot start a run twice.
-  The poller handles one update at a time; a long run delays the next chat
-  rather than interleaving two runs in one process. The per-chat rate limit
-  is in memory, so it resets on restart and is enforced per API process; it
-  bounds accidental floods, not abuse.
+- **Idempotency:** an update id is recorded in `telegram_processed_updates`
+  only after its handler completes, and an in-memory guard skips duplicate
+  deliveries while it is in flight. A failed handler is reported to the user,
+  left unrecorded, and can be retried if Telegram redelivers it. The poller
+  still advances its offset when it dispatches, so a process crash after
+  dispatch can lose an update that never completed; that is the documented
+  at-most-once edge across restarts. The per-chat rate limit and login limiter
+  are in memory, so they reset on restart and are enforced per API process;
+  they bound accidental floods, not abuse.
 
 ## Repository map
 

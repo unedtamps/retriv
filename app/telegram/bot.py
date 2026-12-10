@@ -62,6 +62,13 @@ class TelegramSender(Protocol):
         message_thread_id: int | None = None,
     ) -> None: ...
 
+    async def delete_message(
+        self,
+        *,
+        chat_id: int,
+        message_id: int,
+    ) -> None: ...
+
 
 class TelegramUpdates(Protocol):
     async def get_updates(
@@ -138,6 +145,12 @@ class TelegramBot:
         if message_thread_id is not None:
             payload["message_thread_id"] = message_thread_id
         await self._call("sendChatAction", payload)
+
+    async def delete_message(self, *, chat_id: int, message_id: int) -> None:
+        await self._call(
+            "deleteMessage",
+            {"chat_id": chat_id, "message_id": message_id},
+        )
 
     async def aclose(self) -> None:
         for name in _HTTP_LOGGERS:

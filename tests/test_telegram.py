@@ -37,6 +37,7 @@ from app.observability.tracing import (
     configure_tracing,
     shutdown_tracing,
 )
+from app.security.api_keys import mint_api_key, revoke_api_key
 from app.telegram.bot import TelegramApiError, TelegramBot
 from app.telegram.poller import TelegramPoller
 from app.telegram.redaction import redact_telegram_bot_url
@@ -70,6 +71,29 @@ async def _seed_model_config(
             await db.commit()
 
 
+async def _mint_telegram_key(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    user_id: UUID,
+) -> tuple[UUID, str, str]:
+    async with db_session_factory() as db:
+        minted = await mint_api_key(db, user_id=user_id, name="telegram-test")
+        key_id = minted.record.id
+        prefix = minted.record.key_prefix
+        await db.commit()
+    return key_id, prefix, minted.plaintext
+
+
+async def _revoke_telegram_key(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    *,
+    key_id: UUID,
+    user_id: UUID,
+) -> None:
+    async with db_session_factory() as db:
+        assert await revoke_api_key(db, key_id=key_id, user_id=user_id)
+        await db.commit()
+
+
 def _telegram_settings(
     settings: Settings,
     entities: SeededEntities,
@@ -88,6 +112,7 @@ class RecordingBot:
     def __init__(self) -> None:
         self.messages: list[dict[str, Any]] = []
         self.actions: list[dict[str, Any]] = []
+        self.deletions: list[dict[str, Any]] = []
 
     async def send_message(
         self,
@@ -106,6 +131,9 @@ class RecordingBot:
         message_thread_id: int | None = None,
     ) -> None:
         self.actions.append({"chat_id": chat_id, "action": action, "thread_id": message_thread_id})
+
+    async def delete_message(self, *, chat_id: int, message_id: int) -> None:
+        self.deletions.append({"chat_id": chat_id, "message_id": message_id})
 
 
 class FakeRunManager:
@@ -195,10 +223,11 @@ def _message_update(
     telegram_user_id: int = TELEGRAM_USER_ID,
     thread_id: int | None = None,
     is_bot: bool = False,
+    chat_type: str = "private",
 ) -> dict[str, Any]:
     message: dict[str, Any] = {
         "message_id": update_id,
-        "chat": {"id": chat_id, "type": "private"},
+        "chat": {"id": chat_id, "type": chat_type},
         "from": {"id": telegram_user_id, "is_bot": is_bot},
     }
     if text is not None:
@@ -343,6 +372,8 @@ async def test_messages_map_to_one_agent_session_per_chat_and_thread(
         assert len(sessions) == 2
         assert len(mappings) == 2
         assert {mapping.message_thread_id for mapping in mappings} == {0, 77}
+        assert {mapping.telegram_user_id for mapping in mappings} == {TELEGRAM_USER_ID}
+        assert {mapping.api_key_id for mapping in mappings} == {None}
 
 
 async def test_new_command_rotates_the_session_and_keeps_the_old_one(
@@ -366,7 +397,10 @@ async def test_new_command_rotates_the_session_and_keeps_the_old_one(
     async with db_session_factory() as db:
         sessions = list((await db.scalars(select(AgentSession))).all())
         mapping = await db.scalar(
-            select(TelegramChatSession).where(TelegramChatSession.chat_id == CHAT_ID)
+            select(TelegramChatSession).where(
+                TelegramChatSession.chat_id == CHAT_ID,
+                TelegramChatSession.telegram_user_id == TELEGRAM_USER_ID,
+            )
         )
         assert len(sessions) == 2
         assert mapping is not None
@@ -385,7 +419,7 @@ async def test_unauthorized_and_non_text_messages_do_not_start_runs(
 
     await service.handle_update(_message_update(update_id=1, telegram_user_id=999999))
     assert manager.started == []
-    assert "not authorized" in bot.messages[-1]["text"]
+    assert "/login" in bot.messages[-1]["text"]
 
     await service.handle_update(_message_update(update_id=2, text=None))
     assert manager.started == []
@@ -474,6 +508,387 @@ async def test_error_event_is_surfaced_to_the_chat(
     assert "The agent run failed: model exploded" in bot.messages[-1]["text"]
 
 
+async def test_failed_handling_is_not_marked_processed_and_can_retry(
+    settings: Settings,
+    entities: SeededEntities,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await _seed_model_config(db_session_factory)
+
+    class FlakyBot(RecordingBot):
+        def __init__(self) -> None:
+            super().__init__()
+            self.failures = 1
+
+        async def send_message(
+            self,
+            *,
+            chat_id: int,
+            text: str,
+            message_thread_id: int | None = None,
+        ) -> None:
+            if self.failures:
+                self.failures -= 1
+                raise TelegramApiError("temporary send failure")
+            await super().send_message(
+                chat_id=chat_id,
+                text=text,
+                message_thread_id=message_thread_id,
+            )
+
+    bot = FlakyBot()
+    manager = FakeRunManager([_final("answer")])
+    service = _service(settings, entities, db_session_factory, bot, manager)
+    update = _message_update(update_id=51, text="/help")
+
+    await service.handle_update(update)
+
+    async with db_session_factory() as db:
+        assert await db.get(TelegramProcessedUpdate, 51) is None
+
+    await service.handle_update(update)
+
+    async with db_session_factory() as db:
+        assert await db.get(TelegramProcessedUpdate, 51) is not None
+    assert any("/login <api-key>" in message["text"] for message in bot.messages)
+
+
+async def test_login_accepts_a_valid_private_key_and_deletes_the_message(
+    settings: Settings,
+    entities: SeededEntities,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await _seed_model_config(db_session_factory)
+    key_id, prefix, key = await _mint_telegram_key(
+        db_session_factory,
+        entities.second_user.id,
+    )
+    bot = RecordingBot()
+    manager = FakeRunManager([_final("answer")])
+    service = _service(settings, entities, db_session_factory, bot, manager)
+    login_chat = 9001
+    login_user = 777
+
+    await service.handle_update(
+        _message_update(
+            update_id=1,
+            text=f"/login {key}",
+            chat_id=login_chat,
+            telegram_user_id=login_user,
+        )
+    )
+
+    assert bot.deletions == [{"chat_id": login_chat, "message_id": 1}]
+    assert len(bot.messages) == 1
+    assert key not in bot.messages[0]["text"]
+    assert entities.second_user.username in bot.messages[0]["text"]
+    assert prefix in bot.messages[0]["text"]
+    assert manager.started == []
+
+    async with db_session_factory() as db:
+        mapping = await db.scalar(
+            select(TelegramChatSession).where(TelegramChatSession.telegram_user_id == login_user)
+        )
+        assert mapping is not None
+        assert mapping.user_id == entities.second_user.id
+        assert mapping.api_key_id == key_id
+        session = await db.get(AgentSession, mapping.agent_session_id)
+        assert session is not None
+        assert session.user_id == entities.second_user.id
+
+    await service.handle_update(
+        _message_update(
+            update_id=2,
+            text="hello",
+            chat_id=login_chat,
+            telegram_user_id=login_user,
+        )
+    )
+
+    assert len(manager.started) == 1
+    assert manager.started[0]["user_id"] == entities.second_user.id
+
+
+async def test_login_refuses_invalid_keys_and_rate_limits_attempts(
+    settings: Settings,
+    entities: SeededEntities,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await _seed_model_config(db_session_factory)
+    bot = RecordingBot()
+    manager = FakeRunManager([_final("answer")])
+    service = _service(
+        settings,
+        entities,
+        db_session_factory,
+        bot,
+        manager,
+        telegram_login_rate_limit_attempts=1,
+    )
+    invalid_key = "rk_" + "a" * 43
+
+    await service.handle_update(
+        _message_update(
+            update_id=1,
+            text=f"/login {invalid_key}",
+            telegram_user_id=888,
+        )
+    )
+    assert "not valid" in bot.messages[-1]["text"]
+    assert invalid_key not in bot.messages[-1]["text"]
+
+    await service.handle_update(
+        _message_update(
+            update_id=2,
+            text=f"/login {invalid_key}",
+            telegram_user_id=888,
+        )
+    )
+    assert "Too many login attempts" in bot.messages[-1]["text"]
+    assert invalid_key not in bot.messages[-1]["text"]
+
+    async with db_session_factory() as db:
+        assert (
+            await db.scalar(
+                select(TelegramChatSession).where(TelegramChatSession.telegram_user_id == 888)
+            )
+            is None
+        )
+    assert manager.started == []
+
+
+async def test_revoked_key_on_a_later_message_drops_the_mapping(
+    settings: Settings,
+    entities: SeededEntities,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await _seed_model_config(db_session_factory)
+    key_id, _, key = await _mint_telegram_key(db_session_factory, entities.second_user.id)
+    bot = RecordingBot()
+    manager = FakeRunManager([_final("answer")])
+    service = _service(settings, entities, db_session_factory, bot, manager)
+    login_chat = 9002
+    login_user = 778
+
+    await service.handle_update(
+        _message_update(
+            update_id=1,
+            text=f"/login {key}",
+            chat_id=login_chat,
+            telegram_user_id=login_user,
+        )
+    )
+    await _revoke_telegram_key(
+        db_session_factory,
+        key_id=key_id,
+        user_id=entities.second_user.id,
+    )
+
+    await service.handle_update(
+        _message_update(
+            update_id=2,
+            text="still there?",
+            chat_id=login_chat,
+            telegram_user_id=login_user,
+        )
+    )
+
+    assert manager.started == []
+    assert "no longer valid" in bot.messages[-1]["text"]
+    async with db_session_factory() as db:
+        assert (
+            await db.scalar(
+                select(TelegramChatSession).where(
+                    TelegramChatSession.telegram_user_id == login_user
+                )
+            )
+            is None
+        )
+
+
+async def test_login_in_a_group_is_refused_without_using_the_key(
+    settings: Settings,
+    entities: SeededEntities,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await _seed_model_config(db_session_factory)
+    _, _, key = await _mint_telegram_key(db_session_factory, entities.second_user.id)
+    bot = RecordingBot()
+    manager = FakeRunManager([_final("answer")])
+    service = _service(settings, entities, db_session_factory, bot, manager)
+    group_chat = 7001
+    group_user = 779
+
+    await service.handle_update(
+        _message_update(
+            update_id=1,
+            text=f"/login {key}",
+            chat_id=group_chat,
+            telegram_user_id=group_user,
+            chat_type="group",
+        )
+    )
+
+    assert "private chat" in bot.messages[-1]["text"]
+    assert key not in bot.messages[-1]["text"]
+    assert bot.deletions == []
+    async with db_session_factory() as db:
+        assert (
+            await db.scalar(
+                select(TelegramChatSession).where(
+                    TelegramChatSession.telegram_user_id == group_user
+                )
+            )
+            is None
+        )
+    assert manager.started == []
+
+    await service.handle_update(
+        _message_update(
+            update_id=2,
+            text="hello",
+            chat_id=group_chat,
+            telegram_user_id=group_user,
+            chat_type="supergroup",
+        )
+    )
+    assert manager.started == []
+    assert "/login" in bot.messages[-1]["text"]
+
+
+async def test_logout_clears_the_mapping_and_requires_login_again(
+    settings: Settings,
+    entities: SeededEntities,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await _seed_model_config(db_session_factory)
+    _, _, key = await _mint_telegram_key(db_session_factory, entities.second_user.id)
+    bot = RecordingBot()
+    manager = FakeRunManager([_final("answer")])
+    service = _service(settings, entities, db_session_factory, bot, manager)
+    login_chat = 9003
+    login_user = 780
+
+    await service.handle_update(
+        _message_update(
+            update_id=1,
+            text=f"/login {key}",
+            chat_id=login_chat,
+            telegram_user_id=login_user,
+        )
+    )
+    await service.handle_update(
+        _message_update(
+            update_id=2,
+            text="/logout",
+            chat_id=login_chat,
+            telegram_user_id=login_user,
+        )
+    )
+    assert "Logged out" in bot.messages[-1]["text"]
+
+    await service.handle_update(
+        _message_update(
+            update_id=3,
+            text="hello again",
+            chat_id=login_chat,
+            telegram_user_id=login_user,
+        )
+    )
+
+    assert manager.started == []
+    assert "/login" in bot.messages[-1]["text"]
+    async with db_session_factory() as db:
+        assert (
+            await db.scalar(
+                select(TelegramChatSession).where(
+                    TelegramChatSession.telegram_user_id == login_user
+                )
+            )
+            is None
+        )
+
+
+async def test_two_users_in_one_group_get_separate_sessions(
+    settings: Settings,
+    entities: SeededEntities,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await _seed_model_config(db_session_factory)
+    second_key_id, _, second_key = await _mint_telegram_key(
+        db_session_factory,
+        entities.second_user.id,
+    )
+    admin_key_id, _, admin_key = await _mint_telegram_key(
+        db_session_factory,
+        entities.admin_user.id,
+    )
+    bot = RecordingBot()
+    manager = FakeRunManager([_final("answer")])
+    service = _service(settings, entities, db_session_factory, bot, manager)
+
+    await service.handle_update(
+        _message_update(
+            update_id=1,
+            text=f"/login {second_key}",
+            chat_id=9101,
+            telegram_user_id=901,
+        )
+    )
+    await service.handle_update(
+        _message_update(
+            update_id=2,
+            text=f"/login {admin_key}",
+            chat_id=9102,
+            telegram_user_id=902,
+        )
+    )
+
+    group_chat = 9200
+    await service.handle_update(
+        _message_update(
+            update_id=3,
+            text="question one",
+            chat_id=group_chat,
+            telegram_user_id=901,
+            thread_id=5,
+            chat_type="group",
+        )
+    )
+    await service.handle_update(
+        _message_update(
+            update_id=4,
+            text="question two",
+            chat_id=group_chat,
+            telegram_user_id=902,
+            thread_id=5,
+            chat_type="group",
+        )
+    )
+
+    assert len(manager.started) == 2
+    assert manager.started[0]["session_id"] != manager.started[1]["session_id"]
+    assert {manager.started[0]["user_id"], manager.started[1]["user_id"]} == {
+        entities.second_user.id,
+        entities.admin_user.id,
+    }
+    async with db_session_factory() as db:
+        mappings = list(
+            (
+                await db.scalars(
+                    select(TelegramChatSession).where(TelegramChatSession.chat_id == group_chat)
+                )
+            ).all()
+        )
+        assert len(mappings) == 2
+        assert {mapping.telegram_user_id for mapping in mappings} == {901, 902}
+        assert {mapping.api_key_id for mapping in mappings} == {
+            second_key_id,
+            admin_key_id,
+        }
+        assert len({mapping.agent_session_id for mapping in mappings}) == 2
+
+
 def _mock_client(
     handler: Callable[[httpx.Request], httpx.Response],
 ) -> tuple[TelegramBot, list[httpx.Request]]:
@@ -502,14 +917,18 @@ async def test_telegram_bot_calls_the_bot_api_over_mock_transport() -> None:
         updates = await bot.get_updates(offset=0, poll_timeout=1)
         await bot.send_message(chat_id=CHAT_ID, text="hello")
         await bot.send_chat_action(chat_id=CHAT_ID)
+        await bot.delete_message(chat_id=CHAT_ID, message_id=99)
     finally:
         await bot.aclose()
 
     assert updates == [{"update_id": 1}]
-    assert len(requests) == 3
+    assert len(requests) == 4
     assert all("super-secret-token" in str(request.url) for request in requests)
     assert requests[1].content is not None
     assert json.loads(requests[1].content)["text"] == "hello"
+    assert requests[3].content is not None
+    assert json.loads(requests[3].content) == {"chat_id": CHAT_ID, "message_id": 99}
+    assert requests[3].url.path.endswith("/deleteMessage")
 
 
 async def test_telegram_bot_errors_do_not_leak_the_token() -> None:
@@ -606,6 +1025,190 @@ async def test_poller_advances_the_offset_with_mocked_http() -> None:
 
     assert handled == [7]
     assert offsets[:2] == [0, 8]
+
+
+async def test_poller_dispatches_without_waiting_for_a_long_run() -> None:
+    release_first = asyncio.Event()
+    first_started = asyncio.Event()
+    second_done = asyncio.Event()
+    polled_again = asyncio.Event()
+    get_updates_calls = 0
+
+    class FakeService:
+        async def next_update_offset(self) -> int:
+            return 0
+
+        async def prune_processed_updates(self) -> None:
+            return None
+
+        async def handle_update(self, update: dict[str, Any]) -> None:
+            if int(update["update_id"]) == 1:
+                first_started.set()
+                await release_first.wait()
+            else:
+                second_done.set()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal get_updates_calls
+        get_updates_calls += 1
+        payload = json.loads(request.content)
+        if payload["offset"] == 0:
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "result": [
+                        {"update_id": 1, "message": {"chat": {"id": 101}}},
+                        {"update_id": 2, "message": {"chat": {"id": 202}}},
+                    ],
+                },
+            )
+        polled_again.set()
+        return httpx.Response(200, json={"ok": True, "result": []})
+
+    bot = TelegramBot(
+        "super-secret-token",
+        base_url="https://telegram.test",
+        transport=httpx.MockTransport(handler),
+    )
+    poller = TelegramPoller(
+        service=cast(TelegramAgentService, FakeService()),
+        bot=bot,
+        poll_timeout_seconds=1,
+        poll_interval_seconds=0.01,
+        max_concurrent_updates=2,
+    )
+    task = asyncio.create_task(poller.run())
+    try:
+        await asyncio.wait_for(first_started.wait(), timeout=2)
+        await asyncio.wait_for(second_done.wait(), timeout=2)
+        await asyncio.wait_for(polled_again.wait(), timeout=2)
+        assert not release_first.is_set()
+        assert get_updates_calls >= 2
+    finally:
+        release_first.set()
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        await bot.aclose()
+
+
+async def test_poller_keeps_updates_in_one_chat_ordered() -> None:
+    order: list[int] = []
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    second_done = asyncio.Event()
+
+    class FakeService:
+        async def next_update_offset(self) -> int:
+            return 0
+
+        async def prune_processed_updates(self) -> None:
+            return None
+
+        async def handle_update(self, update: dict[str, Any]) -> None:
+            update_id = int(update["update_id"])
+            order.append(update_id)
+            if update_id == 1:
+                first_started.set()
+                await release_first.wait()
+            else:
+                second_done.set()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        if payload["offset"] == 0:
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "result": [
+                        {"update_id": 1, "message": {"chat": {"id": 101}}},
+                        {"update_id": 2, "message": {"chat": {"id": 101}}},
+                    ],
+                },
+            )
+        return httpx.Response(200, json={"ok": True, "result": []})
+
+    bot = TelegramBot(
+        "super-secret-token",
+        base_url="https://telegram.test",
+        transport=httpx.MockTransport(handler),
+    )
+    poller = TelegramPoller(
+        service=cast(TelegramAgentService, FakeService()),
+        bot=bot,
+        poll_timeout_seconds=1,
+        poll_interval_seconds=0.01,
+        max_concurrent_updates=2,
+    )
+    task = asyncio.create_task(poller.run())
+    try:
+        await asyncio.wait_for(first_started.wait(), timeout=2)
+        await asyncio.sleep(0.05)
+        assert not second_done.is_set()
+        release_first.set()
+        await asyncio.wait_for(second_done.wait(), timeout=2)
+        assert order == [1, 2]
+    finally:
+        release_first.set()
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        await bot.aclose()
+
+
+async def test_poller_cancels_in_flight_handlers_on_shutdown() -> None:
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    class FakeService:
+        async def next_update_offset(self) -> int:
+            return 0
+
+        async def prune_processed_updates(self) -> None:
+            return None
+
+        async def handle_update(self, update: dict[str, Any]) -> None:
+            del update
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        if payload["offset"] == 0:
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "result": [{"update_id": 1, "message": {"chat": {"id": 101}}}],
+                },
+            )
+        return httpx.Response(200, json={"ok": True, "result": []})
+
+    bot = TelegramBot(
+        "super-secret-token",
+        base_url="https://telegram.test",
+        transport=httpx.MockTransport(handler),
+    )
+    poller = TelegramPoller(
+        service=cast(TelegramAgentService, FakeService()),
+        bot=bot,
+        poll_timeout_seconds=1,
+        poll_interval_seconds=0.01,
+    )
+    task = asyncio.create_task(poller.run())
+    await asyncio.wait_for(started.wait(), timeout=2)
+    task.cancel()
+    with suppress(asyncio.CancelledError):
+        await task
+    await bot.aclose()
+
+    assert cancelled.is_set()
 
 
 def test_tracing_hook_redacts_the_bot_url() -> None:

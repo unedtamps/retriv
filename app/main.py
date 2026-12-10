@@ -99,6 +99,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 service=telegram_service,
                 bot=telegram_bot,
                 poll_timeout_seconds=settings.telegram_poll_timeout_seconds,
+                max_concurrent_updates=settings.telegram_max_concurrent_updates,
             )
             application.state.telegram_bot = telegram_bot
             application.state.telegram_poller = telegram_poller

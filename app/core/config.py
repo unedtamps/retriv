@@ -43,11 +43,11 @@ class Settings(BaseSettings):
     ]
 
     # --- Telegram agent front end --------------------------------------
-    # The bot is disabled until a token is set, and when enabled it serves one
-    # owner: the owner pair maps that Telegram account to one retriv user,
-    # whose workspace memberships scope every answer. Any other Telegram user
-    # is refused. telegram_allowed_chat_ids is an optional second gate for
-    # deployments that want to constrain the bot to specific chats.
+    # The bot is disabled until a token is set. The optional owner pair is a
+    # static bootstrap identity; other Telegram users connect with
+    # ``/login <api-key>`` in a private chat, and the key's retriv user then
+    # scopes every answer. telegram_allowed_chat_ids is an optional second
+    # gate for deployments that want to constrain the bot to specific chats.
     telegram_bot_token: SecretStr | None = None
     telegram_api_base_url: str = "https://api.telegram.org"
     telegram_owner_telegram_id: int | None = Field(default=None, ge=1)
@@ -57,6 +57,9 @@ class Settings(BaseSettings):
     telegram_typing_interval_seconds: float = Field(default=4.0, gt=0, le=60)
     telegram_rate_limit_messages: int = Field(default=20, ge=1, le=1000)
     telegram_rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
+    telegram_login_rate_limit_attempts: int = Field(default=5, ge=1, le=100)
+    telegram_login_rate_limit_window_seconds: int = Field(default=300, ge=1, le=3600)
+    telegram_max_concurrent_updates: int = Field(default=4, ge=1, le=32)
     telegram_run_timeout_seconds: int = Field(default=1800, ge=30, le=86_400)
     telegram_update_retention_days: int = Field(default=7, ge=1, le=365)
 

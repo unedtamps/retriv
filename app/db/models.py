@@ -810,8 +810,12 @@ class AgentRunEvent(Base):
 
 
 class TelegramChatSession(Base):
-    """The agent session one Telegram chat (and forum topic) talks to.
+    """The identity binding and agent session for one Telegram chat member.
 
+    A row is unique per ``(chat_id, message_thread_id, telegram_user_id)`` so
+    two people in one group can never share a session. ``api_key_id`` is the
+    credential that authorized the mapping for a non-owner user; only the key
+    id is stored, never the plaintext key. Owner bootstrap rows leave it NULL.
     ``message_thread_id`` is stored as ``0`` rather than ``NULL`` when the
     chat has no topic, because PostgreSQL treats every ``NULL`` as distinct
     in a unique constraint and the mapping would then multiply.
@@ -822,13 +826,15 @@ class TelegramChatSession(Base):
         UniqueConstraint(
             "chat_id",
             "message_thread_id",
-            name="uq_telegram_chat_sessions_chat_thread",
+            "telegram_user_id",
+            name="uq_telegram_chat_sessions_chat_thread_user",
         ),
         UniqueConstraint(
             "agent_session_id",
             name="uq_telegram_chat_sessions_agent_session",
         ),
         Index("ix_telegram_chat_sessions_user", "user_id"),
+        Index("ix_telegram_chat_sessions_api_key", "api_key_id"),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
@@ -836,8 +842,12 @@ class TelegramChatSession(Base):
     message_thread_id: Mapped[int] = mapped_column(
         BigInteger, default=0, server_default="0", nullable=False
     )
+    telegram_user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     user_id: Mapped[UUID] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    api_key_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("api_keys.id", ondelete="SET NULL"), nullable=True
     )
     agent_session_id: Mapped[UUID] = mapped_column(
         ForeignKey("agent_sessions.id", ondelete="CASCADE"), nullable=False
