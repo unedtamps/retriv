@@ -42,7 +42,9 @@ from app.db.models import (
 from app.mcp.runtime import McpRuntime
 from app.security.api_keys import hash_api_key, looks_like_api_key
 from app.telegram.bot import TelegramApiError, TelegramSender
-from app.telegram.text import render_telegram_html, split_message
+from app.telegram.text import format_sources_footer, render_telegram_html, split_message
+from app.visuals.renderer import render_visual_png
+from app.visuals.spec import VisualSpec
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +85,7 @@ _NEW_SESSION_REPLY = (
 )
 
 IdentityFailure = Literal["login", "revoked", "inactive"]
+_MAX_PHOTO_BYTES = 10 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -645,6 +648,8 @@ class TelegramAgentService:
             name=f"telegram-typing-{run.id}",
         )
         content: str | None = None
+        sources: list[dict[str, Any]] = []
+        visuals: list[dict[str, Any]] = []
         error_message: str | None = None
         cancelled = False
         timed_out = False
@@ -660,6 +665,16 @@ class TelegramAgentService:
                     event_type = event.get("type")
                     if event_type == "final":
                         content = str(event.get("content") or "")
+                        sources = [
+                            source
+                            for source in event.get("sources") or []
+                            if isinstance(source, dict)
+                        ]
+                        visuals = [
+                            visual
+                            for visual in event.get("visuals") or []
+                            if isinstance(visual, dict)
+                        ]
                     elif event_type == "error":
                         error_message = str(event.get("message") or "The agent run failed.")
                     elif event_type == "cancelled":
@@ -706,7 +721,51 @@ class TelegramAgentService:
                 text="The agent run ended without a final response.",
             )
             return
-        await self._reply(chat_id=chat_id, thread_id=thread_id, text=content)
+        footer = format_sources_footer(sources)
+        await self._reply(
+            chat_id=chat_id,
+            thread_id=thread_id,
+            text=f"{content}\n\n{footer}" if footer else content,
+        )
+        for visual in visuals:
+            await self._send_visual(chat_id=chat_id, thread_id=thread_id, visual=visual)
+
+    async def _send_visual(
+        self,
+        *,
+        chat_id: int,
+        thread_id: int,
+        visual: dict[str, Any],
+    ) -> None:
+        """Render one agent visual to PNG and upload it as a Telegram photo."""
+        try:
+            spec = VisualSpec.model_validate(visual)
+            rendered = await asyncio.to_thread(render_visual_png, spec)
+        except Exception:
+            logger.exception(
+                "Could not render a Telegram visual",
+                extra={"chat_id": chat_id},
+            )
+            return
+        if len(rendered.png) > _MAX_PHOTO_BYTES:
+            logger.warning(
+                "Telegram visual exceeds the photo size limit",
+                extra={"chat_id": chat_id, "bytes": len(rendered.png)},
+            )
+            return
+        try:
+            await self._bot.send_photo(
+                chat_id=chat_id,
+                photo=rendered.png,
+                caption=render_telegram_html(spec.title),
+                message_thread_id=thread_id or None,
+                parse_mode="html",
+            )
+        except TelegramApiError:
+            logger.warning(
+                "Could not send a Telegram visual",
+                extra={"chat_id": chat_id},
+            )
 
     async def _typing_loop(self, *, chat_id: int, thread_id: int) -> None:
         while True:

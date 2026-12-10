@@ -333,9 +333,11 @@ Decisions for v1:
   session storage. A `/login` replaces the Telegram user's existing mapping,
   so switching accounts does not leave the previous account's chats reachable.
 - **Replies:** final answers only; no edit-in-place streaming. A typing action
-  is sent while the run executes. Long answers are split on paragraph,
-  newline or space boundaries, and code fences are closed and reopened so no
-  text is truncated.
+  is sent while the run executes. The agent's Markdown is rendered with
+  Telegram's HTML mode (plain text is resent if an entity is rejected), long
+  answers are split on paragraph, newline or space boundaries with code fences
+  closed and reopened, agent visuals are rendered to PNG and sent as photos,
+  and the sources the answer cited are appended as a compact list.
 - **Non-text input:** photos, voice notes and documents get a short "only text
   is supported" reply.
 - **Failures:** a run failure is surfaced in the chat and stays recorded in

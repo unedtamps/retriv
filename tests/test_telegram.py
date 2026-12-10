@@ -46,7 +46,12 @@ from app.telegram.service import (
     ChatRateLimiter,
     TelegramAgentService,
 )
-from app.telegram.text import render_telegram_html, split_message, utf16_units
+from app.telegram.text import (
+    format_sources_footer,
+    render_telegram_html,
+    split_message,
+    utf16_units,
+)
 from tests.conftest import SeededEntities
 
 TELEGRAM_USER_ID = 12345
@@ -133,6 +138,7 @@ class RecordingBot:
         self.messages: list[dict[str, Any]] = []
         self.actions: list[dict[str, Any]] = []
         self.deletions: list[dict[str, Any]] = []
+        self.photos: list[dict[str, Any]] = []
 
     async def send_message(
         self,
@@ -159,6 +165,25 @@ class RecordingBot:
         message_thread_id: int | None = None,
     ) -> None:
         self.actions.append({"chat_id": chat_id, "action": action, "thread_id": message_thread_id})
+
+    async def send_photo(
+        self,
+        *,
+        chat_id: int,
+        photo: bytes,
+        caption: str | None = None,
+        message_thread_id: int | None = None,
+        parse_mode: str | None = None,
+    ) -> None:
+        self.photos.append(
+            {
+                "chat_id": chat_id,
+                "photo": photo,
+                "caption": caption,
+                "thread_id": message_thread_id,
+                "parse_mode": parse_mode,
+            }
+        )
 
     async def delete_message(self, *, chat_id: int, message_id: int) -> None:
         self.deletions.append({"chat_id": chat_id, "message_id": message_id})
@@ -324,6 +349,28 @@ def test_render_telegram_html_leaves_unsupported_and_unmatched_markup_literal() 
     assert render_telegram_html("2 * 3 * 4") == "2 * 3 * 4"
     assert render_telegram_html("a `unclosed") == "a `unclosed"
     assert render_telegram_html("```\nunclosed fence") == "<pre>unclosed fence</pre>"
+
+
+def test_format_sources_footer_compresses_pages_and_skips_invalid_entries() -> None:
+    footer = format_sources_footer(
+        [
+            {
+                "index": 1,
+                "filename": "annual.pdf",
+                "page_numbers": [3, 4, 5, 7],
+                "section_path": ["Financials", "Revenue"],
+            },
+            {"index": 2, "filename": "policy.docx"},
+            {"index": "bad", "filename": "ignored.pdf"},
+        ]
+    )
+
+    assert footer == (
+        "Sources:\n"
+        "[1] annual.pdf · p. 3-5, 7 · Financials > Revenue\n"
+        "[2] policy.docx"
+    )
+    assert format_sources_footer([]) == ""
 
 
 def test_telegram_bot_settings_need_only_a_token() -> None:
@@ -518,6 +565,53 @@ async def test_error_event_is_surfaced_to_the_chat(
 
     assert len(manager.started) == 1
     assert "The agent run failed: model exploded" in bot.messages[-1]["text"]
+
+
+async def test_final_visual_is_sent_as_a_photo_and_sources_are_appended(
+    settings: Settings,
+    entities: SeededEntities,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await _seed_model_config(db_session_factory)
+    await _authorize(db_session_factory, user_id=entities.user.id)
+    bot = RecordingBot()
+    visual = {
+        "kind": "bar",
+        "title": "Revenue by quarter",
+        "labels": ["Q1"],
+        "series": [{"name": "2026", "values": [10]}],
+    }
+    sources = [
+        {
+            "index": 1,
+            "document_id": str(uuid4()),
+            "workspace_id": str(uuid4()),
+            "filename": "annual-report.pdf",
+            "ordinal": 12,
+            "section_path": ["Financials", "Revenue"],
+            "page_numbers": [3, 4, 5, 7],
+        }
+    ]
+    manager = FakeRunManager(
+        [
+            {
+                "type": "final",
+                "content": "Revenue grew [1].",
+                "sources": sources,
+                "visuals": [visual],
+            }
+        ]
+    )
+    service = _service(settings, entities, db_session_factory, bot, manager)
+
+    await service.handle_update(_message_update(update_id=1))
+
+    assert "Sources:" in bot.messages[0]["text"]
+    assert "[1] annual-report.pdf · p. 3-5, 7 · Financials &gt; Revenue" in bot.messages[0]["text"]
+    assert len(bot.photos) == 1
+    assert bot.photos[0]["photo"].startswith(b"\x89PNG\r\n\x1a\n")
+    assert bot.photos[0]["caption"] == "Revenue by quarter"
+    assert bot.photos[0]["parse_mode"] == "html"
 
 
 async def test_reply_falls_back_to_plain_text_when_html_is_rejected(

@@ -55,6 +55,16 @@ class TelegramSender(Protocol):
         parse_mode: str | None = None,
     ) -> None: ...
 
+    async def send_photo(
+        self,
+        *,
+        chat_id: int,
+        photo: bytes,
+        caption: str | None = None,
+        message_thread_id: int | None = None,
+        parse_mode: str | None = None,
+    ) -> None: ...
+
     async def send_chat_action(
         self,
         *,
@@ -138,6 +148,28 @@ class TelegramBot:
             payload["parse_mode"] = parse_mode
         await self._call("sendMessage", payload)
 
+    async def send_photo(
+        self,
+        *,
+        chat_id: int,
+        photo: bytes,
+        caption: str | None = None,
+        message_thread_id: int | None = None,
+        parse_mode: str | None = None,
+    ) -> None:
+        data: dict[str, Any] = {"chat_id": str(chat_id)}
+        if caption:
+            data["caption"] = caption
+        if message_thread_id is not None:
+            data["message_thread_id"] = str(message_thread_id)
+        if parse_mode is not None:
+            data["parse_mode"] = parse_mode
+        await self._call_multipart(
+            "sendPhoto",
+            data=data,
+            files={"photo": ("visual.png", photo, "image/png")},
+        )
+
     async def send_chat_action(
         self,
         *,
@@ -168,9 +200,39 @@ class TelegramBot:
         *,
         request_timeout: httpx.Timeout | None = None,
     ) -> Any:
+        return await self._request(
+            method,
+            json_body=payload,
+            request_timeout=request_timeout,
+        )
+
+    async def _call_multipart(
+        self,
+        method: str,
+        *,
+        data: dict[str, Any],
+        files: dict[str, tuple[str, bytes, str]],
+    ) -> Any:
+        return await self._request(method, data=data, files=files)
+
+    async def _request(
+        self,
+        method: str,
+        *,
+        json_body: dict[str, Any] | None = None,
+        data: dict[str, Any] | None = None,
+        files: dict[str, tuple[str, bytes, str]] | None = None,
+        request_timeout: httpx.Timeout | None = None,
+    ) -> Any:
         url = f"{self._base_url}/bot{self._token}/{method}"
         try:
-            response = await self._client.post(url, json=payload, timeout=request_timeout)
+            response = await self._client.post(
+                url,
+                json=json_body,
+                data=data,
+                files=files,
+                timeout=request_timeout,
+            )
         except (httpx.HTTPError, httpx.InvalidURL) as exc:
             # ``from None`` keeps the URL (and its token) out of tracebacks.
             raise TelegramApiError(
