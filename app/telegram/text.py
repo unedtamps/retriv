@@ -1,7 +1,109 @@
 from __future__ import annotations
 
+import re
+
 TELEGRAM_MAX_MESSAGE_CHARS = 4096
 _CODE_FENCE = "```"
+
+_HTML_ESCAPES = str.maketrans({"&": "&amp;", "<": "&lt;", ">": "&gt;"})
+_FENCE_RE = re.compile(r"^\s*```([A-Za-z0-9_+.-]*)\s*$")
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
+_QUOTE_RE = re.compile(r"^>\s?(.*)$")
+_BULLET_RE = re.compile(r"^(\s*)[-*+]\s+(.*)$")
+_LANGUAGE_RE = re.compile(r"[A-Za-z0-9_+-]{1,32}")
+_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+_LINK_RE = re.compile(r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)")
+_BOLD_STAR_RE = re.compile(r"\*\*(?!\s)(.+?)(?<!\s)\*\*")
+_BOLD_UNDER_RE = re.compile(r"(?<![\w_])__(?!\s)(.+?)(?<!\s)__(?![\w_])")
+_STRIKE_RE = re.compile(r"~~(?!\s)(.+?)(?<!\s)~~")
+_ITALIC_STAR_RE = re.compile(r"(?<![\w*])\*(?![\s*])(.+?)(?<![\s*])\*(?![\w*])")
+_ITALIC_UNDER_RE = re.compile(r"(?<![\w_])_(?![\s_])(.+?)(?<![\s_])_(?![\w])")
+_PLACEHOLDER_RE = re.compile("\x00(\\d+)\x00")
+
+
+def escape_html(value: str) -> str:
+    """Escape the three characters Telegram's HTML parser treats as markup."""
+    return value.translate(_HTML_ESCAPES)
+
+
+def render_telegram_html(markdown_text: str) -> str:
+    """Render the Markdown subset Telegram understands into its HTML dialect.
+
+    Telegram supports bold, italic, strikethrough, inline code, pre blocks,
+    links and blockquotes -- not headings or tables. This keeps the supported
+    constructs, escapes everything else, and leaves unsupported syntax as
+    literal text instead of producing markup the Bot API would reject.
+    """
+    lines = markdown_text.split("\n")
+    out: list[str] = []
+    fence: list[str] | None = None
+    fence_language = ""
+    for line in lines:
+        match = _FENCE_RE.match(line)
+        if fence is None:
+            if match is not None:
+                fence = []
+                fence_language = match.group(1)
+                continue
+            out.append(_render_line(line))
+            continue
+        if match is not None:
+            out.append(_render_pre("\n".join(fence), fence_language))
+            fence = None
+            fence_language = ""
+        else:
+            fence.append(line)
+    if fence is not None:
+        out.append(_render_pre("\n".join(fence), fence_language))
+    return "\n".join(out)
+
+
+def _render_pre(code: str, language: str) -> str:
+    escaped = escape_html(code)
+    if language and _LANGUAGE_RE.fullmatch(language):
+        return f'<pre><code class="language-{language}">{escaped}</code></pre>'
+    return f"<pre>{escaped}</pre>"
+
+
+def _render_line(line: str) -> str:
+    heading = _HEADING_RE.match(line)
+    if heading is not None:
+        return f"<b>{_render_inline(heading.group(2))}</b>"
+    quote = _QUOTE_RE.match(line)
+    if quote is not None:
+        return f"<blockquote>{_render_inline(quote.group(1))}</blockquote>"
+    bullet = _BULLET_RE.match(line)
+    if bullet is not None:
+        return f"{bullet.group(1)}• {_render_inline(bullet.group(2))}"
+    return _render_inline(line)
+
+
+def _render_inline(text: str) -> str:
+    stashed: list[str] = []
+
+    def keep(html: str) -> str:
+        stashed.append(html)
+        return f"\x00{len(stashed) - 1}\x00"
+
+    def stash_code(match: re.Match[str]) -> str:
+        return keep(f"<code>{escape_html(match.group(1))}</code>")
+
+    def stash_link(match: re.Match[str]) -> str:
+        label = escape_html(match.group(1))
+        url = match.group(2).replace('"', "%22")
+        return keep(f'<a href="{url}">{label}</a>')
+
+    # Code spans and links are stashed first so their contents are never
+    # reinterpreted as emphasis; everything else runs on escaped text.
+    text = _INLINE_CODE_RE.sub(stash_code, text)
+    text = _LINK_RE.sub(stash_link, text)
+    text = escape_html(text)
+    text = _BOLD_STAR_RE.sub(r"<b>\1</b>", text)
+    text = _BOLD_UNDER_RE.sub(r"<b>\1</b>", text)
+    text = _STRIKE_RE.sub(r"<s>\1</s>", text)
+    text = _ITALIC_STAR_RE.sub(r"<i>\1</i>", text)
+    text = _ITALIC_UNDER_RE.sub(r"<i>\1</i>", text)
+    return _PLACEHOLDER_RE.sub(lambda match: stashed[int(match.group(1))], text)
 
 
 def utf16_units(value: str) -> int:

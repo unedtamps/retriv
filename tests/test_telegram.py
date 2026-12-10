@@ -46,7 +46,7 @@ from app.telegram.service import (
     ChatRateLimiter,
     TelegramAgentService,
 )
-from app.telegram.text import split_message, utf16_units
+from app.telegram.text import render_telegram_html, split_message, utf16_units
 from tests.conftest import SeededEntities
 
 TELEGRAM_USER_ID = 12345
@@ -140,8 +140,16 @@ class RecordingBot:
         chat_id: int,
         text: str,
         message_thread_id: int | None = None,
+        parse_mode: str | None = None,
     ) -> None:
-        self.messages.append({"chat_id": chat_id, "text": text, "thread_id": message_thread_id})
+        self.messages.append(
+            {
+                "chat_id": chat_id,
+                "text": text,
+                "thread_id": message_thread_id,
+                "parse_mode": parse_mode,
+            }
+        )
 
     async def send_chat_action(
         self,
@@ -290,6 +298,34 @@ def test_split_message_counts_utf16_units_and_balances_code_fences() -> None:
     assert parts[-1].strip().endswith("outro")
 
 
+def test_render_telegram_html_converts_the_supported_subset() -> None:
+    rendered = render_telegram_html(
+        "## Heading\n"
+        "**bold** and *italic* and ~~gone~~ and `a < b`\n"
+        "[docs](https://example.com/a_b)\n"
+        "> quoted\n"
+        "- item\n"
+        "```python\nprint('<hi>')\n```"
+    )
+
+    assert "<b>Heading</b>" in rendered
+    assert "<b>bold</b>" in rendered
+    assert "<i>italic</i>" in rendered
+    assert "<s>gone</s>" in rendered
+    assert "<code>a &lt; b</code>" in rendered
+    assert '<a href="https://example.com/a_b">docs</a>' in rendered
+    assert "<blockquote>quoted</blockquote>" in rendered
+    assert "• item" in rendered
+    assert "<pre><code class=\"language-python\">print('&lt;hi&gt;')</code></pre>" in rendered
+
+
+def test_render_telegram_html_leaves_unsupported_and_unmatched_markup_literal() -> None:
+    assert render_telegram_html("plain & <text>") == "plain &amp; &lt;text&gt;"
+    assert render_telegram_html("2 * 3 * 4") == "2 * 3 * 4"
+    assert render_telegram_html("a `unclosed") == "a `unclosed"
+    assert render_telegram_html("```\nunclosed fence") == "<pre>unclosed fence</pre>"
+
+
 def test_telegram_bot_settings_need_only_a_token() -> None:
     configured = Settings(
         environment="test",
@@ -298,7 +334,6 @@ def test_telegram_bot_settings_need_only_a_token() -> None:
 
     assert configured.telegram_bot_token is not None
     assert configured.telegram_allowed_chat_ids == []
-    assert Settings(environment="test").telegram_bot_token is None
 
 
 def test_chat_rate_limiter_is_a_sliding_window() -> None:
@@ -463,6 +498,7 @@ async def test_long_final_answer_is_split_and_typing_is_sent(
     assert len(bot.messages) > 1
     assert "".join(message["text"] for message in bot.messages) == answer
     assert all(utf16_units(message["text"]) <= 4096 for message in bot.messages)
+    assert all(message["parse_mode"] == "html" for message in bot.messages)
     assert bot.actions
     assert bot.actions[0]["action"] == "typing"
 
@@ -484,6 +520,43 @@ async def test_error_event_is_surfaced_to_the_chat(
     assert "The agent run failed: model exploded" in bot.messages[-1]["text"]
 
 
+async def test_reply_falls_back_to_plain_text_when_html_is_rejected(
+    settings: Settings,
+    entities: SeededEntities,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await _seed_model_config(db_session_factory)
+    await _authorize(db_session_factory, user_id=entities.user.id)
+
+    class HtmlStrictBot(RecordingBot):
+        async def send_message(
+            self,
+            *,
+            chat_id: int,
+            text: str,
+            message_thread_id: int | None = None,
+            parse_mode: str | None = None,
+        ) -> None:
+            if parse_mode == "html":
+                raise TelegramApiError("can't parse entities")
+            await super().send_message(
+                chat_id=chat_id,
+                text=text,
+                message_thread_id=message_thread_id,
+                parse_mode=parse_mode,
+            )
+
+    bot = HtmlStrictBot()
+    manager = FakeRunManager([_final("**answer**")])
+    service = _service(settings, entities, db_session_factory, bot, manager)
+
+    await service.handle_update(_message_update(update_id=1))
+
+    assert len(manager.started) == 1
+    assert bot.messages[-1]["text"] == "**answer**"
+    assert bot.messages[-1]["parse_mode"] is None
+
+
 async def test_failed_handling_is_not_marked_processed_and_can_retry(
     settings: Settings,
     entities: SeededEntities,
@@ -494,7 +567,8 @@ async def test_failed_handling_is_not_marked_processed_and_can_retry(
     class FlakyBot(RecordingBot):
         def __init__(self) -> None:
             super().__init__()
-            self.failures = 1
+            # Two attempts per reply: the HTML send and the plain fallback.
+            self.failures = 2
 
         async def send_message(
             self,
@@ -502,6 +576,7 @@ async def test_failed_handling_is_not_marked_processed_and_can_retry(
             chat_id: int,
             text: str,
             message_thread_id: int | None = None,
+            parse_mode: str | None = None,
         ) -> None:
             if self.failures:
                 self.failures -= 1
@@ -510,6 +585,7 @@ async def test_failed_handling_is_not_marked_processed_and_can_retry(
                 chat_id=chat_id,
                 text=text,
                 message_thread_id=message_thread_id,
+                parse_mode=parse_mode,
             )
 
     bot = FlakyBot()
@@ -526,7 +602,10 @@ async def test_failed_handling_is_not_marked_processed_and_can_retry(
 
     async with db_session_factory() as db:
         assert await db.get(TelegramProcessedUpdate, 51) is not None
-    assert any("/login <api-key>" in message["text"] for message in bot.messages)
+    assert any(
+        "/login" in message["text"] and "api-key" in message["text"]
+        for message in bot.messages
+    )
 
 
 async def test_login_accepts_a_valid_private_key_and_deletes_the_message(

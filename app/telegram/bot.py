@@ -52,6 +52,7 @@ class TelegramSender(Protocol):
         chat_id: int,
         text: str,
         message_thread_id: int | None = None,
+        parse_mode: str | None = None,
     ) -> None: ...
 
     async def send_chat_action(
@@ -124,6 +125,7 @@ class TelegramBot:
         chat_id: int,
         text: str,
         message_thread_id: int | None = None,
+        parse_mode: str | None = None,
     ) -> None:
         payload: dict[str, Any] = {
             "chat_id": chat_id,
@@ -132,6 +134,8 @@ class TelegramBot:
         }
         if message_thread_id is not None:
             payload["message_thread_id"] = message_thread_id
+        if parse_mode is not None:
+            payload["parse_mode"] = parse_mode
         await self._call("sendMessage", payload)
 
     async def send_chat_action(

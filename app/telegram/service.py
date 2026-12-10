@@ -42,7 +42,7 @@ from app.db.models import (
 from app.mcp.runtime import McpRuntime
 from app.security.api_keys import hash_api_key, looks_like_api_key
 from app.telegram.bot import TelegramApiError, TelegramSender
-from app.telegram.text import split_message
+from app.telegram.text import render_telegram_html, split_message
 
 logger = logging.getLogger(__name__)
 
@@ -721,11 +721,25 @@ class TelegramAgentService:
     async def _reply(self, *, chat_id: int, thread_id: int, text: str) -> None:
         content = text if text.strip() else "The agent returned an empty response."
         for part in split_message(content):
-            await self._bot.send_message(
-                chat_id=chat_id,
-                text=part,
-                message_thread_id=thread_id or None,
-            )
+            try:
+                await self._bot.send_message(
+                    chat_id=chat_id,
+                    text=render_telegram_html(part),
+                    message_thread_id=thread_id or None,
+                    parse_mode="html",
+                )
+            except TelegramApiError:
+                # The Bot API rejects malformed entities with a 400. The
+                # answer is still worth delivering, so resend it verbatim.
+                logger.warning(
+                    "Telegram rejected the HTML reply; resending as plain text",
+                    extra={"chat_id": chat_id},
+                )
+                await self._bot.send_message(
+                    chat_id=chat_id,
+                    text=part,
+                    message_thread_id=thread_id or None,
+                )
 
     async def _was_processed(self, update_id: int) -> bool:
         async with self._session_factory() as db:
