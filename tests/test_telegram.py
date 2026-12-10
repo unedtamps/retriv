@@ -16,11 +16,12 @@ import opentelemetry.instrumentation.httpx as httpx_instrumentation
 import pytest
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from pydantic import SecretStr, ValidationError
+from pydantic import SecretStr
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agents.model_settings import AgentModelConfig
+from app.agents.sessions import create_agent_session
 from app.core.config import Settings
 from app.db.models import (
     AgentModelSetting,
@@ -44,7 +45,6 @@ from app.telegram.redaction import redact_telegram_bot_url
 from app.telegram.service import (
     ChatRateLimiter,
     TelegramAgentService,
-    authorize_telegram_identity,
 )
 from app.telegram.text import split_message, utf16_units
 from tests.conftest import SeededEntities
@@ -94,18 +94,38 @@ async def _revoke_telegram_key(
         await db.commit()
 
 
-def _telegram_settings(
-    settings: Settings,
-    entities: SeededEntities,
-    **updates: Any,
-) -> Settings:
+def _telegram_settings(settings: Settings, **updates: Any) -> Settings:
     values: dict[str, Any] = {
-        "telegram_owner_telegram_id": TELEGRAM_USER_ID,
-        "telegram_owner_user_id": entities.user.id,
         "telegram_typing_interval_seconds": 0.01,
     }
     values.update(updates)
     return settings.model_copy(update=values)
+
+
+async def _authorize(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    *,
+    user_id: UUID,
+    telegram_user_id: int = TELEGRAM_USER_ID,
+    chat_id: int = CHAT_ID,
+    thread_id: int = 0,
+) -> UUID:
+    """Seed the binding a private-chat ``/login`` would have created."""
+    async with db_session_factory() as db:
+        minted = await mint_api_key(db, user_id=user_id, name="telegram-auth")
+        agent_session = await create_agent_session(db, user_id=user_id, commit=False)
+        db.add(
+            TelegramChatSession(
+                chat_id=chat_id,
+                message_thread_id=thread_id,
+                telegram_user_id=telegram_user_id,
+                user_id=user_id,
+                api_key_id=minted.record.id,
+                agent_session_id=agent_session.id,
+            )
+        )
+        await db.commit()
+        return minted.record.id
 
 
 class RecordingBot:
@@ -210,7 +230,7 @@ def _service(
         session_factory=db_session_factory,
         bot=bot,
         run_manager=manager,
-        settings=_telegram_settings(settings, entities, **settings_updates),
+        settings=_telegram_settings(settings, **settings_updates),
         runtime=cast(McpRuntime, None),
     )
 
@@ -270,66 +290,15 @@ def test_split_message_counts_utf16_units_and_balances_code_fences() -> None:
     assert parts[-1].strip().endswith("outro")
 
 
-def test_authorization_is_single_owner() -> None:
-    owner_user_id = uuid4()
-    settings = Settings(
-        environment="test",
-        telegram_owner_telegram_id=TELEGRAM_USER_ID,
-        telegram_owner_user_id=owner_user_id,
-    )
-
-    assert (
-        authorize_telegram_identity(
-            settings,
-            telegram_user_id=TELEGRAM_USER_ID,
-            chat_id=CHAT_ID,
-        )
-        == owner_user_id
-    )
-    assert authorize_telegram_identity(settings, telegram_user_id=999, chat_id=CHAT_ID) is None
-
-    chat_limited = settings.model_copy(update={"telegram_allowed_chat_ids": [CHAT_ID + 1]})
-    assert (
-        authorize_telegram_identity(
-            chat_limited,
-            telegram_user_id=TELEGRAM_USER_ID,
-            chat_id=CHAT_ID,
-        )
-        is None
-    )
-    assert (
-        authorize_telegram_identity(
-            settings.model_copy(
-                update={
-                    "telegram_owner_telegram_id": None,
-                    "telegram_owner_user_id": None,
-                }
-            ),
-            telegram_user_id=TELEGRAM_USER_ID,
-            chat_id=CHAT_ID,
-        )
-        is None
-    )
-
-
-def test_telegram_owner_configuration_must_be_complete() -> None:
-    with pytest.raises(ValidationError):
-        Settings(environment="test", telegram_owner_telegram_id=TELEGRAM_USER_ID)
-    with pytest.raises(ValidationError):
-        Settings(environment="test", telegram_owner_user_id=uuid4())
-    with pytest.raises(ValidationError):
-        Settings(
-            environment="test",
-            telegram_bot_token=SecretStr("123456789:test-token"),
-        )
-
+def test_telegram_bot_settings_need_only_a_token() -> None:
     configured = Settings(
         environment="test",
         telegram_bot_token=SecretStr("123456789:test-token"),
-        telegram_owner_telegram_id=TELEGRAM_USER_ID,
-        telegram_owner_user_id=uuid4(),
     )
-    assert configured.telegram_owner_telegram_id == TELEGRAM_USER_ID
+
+    assert configured.telegram_bot_token is not None
+    assert configured.telegram_allowed_chat_ids == []
+    assert Settings(environment="test").telegram_bot_token is None
 
 
 def test_chat_rate_limiter_is_a_sliding_window() -> None:
@@ -353,6 +322,7 @@ async def test_messages_map_to_one_agent_session_per_chat_and_thread(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     await _seed_model_config(db_session_factory)
+    authorized_key_id = await _authorize(db_session_factory, user_id=entities.user.id)
     bot = RecordingBot()
     manager = FakeRunManager([_final("answer")])
     service = _service(settings, entities, db_session_factory, bot, manager)
@@ -373,7 +343,7 @@ async def test_messages_map_to_one_agent_session_per_chat_and_thread(
         assert len(mappings) == 2
         assert {mapping.message_thread_id for mapping in mappings} == {0, 77}
         assert {mapping.telegram_user_id for mapping in mappings} == {TELEGRAM_USER_ID}
-        assert {mapping.api_key_id for mapping in mappings} == {None}
+        assert {mapping.api_key_id for mapping in mappings} == {authorized_key_id}
 
 
 async def test_new_command_rotates_the_session_and_keeps_the_old_one(
@@ -382,6 +352,7 @@ async def test_new_command_rotates_the_session_and_keeps_the_old_one(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     await _seed_model_config(db_session_factory)
+    await _authorize(db_session_factory, user_id=entities.user.id)
     bot = RecordingBot()
     manager = FakeRunManager([_final("answer")])
     service = _service(settings, entities, db_session_factory, bot, manager)
@@ -421,6 +392,7 @@ async def test_unauthorized_and_non_text_messages_do_not_start_runs(
     assert manager.started == []
     assert "/login" in bot.messages[-1]["text"]
 
+    await _authorize(db_session_factory, user_id=entities.user.id)
     await service.handle_update(_message_update(update_id=2, text=None))
     assert manager.started == []
     assert PROCESSING_REPLY in bot.messages[-1]["text"]
@@ -432,6 +404,7 @@ async def test_rate_limit_rejection_does_not_start_a_run(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     await _seed_model_config(db_session_factory)
+    await _authorize(db_session_factory, user_id=entities.user.id)
     bot = RecordingBot()
     manager = FakeRunManager([_final("answer")])
     service = _service(
@@ -456,6 +429,7 @@ async def test_duplicate_update_is_ignored(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     await _seed_model_config(db_session_factory)
+    await _authorize(db_session_factory, user_id=entities.user.id)
     bot = RecordingBot()
     manager = FakeRunManager([_final("answer")])
     service = _service(settings, entities, db_session_factory, bot, manager)
@@ -478,6 +452,7 @@ async def test_long_final_answer_is_split_and_typing_is_sent(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     await _seed_model_config(db_session_factory)
+    await _authorize(db_session_factory, user_id=entities.user.id)
     bot = RecordingBot()
     answer = "A full answer. " * 800
     manager = FakeRunManager([_final(answer)])
@@ -498,6 +473,7 @@ async def test_error_event_is_surfaced_to_the_chat(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     await _seed_model_config(db_session_factory)
+    await _authorize(db_session_factory, user_id=entities.user.id)
     bot = RecordingBot()
     manager = FakeRunManager([{"type": "error", "message": "model exploded"}])
     service = _service(settings, entities, db_session_factory, bot, manager)

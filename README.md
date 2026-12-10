@@ -287,15 +287,12 @@ is off until `RETRIV_TELEGRAM_BOT_TOKEN` is set.
 
 ```bash
 RETRIV_TELEGRAM_BOT_TOKEN=123456789:...
-RETRIV_TELEGRAM_OWNER_TELEGRAM_ID=123456789
-RETRIV_TELEGRAM_OWNER_USER_ID=<retriv-user-uuid>
 # Optional: restrict the bot to particular chats/groups.
 RETRIV_TELEGRAM_ALLOWED_CHAT_IDS='[-1001234567890]'
 ```
 
-The optional owner pair is a static bootstrap identity, so that Telegram
-account needs no login. Everyone else connects by sending
-`/login <api-key>` in a **private chat** with the bot. The key must be an
+Each Telegram user connects by sending `/login <api-key>` in a **private
+chat** with the bot; no user id lives in the environment. The key must be an
 active retriv API key; the bot deletes the message that carried it, verifies
 it, and binds that Telegram account to the key's retriv user. The plaintext
 key is never stored: the chat mapping keeps only the `api_keys.id` and the
@@ -317,14 +314,12 @@ Commands:
 
 Decisions for v1:
 
-- **Authorization:** an optional static owner pair (`telegram owner id` +
-  retriv user id) plus per-user API-key login for everyone else. Setting a
-  token without the owner pair is still a startup configuration error, so a
-  fresh deployment always has one working identity. `/login` is refused in
-  groups, and the key message is deleted on success. Login attempts are rate
-  limited; invalid, revoked and inactive accounts get one generic refusal that
-  never echoes the key. The optional chat ids add a second gate but do not
-  identify anyone.
+- **Authorization:** per-user API-key login (`/login <api-key>` in a private
+  chat). The key must be active and its retriv user active; that user's
+  workspace access scopes the answers. `/login` is refused in groups, and the
+  key message is deleted on success. Login attempts are rate limited; invalid,
+  revoked and inactive accounts get one generic refusal that never echoes the
+  key. The optional chat ids add a second gate but do not identify anyone.
 - **Transport:** long polling through the Telegram Bot API using the existing
   `httpx` dependency (`getUpdates`), started as an optional lifespan task.
   Webhooks are not built. Run the poller on one API process only: Telegram's

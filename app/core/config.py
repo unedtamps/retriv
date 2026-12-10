@@ -6,7 +6,6 @@ from pathlib import Path
 from secrets import token_urlsafe
 from typing import Literal
 from urllib.parse import unquote, urlsplit
-from uuid import UUID
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -43,15 +42,13 @@ class Settings(BaseSettings):
     ]
 
     # --- Telegram agent front end --------------------------------------
-    # The bot is disabled until a token is set. The optional owner pair is a
-    # static bootstrap identity; other Telegram users connect with
-    # ``/login <api-key>`` in a private chat, and the key's retriv user then
-    # scopes every answer. telegram_allowed_chat_ids is an optional second
-    # gate for deployments that want to constrain the bot to specific chats.
+    # The bot is disabled until a token is set. Every Telegram user then
+    # identifies with ``/login <api-key>`` in a private chat, and the key's
+    # retriv user scopes every answer. telegram_allowed_chat_ids is an
+    # optional second gate for deployments that want to constrain the bot to
+    # specific chats.
     telegram_bot_token: SecretStr | None = None
     telegram_api_base_url: str = "https://api.telegram.org"
-    telegram_owner_telegram_id: int | None = Field(default=None, ge=1)
-    telegram_owner_user_id: UUID | None = None
     telegram_allowed_chat_ids: list[int] = Field(default_factory=list)
     telegram_poll_timeout_seconds: int = Field(default=30, ge=1, le=60)
     telegram_typing_interval_seconds: float = Field(default=4.0, gt=0, le=60)
@@ -426,19 +423,6 @@ class Settings(BaseSettings):
             raise ValueError(
                 "RETRIV_VLM_MAX_TOKENS_CEILING must not be below RETRIV_VLM_MAX_TOKENS"
             )
-        if self.telegram_bot_token is not None and (
-            self.telegram_owner_telegram_id is None or self.telegram_owner_user_id is None
-        ):
-            raise ValueError(
-                "RETRIV_TELEGRAM_BOT_TOKEN requires both "
-                "RETRIV_TELEGRAM_OWNER_TELEGRAM_ID and RETRIV_TELEGRAM_OWNER_USER_ID"
-            )
-        if (self.telegram_owner_telegram_id is None) != (self.telegram_owner_user_id is None):
-            raise ValueError(
-                "RETRIV_TELEGRAM_OWNER_TELEGRAM_ID and RETRIV_TELEGRAM_OWNER_USER_ID "
-                "must be set together"
-            )
-
         if self.environment != "production":
             return self
 

@@ -170,27 +170,6 @@ class ChatRateLimiter:
                 del self._events[key]
 
 
-def authorize_telegram_identity(
-    settings: Settings,
-    *,
-    telegram_user_id: int,
-    chat_id: int,
-) -> UUID | None:
-    """Return the configured owner's retriv user id, or ``None``.
-
-    The owner pair is the optional static bootstrap identity: that Telegram
-    account needs no API key. Every other Telegram user authorizes with
-    ``/login``. ``telegram_allowed_chat_ids`` is an optional chat gate.
-    """
-    if settings.telegram_owner_telegram_id is None or settings.telegram_owner_user_id is None:
-        return None
-    if telegram_user_id != settings.telegram_owner_telegram_id:
-        return None
-    if settings.telegram_allowed_chat_ids and chat_id not in settings.telegram_allowed_chat_ids:
-        return None
-    return settings.telegram_owner_user_id
-
-
 class TelegramAgentService:
     def __init__(
         self,
@@ -526,18 +505,6 @@ class TelegramAgentService:
         if mapping is not None and mapping.api_key_id is not None:
             return await self._identity_from_key(db, mapping)
 
-        if mapping is not None and mapping.api_key_id is None:
-            owner_id = authorize_telegram_identity(
-                self._settings,
-                telegram_user_id=telegram_user_id,
-                chat_id=chat_id,
-            )
-            if owner_id is not None and mapping.user_id == owner_id:
-                owner = await db.get(User, owner_id)
-                if owner is None or not owner.is_active:
-                    return "inactive"
-                return TelegramIdentity(user=owner, api_key_id=None)
-
         # A private-chat /login authorizes the Telegram user, not only that
         # one chat. Group sessions are still separate, per requirement, and
         # are created from this binding on first use.
@@ -552,17 +519,6 @@ class TelegramAgentService:
         )
         if binding is not None:
             return await self._identity_from_key(db, binding)
-
-        owner_id = authorize_telegram_identity(
-            self._settings,
-            telegram_user_id=telegram_user_id,
-            chat_id=chat_id,
-        )
-        if owner_id is not None:
-            owner = await db.get(User, owner_id)
-            if owner is None or not owner.is_active:
-                return "inactive"
-            return TelegramIdentity(user=owner, api_key_id=None)
 
         return "login"
 
