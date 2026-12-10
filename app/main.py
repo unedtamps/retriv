@@ -1,6 +1,7 @@
+import asyncio
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from uuid import uuid4
 
 from fastapi import FastAPI, Request
@@ -36,6 +37,9 @@ from app.routes import (
     setup,
     workspaces,
 )
+from app.telegram.bot import TelegramBot
+from app.telegram.poller import TelegramPoller
+from app.telegram.service import TelegramAgentService
 
 logger = logging.getLogger(__name__)
 
@@ -62,25 +66,60 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await rows.aclose()
                 raise RuntimeError("RETRIV_SQL_DATABASE_URL is configured but unusable") from exc
         catalogue_reader = CatalogueReader(session_factory)
-        application.state.mcp.set(
-            McpRuntime(
-                settings=settings,
-                session_factory=session_factory,
-                retriever=retriever,
-                navigator=navigator,
-                row_query=rows,
-                catalogue_reader=catalogue_reader,
-                storage=get_object_storage(),
-                artifact_storage=get_artifact_storage(),
-            )
+        runtime = McpRuntime(
+            settings=settings,
+            session_factory=session_factory,
+            retriever=retriever,
+            navigator=navigator,
+            row_query=rows,
+            catalogue_reader=catalogue_reader,
+            storage=get_object_storage(),
+            artifact_storage=get_artifact_storage(),
         )
+        application.state.mcp.set(runtime)
         run_manager = AgentRunManager(session_factory)
         await run_manager.reconcile_orphaned_runs()
         application.state.agent_runs = run_manager
+
+        telegram_bot: TelegramBot | None = None
+        telegram_task: asyncio.Task[None] | None = None
+        if settings.telegram_bot_token is not None:
+            telegram_bot = TelegramBot(
+                settings.telegram_bot_token,
+                base_url=settings.telegram_api_base_url,
+            )
+            telegram_service = TelegramAgentService(
+                session_factory=session_factory,
+                bot=telegram_bot,
+                run_manager=run_manager,
+                settings=settings,
+                runtime=runtime,
+            )
+            telegram_poller = TelegramPoller(
+                service=telegram_service,
+                bot=telegram_bot,
+                poll_timeout_seconds=settings.telegram_poll_timeout_seconds,
+                max_concurrent_updates=settings.telegram_max_concurrent_updates,
+            )
+            application.state.telegram_bot = telegram_bot
+            application.state.telegram_poller = telegram_poller
+            telegram_task = asyncio.create_task(
+                telegram_poller.run(),
+                name="telegram-poller",
+            )
         try:
             async with application.state.mcp_server.session_manager.run():
                 yield
         finally:
+            if telegram_task is not None:
+                telegram_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    try:
+                        await telegram_task
+                    except Exception:
+                        logger.exception("Telegram poller stopped with an error")
+            if telegram_bot is not None:
+                await telegram_bot.aclose()
             await run_manager.aclose()
             application.state.mcp.set(None)
             await retriever.aclose()

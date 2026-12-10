@@ -279,6 +279,80 @@ MinIO service runs locally.
   JSON uploads must follow the versioned
   [`retriv-json` protocol](docs/json-data-protocol.md).
 
+## Telegram bot
+
+The optional Telegram front end talks to the same agent loop, model settings
+and `agent_sessions`/`agent_runs`/`agent_run_events` storage as the web UI. It
+is off until `RETRIV_TELEGRAM_BOT_TOKEN` is set.
+
+```bash
+RETRIV_TELEGRAM_BOT_TOKEN=123456789:...
+# Optional: restrict the bot to particular chats/groups.
+RETRIV_TELEGRAM_ALLOWED_CHAT_IDS='[-1001234567890]'
+```
+
+Each Telegram user connects by sending `/login <api-key>` in a **private
+chat** with the bot; no user id lives in the environment. The key must be an
+active retriv API key; the bot deletes the message that carried it, verifies
+it, and binds that Telegram account to the key's retriv user. The plaintext
+key is never stored: the chat mapping keeps only the `api_keys.id` and the
+`users.id`. On every later message the key is loaded again, and a revoked or
+inactive key clears the binding and asks the user to log in again. `/logout`
+also clears it. Because the key's owner supplies the workspace scope, each
+person sees exactly that account's workspaces. Session rows are keyed by
+`(chat id, forum topic/thread id, Telegram user id)`, so two people in one
+group can never share a conversation. Create the bot with @BotFather and send
+it a message once. The login refusal and `/help` both print the numeric
+Telegram user id and chat id.
+
+Commands:
+
+- `/login <api-key>` — connect this Telegram account in a private chat.
+- `/logout` — forget the connection and force `/login` again.
+- `/new` — start a fresh conversation for this chat and Telegram user.
+- `/start`, `/help` — show these instructions and the current ids.
+
+Decisions for v1:
+
+- **Authorization:** per-user API-key login (`/login <api-key>` in a private
+  chat). The key must be active and its retriv user active; that user's
+  workspace access scopes the answers. `/login` is refused in groups, and the
+  key message is deleted on success. Login attempts are rate limited; invalid,
+  revoked and inactive accounts get one generic refusal that never echoes the
+  key. The optional chat ids add a second gate but do not identify anyone.
+- **Transport:** long polling through the Telegram Bot API using the existing
+  `httpx` dependency (`getUpdates`), started as an optional lifespan task.
+  Webhooks are not built. Run the poller on one API process only: Telegram's
+  confirmed offset is global to the bot, so two pollers on one token can
+  starve each other. Updates are dispatched concurrently behind a per-chat
+  lock and a bounded global semaphore, so one long run does not stop other
+  chats from polling or running. Shutdown cancels in-flight handlers.
+- **Sessions:** one agent session per Telegram chat, forum topic/thread and
+  Telegram user, so different topics and different people stay separate.
+  `/new` starts a fresh session and leaves the old one visible in the existing
+  session storage. A `/login` replaces the Telegram user's existing mapping,
+  so switching accounts does not leave the previous account's chats reachable.
+- **Replies:** final answers only; no edit-in-place streaming. A typing action
+  is sent while the run executes. The agent's Markdown is rendered with
+  Telegram's HTML mode (plain text is resent if an entity is rejected), long
+  answers are split on paragraph, newline or space boundaries with code fences
+  closed and reopened, agent visuals are rendered to PNG and sent as photos,
+  and the sources the answer cited are appended as a compact list.
+- **Non-text input:** photos, voice notes and documents get a short "only text
+  is supported" reply.
+- **Failures:** a run failure is surfaced in the chat and stays recorded in
+  `agent_runs`/`agent_run_events`. Unauthorized senders and rate-limited
+  senders never create a run.
+- **Idempotency:** an update id is recorded in `telegram_processed_updates`
+  only after its handler completes, and an in-memory guard skips duplicate
+  deliveries while it is in flight. A failed handler is reported to the user,
+  left unrecorded, and can be retried if Telegram redelivers it. The poller
+  still advances its offset when it dispatches, so a process crash after
+  dispatch can lose an update that never completed; that is the documented
+  at-most-once edge across restarts. The per-chat rate limit and login limiter
+  are in memory, so they reset on restart and are enforced per API process;
+  they bound accidental floods, not abuse.
+
 ## Repository map
 
 | Path | What it is |
