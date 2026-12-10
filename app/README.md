@@ -14,6 +14,7 @@ the whole repository, read the [root README](../README.md).
 - the processing queue and its status routes;
 - retrieval over PostgreSQL, with the vectors in pgvector;
 - the MCP server mounted at `/mcp`;
+- the optional Telegram front end for the chat agent;
 - the admin API for users, workspaces and workspace members.
 
 The heavy extraction work is deliberately not here. A separate `worker/`
@@ -39,6 +40,7 @@ the request path.
 | `app/retrieval/` | scoped vector search, section completion, navigation, SQL rows |
 | `app/routes/` | `/v1` HTTP routes |
 | `app/security/` | JWT auth, refresh tokens, API keys, workspace permissions, bootstrap admin |
+| `app/telegram/` | optional long-polling Telegram front end for the chat agent |
 | `app/vision/` | multimodal client for describing document pictures |
 
 ## Request surfaces

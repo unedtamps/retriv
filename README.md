@@ -279,6 +279,59 @@ MinIO service runs locally.
   JSON uploads must follow the versioned
   [`retriv-json` protocol](docs/json-data-protocol.md).
 
+## Telegram bot
+
+The optional Telegram front end talks to the same agent loop, model settings
+and `agent_sessions`/`agent_runs`/`agent_run_events` storage as the web UI. It
+is off until `RETRIV_TELEGRAM_BOT_TOKEN` is set.
+
+```bash
+RETRIV_TELEGRAM_BOT_TOKEN=123456789:...
+RETRIV_TELEGRAM_OWNER_TELEGRAM_ID=123456789
+RETRIV_TELEGRAM_OWNER_USER_ID=<retriv-user-uuid>
+# Optional: restrict the bot to particular chats/groups.
+RETRIV_TELEGRAM_ALLOWED_CHAT_IDS='[-1001234567890]'
+```
+
+The bot serves exactly one Telegram owner, mapped to one existing retriv
+user. If a token is set, both owner values are required and the application
+refuses to start without them; any other Telegram sender is refused. The
+owner's retriv account owns every session and supplies the workspace scope,
+so there is no group-chat multi-user sharing to resolve. Create the bot with
+@BotFather and send it a message once. The refusal reply and `/start` both
+print the numeric Telegram user id and chat id. There is no web linking UI in
+v1; the owner pair is operator configuration.
+
+Decisions for v1:
+
+- **Authorization:** one owner pair (`telegram owner id` + retriv user id).
+  Setting a token without the pair is a startup configuration error; every
+  other sender is refused before a run is created. The optional chat ids add
+  a second gate but do not identify anyone.
+- **Transport:** long polling through the Telegram Bot API using the existing
+  `httpx` dependency (`getUpdates`), started as an optional lifespan task.
+  Webhooks are not built. Run the poller on one API process only: Telegram's
+  confirmed offset is global to the bot, so two pollers on one token can
+  starve each other.
+- **Sessions:** one agent session per Telegram chat, keyed by chat id and forum
+  topic/thread id, so different topics stay separate. `/new` starts a fresh
+  session and leaves the old one visible in the existing session storage.
+- **Replies:** final answers only; no edit-in-place streaming. A typing action
+  is sent while the run executes. Long answers are split on paragraph,
+  newline or space boundaries, and code fences are closed and reopened so no
+  text is truncated.
+- **Non-text input:** photos, voice notes and documents get a short "only text
+  is supported" reply.
+- **Failures:** a run failure is surfaced in the chat and stays recorded in
+  `agent_runs`/`agent_run_events`. Unauthorized senders and rate-limited
+  senders never create a run.
+- **Idempotency:** processed Telegram update ids are persisted in
+  `telegram_processed_updates`, so a retried update cannot start a run twice.
+  The poller handles one update at a time; a long run delays the next chat
+  rather than interleaving two runs in one process. The per-chat rate limit
+  is in memory, so it resets on restart and is enforced per API process; it
+  bounds accidental floods, not abuse.
+
 ## Repository map
 
 | Path | What it is |

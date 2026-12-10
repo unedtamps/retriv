@@ -1,0 +1,178 @@
+from __future__ import annotations
+
+import logging
+from typing import Any, Protocol
+
+import httpx
+from pydantic import SecretStr
+
+from app.telegram.redaction import redact_telegram_bot_url
+
+_HTTP_LOGGERS = ("httpx", "httpcore")
+
+
+class _TelegramTokenLogFilter(logging.Filter):
+    """Strip the bot token from httpx's request log lines.
+
+    httpx logs `HTTP Request: POST <url>` at INFO, and the Bot API carries the
+    token in that URL. The filter runs before formatting, so the token never
+    reaches a handler.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str):
+            record.msg = redact_telegram_bot_url(record.msg)
+        if isinstance(record.args, tuple):
+            record.args = tuple(_redact_value(argument) for argument in record.args)
+        elif isinstance(record.args, dict):
+            record.args = {key: _redact_value(value) for key, value in record.args.items()}
+        return True
+
+
+def _redact_value(value: object) -> object:
+    if isinstance(value, str):
+        return redact_telegram_bot_url(value)
+    if isinstance(value, httpx.URL):
+        return redact_telegram_bot_url(str(value))
+    return value
+
+
+class TelegramApiError(RuntimeError):
+    """A Telegram Bot API call failed.
+
+    The message never carries the request URL: that URL embeds the bot token.
+    Callers can log this error as-is.
+    """
+
+
+class TelegramSender(Protocol):
+    async def send_message(
+        self,
+        *,
+        chat_id: int,
+        text: str,
+        message_thread_id: int | None = None,
+    ) -> None: ...
+
+    async def send_chat_action(
+        self,
+        *,
+        chat_id: int,
+        action: str = "typing",
+        message_thread_id: int | None = None,
+    ) -> None: ...
+
+
+class TelegramUpdates(Protocol):
+    async def get_updates(
+        self,
+        *,
+        offset: int,
+        poll_timeout: int,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]: ...
+
+
+class TelegramBot:
+    """A small Bot API client built on the project's existing httpx dependency."""
+
+    def __init__(
+        self,
+        token: SecretStr | str,
+        *,
+        base_url: str = "https://api.telegram.org",
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self._token = token.get_secret_value() if isinstance(token, SecretStr) else token
+        self._base_url = base_url.rstrip("/")
+        self._client = httpx.AsyncClient(transport=transport)
+        self._log_filter = _TelegramTokenLogFilter()
+        for name in _HTTP_LOGGERS:
+            logging.getLogger(name).addFilter(self._log_filter)
+
+    async def get_updates(
+        self,
+        *,
+        offset: int,
+        poll_timeout: int,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        result = await self._call(
+            "getUpdates",
+            {
+                "offset": offset,
+                "timeout": poll_timeout,
+                "limit": limit,
+                "allowed_updates": ["message"],
+            },
+            request_timeout=httpx.Timeout(10.0, read=float(poll_timeout) + 10.0),
+        )
+        if not isinstance(result, list):
+            return []
+        return [item for item in result if isinstance(item, dict)]
+
+    async def send_message(
+        self,
+        *,
+        chat_id: int,
+        text: str,
+        message_thread_id: int | None = None,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "text": text,
+            "disable_web_page_preview": True,
+        }
+        if message_thread_id is not None:
+            payload["message_thread_id"] = message_thread_id
+        await self._call("sendMessage", payload)
+
+    async def send_chat_action(
+        self,
+        *,
+        chat_id: int,
+        action: str = "typing",
+        message_thread_id: int | None = None,
+    ) -> None:
+        payload: dict[str, Any] = {"chat_id": chat_id, "action": action}
+        if message_thread_id is not None:
+            payload["message_thread_id"] = message_thread_id
+        await self._call("sendChatAction", payload)
+
+    async def aclose(self) -> None:
+        for name in _HTTP_LOGGERS:
+            logging.getLogger(name).removeFilter(self._log_filter)
+        await self._client.aclose()
+
+    async def _call(
+        self,
+        method: str,
+        payload: dict[str, Any],
+        *,
+        request_timeout: httpx.Timeout | None = None,
+    ) -> Any:
+        url = f"{self._base_url}/bot{self._token}/{method}"
+        try:
+            response = await self._client.post(url, json=payload, timeout=request_timeout)
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
+            # ``from None`` keeps the URL (and its token) out of tracebacks.
+            raise TelegramApiError(
+                f"Telegram {method} request failed ({type(exc).__name__})"
+            ) from None
+
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+
+        if response.status_code >= 400 or not isinstance(body, dict) or body.get("ok") is not True:
+            description = ""
+            if isinstance(body, dict):
+                raw_description = body.get("description")
+                if isinstance(raw_description, str):
+                    description = raw_description[:300]
+            suffix = description or "no description"
+            raise TelegramApiError(
+                f"Telegram {method} failed with HTTP {response.status_code}: {suffix}"
+            )
+        return body.get("result")

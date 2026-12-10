@@ -807,3 +807,56 @@ class AgentRunEvent(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
+
+
+class TelegramChatSession(Base):
+    """The agent session one Telegram chat (and forum topic) talks to.
+
+    ``message_thread_id`` is stored as ``0`` rather than ``NULL`` when the
+    chat has no topic, because PostgreSQL treats every ``NULL`` as distinct
+    in a unique constraint and the mapping would then multiply.
+    """
+
+    __tablename__ = "telegram_chat_sessions"
+    __table_args__ = (
+        UniqueConstraint(
+            "chat_id",
+            "message_thread_id",
+            name="uq_telegram_chat_sessions_chat_thread",
+        ),
+        UniqueConstraint(
+            "agent_session_id",
+            name="uq_telegram_chat_sessions_agent_session",
+        ),
+        Index("ix_telegram_chat_sessions_user", "user_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    message_thread_id: Mapped[int] = mapped_column(
+        BigInteger, default=0, server_default="0", nullable=False
+    )
+    user_id: Mapped[UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    agent_session_id: Mapped[UUID] = mapped_column(
+        ForeignKey("agent_sessions.id", ondelete="CASCADE"), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+class TelegramProcessedUpdate(Base):
+    """An update id the bot has claimed, so Telegram retries stay idempotent."""
+
+    __tablename__ = "telegram_processed_updates"
+    __table_args__ = (Index("ix_telegram_processed_updates_processed", "processed_at"),)
+
+    update_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    processed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
