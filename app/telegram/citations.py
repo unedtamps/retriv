@@ -19,11 +19,15 @@ import pymupdf
 from app.telegram.text import escape_html, format_page_numbers
 
 MAX_CALLBACK_DATA_BYTES: Final = 64
-DEFAULT_MAX_CITATION_BUTTONS: Final = 6
-DEFAULT_MAX_DOWNLOAD_BUTTONS: Final = 3
+DEFAULT_MAX_CITATION_BUTTONS: Final = 24
+DEFAULT_MAX_DOWNLOAD_BUTTONS: Final = 5
 DEFAULT_MAX_PREVIEW_PAGES: Final = 3
+COMPACT_CITATION_THRESHOLD: Final = 6
 
+_DETAILED_BUTTONS_PER_ROW: Final = 2
+_COMPACT_BUTTONS_PER_ROW: Final = 4
 _COMPACT_LABEL_CHARS: Final = 34
+_COMPACT_GRID_LABEL_CHARS: Final = 16
 _DOWNLOAD_FILENAME_CHARS: Final = 30
 _CALLBACK_KINDS: Final = frozenset({"cit", "doc"})
 _DOCUMENT_ID_HEX_CHARS: Final = 32
@@ -103,10 +107,10 @@ def build_citation_keyboard(
     """Build the inline keyboard for one agent message, or ``None`` if empty."""
     rows: list[list[dict[str, str]]] = []
     seen_indices: set[int] = set()
-    citation_row: list[dict[str, str]] = []
+    citation_entries: list[tuple[int, dict[str, Any], str]] = []
     citation_limit = max(0, max_citation_buttons)
     for source in sources:
-        if len(seen_indices) >= citation_limit:
+        if len(citation_entries) >= citation_limit:
             break
         if not isinstance(source, dict):
             continue
@@ -118,13 +122,19 @@ def build_citation_keyboard(
         except ValueError:
             continue
         seen_indices.add(index)
-        citation_row.append(
-            {
-                "text": _citation_label(index, source.get("filename"), source.get("page_numbers")),
-                "callback_data": callback,
-            }
+        citation_entries.append((index, source, callback))
+
+    compact_grid = len(citation_entries) > COMPACT_CITATION_THRESHOLD
+    per_row = _COMPACT_BUTTONS_PER_ROW if compact_grid else _DETAILED_BUTTONS_PER_ROW
+    citation_row: list[dict[str, str]] = []
+    for index, source, callback in citation_entries:
+        label = (
+            _compact_citation_label(index, source.get("page_numbers"))
+            if compact_grid
+            else _citation_label(index, source.get("filename"), source.get("page_numbers"))
         )
-        if len(citation_row) == 2:
+        citation_row.append({"text": label, "callback_data": callback})
+        if len(citation_row) == per_row:
             rows.append(citation_row)
             citation_row = []
     if citation_row:
@@ -350,6 +360,24 @@ def _render_page_png(page: pymupdf.Page, max_png_bytes: int) -> bytes | None:
         if len(png) <= max_png_bytes:
             return png
     return None
+
+
+def _compact_citation_label(index: int, page_numbers: Any) -> str:
+    prefix = f"📄 [{index}]"
+    raw_pages = list(page_numbers) if isinstance(page_numbers, (list, tuple)) else []
+    pages = format_page_numbers(raw_pages)
+    if not pages:
+        return prefix
+    compact_pages = pages.replace("p. ", "p.", 1).replace(", ", ",")
+    candidate = f"{prefix} {compact_pages}"
+    if len(candidate) <= _COMPACT_GRID_LABEL_CHARS:
+        return candidate
+    valid_pages = sorted({p for p in raw_pages if _is_positive_int(p)})
+    if valid_pages:
+        short = f"{prefix} p.{valid_pages[0]}+"
+        if len(short) <= _COMPACT_GRID_LABEL_CHARS:
+            return short
+    return prefix
 
 
 def _citation_label(index: int, filename: Any, page_numbers: Any) -> str:

@@ -7,6 +7,7 @@ import pymupdf
 import pytest
 
 from app.telegram.citations import (
+    COMPACT_CITATION_THRESHOLD,
     DEFAULT_MAX_CITATION_BUTTONS,
     DEFAULT_MAX_DOWNLOAD_BUTTONS,
     MAX_CALLBACK_DATA_BYTES,
@@ -207,8 +208,64 @@ class TestCitationKeyboard:
         assert len(downloads) == 2
 
     def test_default_caps_match_constants(self) -> None:
-        assert DEFAULT_MAX_CITATION_BUTTONS == 6
-        assert DEFAULT_MAX_DOWNLOAD_BUTTONS == 3
+        assert DEFAULT_MAX_CITATION_BUTTONS == 24
+        assert DEFAULT_MAX_DOWNLOAD_BUTTONS == 5
+        assert COMPACT_CITATION_THRESHOLD == 6
+
+    def test_six_citations_stay_detailed_two_per_row(self) -> None:
+        sources = [
+            _source(index, filename="Report.pdf", page_numbers=[index]) for index in range(1, 7)
+        ]
+        keyboard = build_citation_keyboard(uuid4(), sources)
+        assert keyboard is not None
+        assert [len(row) for row in keyboard["inline_keyboard"]] == [2, 2, 2]
+        assert _buttons(keyboard)[0]["text"] == "📄 [1] Report.pdf · p. 1"
+
+    def test_more_than_six_citations_switch_to_compact_four_per_row(self) -> None:
+        sources = [
+            _source(1, filename="Report.pdf", page_numbers=[4]),
+            _source(2, filename="Report.pdf", page_numbers=[3, 4, 5]),
+            _source(3, filename="Notes.docx", page_numbers=[]),
+            _source(4, filename="Report.pdf", page_numbers=[1, 3, 5, 7, 9, 11]),
+            *[
+                _source(index, filename="Report.pdf", page_numbers=[index])
+                for index in range(5, 11)
+            ],
+        ]
+        keyboard = build_citation_keyboard(uuid4(), sources)
+        assert keyboard is not None
+        assert [len(row) for row in keyboard["inline_keyboard"]] == [4, 4, 2]
+        labels = [button["text"] for button in _buttons(keyboard)]
+        assert labels[:4] == [
+            "📄 [1] p.4",
+            "📄 [2] p.3-5",
+            "📄 [3]",
+            "📄 [4] p.1+",
+        ]
+        assert labels[-1] == "📄 [10] p.10"
+
+    def test_default_caps_include_up_to_24_citations_and_5_downloads(self) -> None:
+        workspace = uuid4()
+        sources = [_source(index, workspace_id=workspace) for index in range(1, 30)]
+        keyboard = build_citation_keyboard(uuid4(), sources, downloadable_workspace_ids={workspace})
+        assert keyboard is not None
+        citation_buttons = [b for b in _buttons(keyboard) if b["text"].startswith("📄")]
+        download_buttons = [b for b in _buttons(keyboard) if b["text"].startswith("📎")]
+        assert len(citation_buttons) == 24
+        assert len(download_buttons) == 5
+        assert [len(row) for row in keyboard["inline_keyboard"]] == [
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            1,
+            1,
+            1,
+            1,
+            1,
+        ]
 
     def test_empty_or_invalid_sources_return_none(self) -> None:
         assert build_citation_keyboard(uuid4(), []) is None
