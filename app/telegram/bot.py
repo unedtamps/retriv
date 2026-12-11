@@ -9,6 +9,7 @@ from pydantic import SecretStr
 from app.telegram.redaction import redact_telegram_bot_url
 
 _HTTP_LOGGERS = ("httpx", "httpcore")
+_DEFAULT_SEND_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=60.0, pool=10.0)
 
 
 class _TelegramTokenLogFilter(logging.Filter):
@@ -53,6 +54,8 @@ class TelegramSender(Protocol):
         text: str,
         message_thread_id: int | None = None,
         parse_mode: str | None = None,
+        reply_markup: dict[str, Any] | None = None,
+        reply_to_message_id: int | None = None,
     ) -> None: ...
 
     async def send_photo(
@@ -63,6 +66,28 @@ class TelegramSender(Protocol):
         caption: str | None = None,
         message_thread_id: int | None = None,
         parse_mode: str | None = None,
+        reply_to_message_id: int | None = None,
+    ) -> None: ...
+
+    async def send_document(
+        self,
+        *,
+        chat_id: int,
+        document: bytes | str,
+        filename: str = "document",
+        content_type: str = "application/octet-stream",
+        caption: str | None = None,
+        message_thread_id: int | None = None,
+        parse_mode: str | None = None,
+        reply_to_message_id: int | None = None,
+    ) -> str | None: ...
+
+    async def answer_callback_query(
+        self,
+        *,
+        callback_query_id: str,
+        text: str | None = None,
+        show_alert: bool = False,
     ) -> None: ...
 
     async def send_chat_action(
@@ -121,7 +146,7 @@ class TelegramBot:
                 "offset": offset,
                 "timeout": poll_timeout,
                 "limit": limit,
-                "allowed_updates": ["message"],
+                "allowed_updates": ["message", "callback_query"],
             },
             request_timeout=httpx.Timeout(10.0, read=float(poll_timeout) + 10.0),
         )
@@ -136,6 +161,8 @@ class TelegramBot:
         text: str,
         message_thread_id: int | None = None,
         parse_mode: str | None = None,
+        reply_markup: dict[str, Any] | None = None,
+        reply_to_message_id: int | None = None,
     ) -> None:
         payload: dict[str, Any] = {
             "chat_id": chat_id,
@@ -146,6 +173,11 @@ class TelegramBot:
             payload["message_thread_id"] = message_thread_id
         if parse_mode is not None:
             payload["parse_mode"] = parse_mode
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        if reply_to_message_id is not None:
+            payload["reply_to_message_id"] = reply_to_message_id
+            payload["allow_sending_without_reply"] = True
         await self._call("sendMessage", payload)
 
     async def send_photo(
@@ -156,6 +188,7 @@ class TelegramBot:
         caption: str | None = None,
         message_thread_id: int | None = None,
         parse_mode: str | None = None,
+        reply_to_message_id: int | None = None,
     ) -> None:
         data: dict[str, Any] = {"chat_id": str(chat_id)}
         if caption:
@@ -164,11 +197,75 @@ class TelegramBot:
             data["message_thread_id"] = str(message_thread_id)
         if parse_mode is not None:
             data["parse_mode"] = parse_mode
+        if reply_to_message_id is not None:
+            data["reply_to_message_id"] = str(reply_to_message_id)
+            data["allow_sending_without_reply"] = "true"
         await self._call_multipart(
             "sendPhoto",
             data=data,
             files={"photo": ("visual.png", photo, "image/png")},
         )
+
+    async def send_document(
+        self,
+        *,
+        chat_id: int,
+        document: bytes | str,
+        filename: str = "document",
+        content_type: str = "application/octet-stream",
+        caption: str | None = None,
+        message_thread_id: int | None = None,
+        parse_mode: str | None = None,
+        reply_to_message_id: int | None = None,
+    ) -> str | None:
+        result: Any
+        if isinstance(document, str):
+            payload: dict[str, Any] = {"chat_id": chat_id, "document": document}
+            if caption:
+                payload["caption"] = caption
+            if message_thread_id is not None:
+                payload["message_thread_id"] = message_thread_id
+            if parse_mode is not None:
+                payload["parse_mode"] = parse_mode
+            if reply_to_message_id is not None:
+                payload["reply_to_message_id"] = reply_to_message_id
+            result = await self._call("sendDocument", payload)
+        else:
+            data: dict[str, Any] = {"chat_id": str(chat_id)}
+            if caption:
+                data["caption"] = caption
+            if message_thread_id is not None:
+                data["message_thread_id"] = str(message_thread_id)
+            if parse_mode is not None:
+                data["parse_mode"] = parse_mode
+            if reply_to_message_id is not None:
+                data["reply_to_message_id"] = str(reply_to_message_id)
+            result = await self._call_multipart(
+                "sendDocument",
+                data=data,
+                files={"document": (filename, document, content_type)},
+            )
+        if isinstance(result, dict):
+            document_info = result.get("document")
+            if isinstance(document_info, dict):
+                file_id = document_info.get("file_id")
+                if isinstance(file_id, str) and file_id:
+                    return file_id
+        return None
+
+    async def answer_callback_query(
+        self,
+        *,
+        callback_query_id: str,
+        text: str | None = None,
+        show_alert: bool = False,
+    ) -> None:
+        payload: dict[str, Any] = {"callback_query_id": callback_query_id}
+        if text:
+            payload["text"] = text[:200]
+        if show_alert:
+            payload["show_alert"] = True
+        await self._call("answerCallbackQuery", payload)
 
     async def send_chat_action(
         self,
@@ -225,13 +322,14 @@ class TelegramBot:
         request_timeout: httpx.Timeout | None = None,
     ) -> Any:
         url = f"{self._base_url}/bot{self._token}/{method}"
+        timeout = request_timeout if request_timeout is not None else _DEFAULT_SEND_TIMEOUT
         try:
             response = await self._client.post(
                 url,
                 json=json_body,
                 data=data,
                 files=files,
-                timeout=request_timeout,
+                timeout=timeout,
             )
         except (httpx.HTTPError, httpx.InvalidURL) as exc:
             # ``from None`` keeps the URL (and its token) out of tracebacks.

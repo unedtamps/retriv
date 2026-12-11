@@ -537,6 +537,7 @@ def _cited_sources(
     return [
         {
             "index": source.index,
+            "chunk_id": str(source.chunk_id),
             "document_id": str(source.document_id),
             "workspace_id": str(source.workspace_id),
             "filename": source.filename,

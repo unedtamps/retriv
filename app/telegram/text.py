@@ -175,7 +175,13 @@ def _preferred_split(window: str) -> int:
 
 def format_page_numbers(pages: list[Any]) -> str:
     """Compress page numbers into ranges: [3, 4, 5, 7] -> ``p. 3-5, 7``."""
-    unique = sorted({page for page in pages if isinstance(page, int) and page > 0})
+    unique = sorted(
+        {
+            page
+            for page in pages
+            if isinstance(page, int) and not isinstance(page, bool) and page > 0
+        }
+    )
     if not unique:
         return ""
     ranges: list[str] = []
@@ -188,23 +194,3 @@ def format_page_numbers(pages: list[Any]) -> str:
         start = previous = page
     ranges.append(f"{start}" if start == previous else f"{start}-{previous}")
     return "p. " + ", ".join(ranges)
-
-
-def format_sources_footer(sources: list[dict[str, Any]]) -> str:
-    """A compact reference list keyed by the same ``[n]`` labels the answer uses."""
-    lines: list[str] = []
-    for source in sources:
-        index = source.get("index")
-        if not isinstance(index, int):
-            continue
-        parts = [f"[{index}] {source.get('filename') or 'document'}"]
-        pages = format_page_numbers(source.get("page_numbers") or [])
-        if pages:
-            parts.append(pages)
-        section_path = source.get("section_path") or []
-        if isinstance(section_path, list) and section_path:
-            parts.append(" > ".join(str(section) for section in section_path))
-        lines.append(" · ".join(parts))
-    if not lines:
-        return ""
-    return "Sources:\n" + "\n".join(lines)
