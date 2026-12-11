@@ -55,7 +55,6 @@ from app.telegram.service import (
     TelegramAgentService,
 )
 from app.telegram.text import (
-    format_sources_footer,
     render_telegram_html,
     split_message,
     utf16_units,
@@ -588,26 +587,6 @@ def test_render_telegram_html_leaves_unsupported_and_unmatched_markup_literal() 
     assert render_telegram_html("```\nunclosed fence") == "<pre>unclosed fence</pre>"
 
 
-def test_format_sources_footer_compresses_pages_and_skips_invalid_entries() -> None:
-    footer = format_sources_footer(
-        [
-            {
-                "index": 1,
-                "filename": "annual.pdf",
-                "page_numbers": [3, 4, 5, 7],
-                "section_path": ["Financials", "Revenue"],
-            },
-            {"index": 2, "filename": "policy.docx"},
-            {"index": "bad", "filename": "ignored.pdf"},
-        ]
-    )
-
-    assert footer == (
-        "Sources:\n[1] annual.pdf · p. 3-5, 7 · Financials > Revenue\n[2] policy.docx"
-    )
-    assert format_sources_footer([]) == ""
-
-
 def test_telegram_bot_settings_need_only_a_token() -> None:
     configured = Settings(
         environment="test",
@@ -841,8 +820,8 @@ async def test_final_visual_is_sent_as_a_photo_and_sources_are_appended(
 
     await service.handle_update(_message_update(update_id=1))
 
-    assert "Sources:" in bot.messages[0]["text"]
-    assert "[1] annual-report.pdf · p. 3-5, 7 · Financials &gt; Revenue" in bot.messages[0]["text"]
+    assert "Sources:" not in bot.messages[0]["text"]
+    assert bot.messages[0]["text"] == "Revenue grew [1]."
     assert len(bot.photos) == 1
     assert bot.photos[0]["photo"].startswith(b"\x89PNG\r\n\x1a\n")
     assert bot.photos[0]["caption"] == "Revenue by quarter"

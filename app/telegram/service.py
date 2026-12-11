@@ -58,7 +58,6 @@ from app.telegram.citations import (
 )
 from app.telegram.text import (
     escape_html,
-    format_sources_footer,
     render_telegram_html,
     split_message,
 )
@@ -1181,7 +1180,6 @@ class TelegramAgentService:
                 text="The agent run ended without a final response.",
             )
             return
-        footer = format_sources_footer(sources)
         reply_markup: dict[str, Any] | None = None
         if message_id is not None and sources:
             memberships = (
@@ -1202,7 +1200,7 @@ class TelegramAgentService:
         await self._reply(
             chat_id=chat_id,
             thread_id=thread_id,
-            text=f"{content}\n\n{footer}" if footer else content,
+            text=content,
             reply_markup=reply_markup,
         )
         for visual in visuals:
