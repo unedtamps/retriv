@@ -128,6 +128,15 @@ def _chat_key(update: dict[str, Any]) -> int:
             chat_id = _as_int(chat.get("id"))
             if chat_id is not None:
                 return chat_id
+    callback_query = update.get("callback_query")
+    if isinstance(callback_query, dict):
+        callback_message = callback_query.get("message")
+        if isinstance(callback_message, dict):
+            chat = callback_message.get("chat")
+            if isinstance(chat, dict):
+                chat_id = _as_int(chat.get("id"))
+                if chat_id is not None:
+                    return chat_id
     return 0
 
 

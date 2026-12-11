@@ -338,6 +338,10 @@ Decisions for v1:
   answers are split on paragraph, newline or space boundaries with code fences
   closed and reopened, agent visuals are rendered to PNG and sent as photos,
   and the sources the answer cited are appended as a compact list.
+- **Inline citations:** a cited answer carries buttons for each source. Tapping
+  one previews the cited PDF page as a highlighted image (or the cited excerpt
+  for non-PDF files), and a separate button downloads the full file only when
+  the tapping user's current workspace role allows it.
 - **Non-text input:** photos, voice notes and documents get a short "only text
   is supported" reply.
 - **Failures:** a run failure is surfaced in the chat and stays recorded in

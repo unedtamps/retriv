@@ -35,19 +35,45 @@ from app.db.models import (
     AgentRun,
     AgentSession,
     ApiKey,
+    Document,
+    DocumentChunk,
+    DocumentWorkspace,
     TelegramChatSession,
     TelegramProcessedUpdate,
     User,
+    WorkspaceMembership,
 )
+from app.infrastructure.storage import ObjectStorage
 from app.mcp.runtime import McpRuntime
 from app.security.api_keys import hash_api_key, looks_like_api_key
+from app.security.authorization import ROLE_PERMISSIONS
 from app.telegram.bot import TelegramApiError, TelegramSender
-from app.telegram.text import format_sources_footer, render_telegram_html, split_message
+from app.telegram.citations import (
+    build_citation_keyboard,
+    decode_citation_callback,
+    extract_pdf_regions,
+    format_citation_excerpt,
+    format_citation_excerpt_html,
+    render_highlighted_pdf_pages,
+)
+from app.telegram.text import (
+    escape_html,
+    format_sources_footer,
+    render_telegram_html,
+    split_message,
+)
 from app.visuals.renderer import render_visual_png
 from app.visuals.spec import VisualSpec
 
 logger = logging.getLogger(__name__)
 
+_ROW_MEDIA_TYPES = frozenset(
+    {
+        "text/csv",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/json",
+    }
+)
 _ONLY_TEXT_REPLY = "Only text messages are supported right now. Please send your question as text."
 _CHAT_NOT_ALLOWED_REPLY = "This chat is not enabled for the Retriv bot."
 _LOGIN_REQUIRED_REPLY = (
@@ -86,6 +112,9 @@ _NEW_SESSION_REPLY = (
 
 IdentityFailure = Literal["login", "revoked", "inactive"]
 _MAX_PHOTO_BYTES = 10 * 1024 * 1024
+_MAX_DOCUMENT_BYTES = 50 * 1024 * 1024
+_MAX_PDF_PREVIEW_BYTES = 100 * 1024 * 1024
+_FILE_ID_CACHE_MAX = 512
 
 
 @dataclass(frozen=True)
@@ -203,6 +232,11 @@ class TelegramAgentService:
         # so a process crash after dispatch can lose an update that never
         # completed; that is the documented at-most-once edge.
         self._in_flight: set[int] = set()
+        # A Telegram ``file_id`` lets a later tap resend the same document
+        # without reading the object store or uploading the bytes again. Keyed
+        # by ``(sha256, filename)`` and bounded FIFO so it cannot grow without
+        # limit in a long-lived process.
+        self._document_file_ids: dict[tuple[str, str], str] = {}
 
     async def handle_update(self, update: dict[str, Any]) -> None:
         """Handle one Telegram update, guarding duplicates and failures."""
@@ -218,6 +252,31 @@ class TelegramAgentService:
                     "Skipping already processed Telegram update",
                     extra={"update_id": update_id},
                 )
+                return
+
+            callback_query = update.get("callback_query")
+            if isinstance(callback_query, dict):
+                completed = True
+                try:
+                    await self._handle_callback_query(callback_query)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception(
+                        "Telegram callback handling failed",
+                        extra={"update_id": update_id},
+                    )
+                    completed = False
+                    callback_query_id = callback_query.get("id")
+                    if isinstance(callback_query_id, str) and callback_query_id:
+                        with suppress(TelegramApiError):
+                            await self._bot.answer_callback_query(
+                                callback_query_id=callback_query_id,
+                                text="Something went wrong. Please try again.",
+                                show_alert=True,
+                            )
+                if completed:
+                    await self._mark_processed(update_id)
                 return
 
             message = update.get("message")
@@ -378,6 +437,405 @@ class TelegramAgentService:
                 thread_id=thread_id,
                 telegram_user_id=telegram_user_id,
                 text=text,
+            )
+
+    async def _handle_callback_query(self, callback_query: dict[str, Any]) -> None:
+        """Resolve and deliver one inline citation or document-download tap."""
+        callback_query_id = callback_query.get("id")
+        if not isinstance(callback_query_id, str) or not callback_query_id:
+            return
+        sender = callback_query.get("from")
+        if not isinstance(sender, dict):
+            await self._answer_callback(callback_query_id)
+            return
+        if sender.get("is_bot") is True:
+            await self._answer_callback(
+                callback_query_id,
+                text="Anonymous or bot accounts cannot use citation buttons.",
+                show_alert=True,
+            )
+            return
+        cb_message = callback_query.get("message")
+        data = callback_query.get("data")
+        telegram_user_id = _as_int(sender.get("id"))
+        chat = cb_message.get("chat") if isinstance(cb_message, dict) else None
+        chat_id = _as_int(chat.get("id")) if isinstance(chat, dict) else None
+        thread_id = (
+            (_as_int(cb_message.get("message_thread_id")) or 0)
+            if isinstance(cb_message, dict)
+            else 0
+        )
+        reply_to_message_id = (
+            _as_int(cb_message.get("message_id")) if isinstance(cb_message, dict) else None
+        )
+
+        if telegram_user_id is None or chat_id is None:
+            await self._answer_callback(callback_query_id)
+            return
+        if not self._chat_allowed(chat_id):
+            await self._answer_callback(
+                callback_query_id,
+                text=_CHAT_NOT_ALLOWED_REPLY,
+                show_alert=True,
+            )
+            return
+        if not self._limiter.allow(f"{chat_id}:{telegram_user_id}"):
+            await self._answer_callback(
+                callback_query_id,
+                text=(
+                    "Too many messages. Please wait "
+                    f"{self._settings.telegram_rate_limit_window_seconds} seconds "
+                    "and try again."
+                ),
+                show_alert=True,
+            )
+            return
+        parsed = decode_citation_callback(data) if isinstance(data, str) else None
+        if parsed is None:
+            await self._answer_callback(
+                callback_query_id,
+                text="This citation button is no longer valid.",
+                show_alert=True,
+            )
+            return
+
+        bucket = ""
+        object_key = ""
+        media_type = ""
+        size_bytes = 0
+        sha256 = ""
+        chunk_text = ""
+        chunk_provenance: dict[str, Any] | None = None
+        page_numbers: list[int] = []
+        section_path: list[str] = []
+        filename = "document"
+        document_id: UUID | None = None
+
+        async with self._session_factory() as db:
+            identity = await self._resolve_identity(
+                db,
+                chat_id=chat_id,
+                thread_id=thread_id,
+                telegram_user_id=telegram_user_id,
+            )
+            if isinstance(identity, str):
+                await self._answer_callback(
+                    callback_query_id,
+                    text=_IDENTITY_FAILURE_REPLIES[identity],
+                    show_alert=True,
+                )
+                return
+
+            agent_message = await db.get(AgentMessage, parsed.message_id)
+            source: dict[str, Any] | None = None
+            if agent_message is not None:
+                source = next(
+                    (
+                        candidate
+                        for candidate in agent_message.sources or []
+                        if isinstance(candidate, dict)
+                        and candidate.get("index") == parsed.source_index
+                    ),
+                    None,
+                )
+            if source is None:
+                await self._answer_callback(
+                    callback_query_id,
+                    text="That citation could not be found.",
+                    show_alert=True,
+                )
+                return
+
+            document_id = _as_uuid(source.get("document_id"))
+            workspace_id = _as_uuid(source.get("workspace_id"))
+            if document_id is None or workspace_id is None:
+                await self._answer_callback(
+                    callback_query_id,
+                    text="That citation could not be found.",
+                    show_alert=True,
+                )
+                return
+
+            # Re-check the tapping user, not the message author: a group member
+            # may tap a button on someone else's answer, and a role can change
+            # between the answer and the tap.
+            membership = await db.scalar(
+                select(WorkspaceMembership).where(
+                    WorkspaceMembership.user_id == identity.user.id,
+                    WorkspaceMembership.workspace_id == workspace_id,
+                )
+            )
+            required_permission = "download" if parsed.kind == "doc" else "read"
+            if membership is None or required_permission not in ROLE_PERMISSIONS.get(
+                membership.role, frozenset()
+            ):
+                if parsed.kind == "doc":
+                    denial = "Your workspace role does not allow downloading original files."
+                else:
+                    denial = "You do not have access to this document."
+                await self._answer_callback(
+                    callback_query_id,
+                    text=denial,
+                    show_alert=True,
+                )
+                return
+
+            row = (
+                await db.execute(
+                    select(Document, DocumentWorkspace)
+                    .join(DocumentWorkspace, DocumentWorkspace.document_id == Document.id)
+                    .where(
+                        Document.id == document_id,
+                        DocumentWorkspace.document_id == document_id,
+                        DocumentWorkspace.workspace_id == workspace_id,
+                        Document.deleted_at.is_(None),
+                        DocumentWorkspace.deleted_at.is_(None),
+                    )
+                )
+            ).one_or_none()
+            if row is None:
+                await self._answer_callback(
+                    callback_query_id,
+                    text="That document is no longer available.",
+                    show_alert=True,
+                )
+                return
+            document, document_link = row
+            filename = str(
+                source.get("filename")
+                or document_link.filename
+                or document.original_filename
+                or "document"
+            )
+            bucket = document.bucket
+            object_key = document.object_key
+            media_type = document.detected_media_type
+            size_bytes = document.size_bytes
+            sha256 = document.sha256
+            page_numbers = _int_list(source.get("page_numbers"))
+            section_path = _str_list(source.get("section_path"))
+
+            chunk: DocumentChunk | None = None
+            if parsed.kind == "cit":
+                chunk_id = _as_uuid(source.get("chunk_id"))
+                if chunk_id is not None:
+                    chunk = await db.scalar(
+                        select(DocumentChunk).where(
+                            DocumentChunk.id == chunk_id,
+                            DocumentChunk.document_id == document.id,
+                        )
+                    )
+                if (
+                    chunk is None
+                    and document.active_processing_run_id is not None
+                    and media_type not in _ROW_MEDIA_TYPES
+                ):
+                    ordinal = source.get("ordinal")
+                    if isinstance(ordinal, int) and not isinstance(ordinal, bool):
+                        chunk = await db.scalar(
+                            select(DocumentChunk).where(
+                                DocumentChunk.document_id == document.id,
+                                DocumentChunk.processing_run_id
+                                == document.active_processing_run_id,
+                                DocumentChunk.ordinal == ordinal,
+                            )
+                        )
+            if chunk is not None:
+                chunk_text = chunk.text
+                chunk_provenance = chunk.provenance
+                if chunk.page_numbers:
+                    page_numbers = list(chunk.page_numbers)
+                if chunk.section_path:
+                    section_path = list(chunk.section_path)
+
+        if parsed.kind == "cit":
+            # Clear the Telegram spinner before the slower render/upload.
+            await self._answer_callback(callback_query_id)
+            if (
+                media_type == "application/pdf"
+                and self._runtime.storage is not None
+                and size_bytes <= _MAX_PDF_PREVIEW_BYTES
+            ):
+                pages: list[Any] = []
+                try:
+                    pdf_bytes = await asyncio.to_thread(
+                        _read_storage_bytes,
+                        self._runtime.storage,
+                        bucket,
+                        object_key,
+                        _MAX_PDF_PREVIEW_BYTES,
+                    )
+                    regions_by_page = extract_pdf_regions(chunk_provenance)
+                    pages = await asyncio.to_thread(
+                        render_highlighted_pdf_pages,
+                        pdf_bytes,
+                        page_numbers=page_numbers,
+                        regions_by_page=regions_by_page,
+                        max_png_bytes=_MAX_PHOTO_BYTES,
+                    )
+                except Exception:
+                    logger.warning(
+                        "Could not render a cited PDF page preview",
+                        extra={"chat_id": chat_id, "document_id": str(document_id)},
+                        exc_info=True,
+                    )
+                if pages:
+                    sent_any = False
+                    for page in pages:
+                        caption = escape_html(
+                            f"[{parsed.source_index}] {filename} · p. {page.page_number}"
+                        )
+                        try:
+                            await self._bot.send_photo(
+                                chat_id=chat_id,
+                                photo=page.png,
+                                caption=caption,
+                                message_thread_id=thread_id or None,
+                                parse_mode="html",
+                                reply_to_message_id=reply_to_message_id,
+                            )
+                            sent_any = True
+                        except TelegramApiError:
+                            logger.warning(
+                                "Could not send a cited PDF page photo; falling back to excerpt",
+                                extra={"chat_id": chat_id, "document_id": str(document_id)},
+                            )
+                    if sent_any:
+                        return
+            plain_excerpt = format_citation_excerpt(
+                index=parsed.source_index,
+                filename=filename,
+                text=chunk_text,
+                page_numbers=page_numbers,
+                section_path=section_path,
+            )
+            html_excerpt = format_citation_excerpt_html(
+                index=parsed.source_index,
+                filename=filename,
+                text=chunk_text,
+                page_numbers=page_numbers,
+                section_path=section_path,
+            )
+            try:
+                await self._bot.send_message(
+                    chat_id=chat_id,
+                    text=html_excerpt,
+                    message_thread_id=thread_id or None,
+                    parse_mode="html",
+                    reply_to_message_id=reply_to_message_id,
+                )
+            except TelegramApiError:
+                await self._bot.send_message(
+                    chat_id=chat_id,
+                    text=plain_excerpt,
+                    message_thread_id=thread_id or None,
+                )
+            return
+
+        if size_bytes > _MAX_DOCUMENT_BYTES:
+            await self._answer_callback(
+                callback_query_id,
+                text=(
+                    "This file exceeds Telegram's 50 MB upload limit. "
+                    "Download it from the Retriv web UI."
+                ),
+                show_alert=True,
+            )
+            return
+        if self._runtime.storage is None:
+            await self._answer_callback(
+                callback_query_id,
+                text="File storage is not available right now.",
+                show_alert=True,
+            )
+            return
+        await self._answer_callback(callback_query_id, text="Sending file…")
+
+        cache_key = (sha256, filename)
+        escaped_caption = escape_html(filename)
+        cached_file_id = self._document_file_ids.get(cache_key)
+        if cached_file_id is not None:
+            try:
+                await self._bot.send_document(
+                    chat_id=chat_id,
+                    document=cached_file_id,
+                    filename=filename,
+                    content_type=media_type,
+                    caption=escaped_caption,
+                    message_thread_id=thread_id or None,
+                    parse_mode="html",
+                    reply_to_message_id=reply_to_message_id,
+                )
+                return
+            except TelegramApiError:
+                # Telegram can expire or reject a reused file id; drop it and
+                # fall through to a fresh byte upload.
+                self._document_file_ids.pop(cache_key, None)
+
+        try:
+            file_bytes = await asyncio.to_thread(
+                _read_storage_bytes,
+                self._runtime.storage,
+                bucket,
+                object_key,
+                _MAX_DOCUMENT_BYTES,
+            )
+        except Exception:
+            logger.warning(
+                "Could not read a cited document for Telegram",
+                extra={"chat_id": chat_id, "document_id": str(document_id)},
+                exc_info=True,
+            )
+            await self._reply(
+                chat_id=chat_id,
+                thread_id=thread_id,
+                text="The file could not be loaded right now. Please try again later.",
+                reply_to_message_id=reply_to_message_id,
+            )
+            return
+        try:
+            returned_file_id = await self._bot.send_document(
+                chat_id=chat_id,
+                document=file_bytes,
+                filename=filename,
+                content_type=media_type,
+                caption=escaped_caption,
+                message_thread_id=thread_id or None,
+                parse_mode="html",
+                reply_to_message_id=reply_to_message_id,
+            )
+        except TelegramApiError:
+            logger.warning(
+                "Could not upload a cited document to Telegram",
+                extra={"chat_id": chat_id, "document_id": str(document_id)},
+            )
+            await self._reply(
+                chat_id=chat_id,
+                thread_id=thread_id,
+                text=(
+                    "Telegram could not accept that file right now. "
+                    "Download it from the Retriv web UI."
+                ),
+                reply_to_message_id=reply_to_message_id,
+            )
+            return
+        if returned_file_id:
+            if len(self._document_file_ids) >= _FILE_ID_CACHE_MAX:
+                self._document_file_ids.pop(next(iter(self._document_file_ids)), None)
+            self._document_file_ids[cache_key] = returned_file_id
+
+    async def _answer_callback(
+        self,
+        callback_query_id: str,
+        *,
+        text: str | None = None,
+        show_alert: bool = False,
+    ) -> None:
+        with suppress(TelegramApiError):
+            await self._bot.answer_callback_query(
+                callback_query_id=callback_query_id,
+                text=text,
+                show_alert=show_alert,
             )
 
     async def _handle_login(
@@ -650,6 +1108,7 @@ class TelegramAgentService:
         content: str | None = None
         sources: list[dict[str, Any]] = []
         visuals: list[dict[str, Any]] = []
+        message_id: UUID | None = None
         error_message: str | None = None
         cancelled = False
         timed_out = False
@@ -665,6 +1124,7 @@ class TelegramAgentService:
                     event_type = event.get("type")
                     if event_type == "final":
                         content = str(event.get("content") or "")
+                        message_id = _as_uuid(event.get("message_id"))
                         sources = [
                             source
                             for source in event.get("sources") or []
@@ -722,10 +1182,28 @@ class TelegramAgentService:
             )
             return
         footer = format_sources_footer(sources)
+        reply_markup: dict[str, Any] | None = None
+        if message_id is not None and sources:
+            memberships = (
+                await db.scalars(
+                    select(WorkspaceMembership).where(WorkspaceMembership.user_id == user.id)
+                )
+            ).all()
+            downloadable_workspace_ids = {
+                membership.workspace_id
+                for membership in memberships
+                if "download" in ROLE_PERMISSIONS.get(membership.role, frozenset())
+            }
+            reply_markup = build_citation_keyboard(
+                message_id,
+                sources,
+                downloadable_workspace_ids=downloadable_workspace_ids,
+            )
         await self._reply(
             chat_id=chat_id,
             thread_id=thread_id,
             text=f"{content}\n\n{footer}" if footer else content,
+            reply_markup=reply_markup,
         )
         for visual in visuals:
             await self._send_visual(chat_id=chat_id, thread_id=thread_id, visual=visual)
@@ -777,15 +1255,31 @@ class TelegramAgentService:
                 )
             await asyncio.sleep(self._settings.telegram_typing_interval_seconds)
 
-    async def _reply(self, *, chat_id: int, thread_id: int, text: str) -> None:
+    async def _reply(
+        self,
+        *,
+        chat_id: int,
+        thread_id: int,
+        text: str,
+        reply_markup: dict[str, Any] | None = None,
+        reply_to_message_id: int | None = None,
+    ) -> None:
         content = text if text.strip() else "The agent returned an empty response."
-        for part in split_message(content):
+        parts = split_message(content)
+        last_index = len(parts) - 1
+        for index, part in enumerate(parts):
+            # Keep the inline buttons attached to the end of a split answer,
+            # and quote the original message once, on the first part.
+            part_markup = reply_markup if index == last_index else None
+            part_reply_to = reply_to_message_id if index == 0 else None
             try:
                 await self._bot.send_message(
                     chat_id=chat_id,
                     text=render_telegram_html(part),
                     message_thread_id=thread_id or None,
                     parse_mode="html",
+                    reply_markup=part_markup,
+                    reply_to_message_id=part_reply_to,
                 )
             except TelegramApiError:
                 # The Bot API rejects malformed entities with a 400. The
@@ -798,6 +1292,7 @@ class TelegramAgentService:
                     chat_id=chat_id,
                     text=part,
                     message_thread_id=thread_id or None,
+                    reply_markup=part_markup,
                 )
 
     async def _was_processed(self, update_id: int) -> bool:
@@ -935,6 +1430,46 @@ def _as_int(value: Any) -> int | None:
     if isinstance(value, int) and not isinstance(value, bool):
         return value
     return None
+
+
+def _as_uuid(value: Any) -> UUID | None:
+    if isinstance(value, UUID):
+        return value
+    if isinstance(value, str):
+        try:
+            return UUID(value)
+        except ValueError:
+            return None
+    return None
+
+
+def _int_list(value: Any) -> list[int]:
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [item for item in value if isinstance(item, int) and not isinstance(item, bool)]
+
+
+def _str_list(value: Any) -> list[str]:
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [item for item in value if isinstance(item, str)]
+
+
+def _read_storage_bytes(
+    storage: ObjectStorage,
+    bucket: str,
+    key: str,
+    max_bytes: int,
+) -> bytes:
+    """Read at most ``max_bytes`` from one stored object, closing the stream."""
+    stream = storage.open_object(bucket=bucket, key=key)
+    try:
+        data = stream.read(max_bytes + 1)
+    finally:
+        stream.close()
+    if len(data) > max_bytes:
+        raise ValueError("stored object exceeds the size limit")
+    return data
 
 
 def _event_from_sse(chunk: bytes) -> dict[str, Any] | None:

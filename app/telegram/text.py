@@ -175,7 +175,13 @@ def _preferred_split(window: str) -> int:
 
 def format_page_numbers(pages: list[Any]) -> str:
     """Compress page numbers into ranges: [3, 4, 5, 7] -> ``p. 3-5, 7``."""
-    unique = sorted({page for page in pages if isinstance(page, int) and page > 0})
+    unique = sorted(
+        {
+            page
+            for page in pages
+            if isinstance(page, int) and not isinstance(page, bool) and page > 0
+        }
+    )
     if not unique:
         return ""
     ranges: list[str] = []
