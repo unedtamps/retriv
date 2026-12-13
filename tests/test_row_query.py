@@ -12,6 +12,7 @@ this code, and a role granted more than intended would be read without
 comment.
 """
 
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -196,3 +197,68 @@ def test_a_value_only_result_has_nothing_to_span() -> None:
     outcome = runner()._to_results([(12,)], ("count",))
     assert outcome.sources == []
     assert outcome.values == [{"count": 12}]
+
+
+async def test_row_query_run_sets_truncated_when_rows_exceed_limit() -> None:
+    class _FakeResult:
+        def __init__(self, rows: list[tuple[object, ...]], keys: tuple[str, ...]) -> None:
+            self._rows = rows
+            self._keys = keys
+
+        def fetchall(self) -> list[tuple[object, ...]]:
+            return self._rows
+
+        def keys(self) -> tuple[str, ...]:
+            return self._keys
+
+    class _FakeConnection:
+        def __init__(self, rows: list[tuple[object, ...]]) -> None:
+            self._rows = rows
+            self.executed_sql: list[str] = []
+
+        async def execute(self, stmt: Any, params: Any = None) -> Any:
+            del params
+            sql = str(stmt)
+            self.executed_sql.append(sql)
+            if "as retriv_rows limit" in sql:
+                return _FakeResult(self._rows, ("value",))
+            return _FakeResult([], ())
+
+        async def rollback(self) -> None:
+            return None
+
+    class _FakeConnectCtx:
+        def __init__(self, conn: _FakeConnection) -> None:
+            self._conn = conn
+
+        async def __aenter__(self) -> _FakeConnection:
+            return self._conn
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+    class _FakeEngine:
+        def __init__(self, conn: _FakeConnection) -> None:
+            self._conn = conn
+
+        def connect(self) -> _FakeConnectCtx:
+            return _FakeConnectCtx(self._conn)
+
+    # 3 rows returned for max_result_rows=2 -> truncated=True and sliced to 2
+    conn_over = _FakeConnection([(1,), (2,), (3,)])
+    rq_over = RowQuery(
+        cast(Any, _FakeEngine(conn_over)), statement_timeout_ms=1000, max_result_rows=2
+    )
+    over = await rq_over.run("SELECT value FROM document_rows", workspace_ids=(uuid4(),))
+    assert over.truncated is True
+    assert over.values == [{"value": 1}, {"value": 2}]
+    assert any("limit 3" in sql for sql in conn_over.executed_sql)
+
+    # 2 rows returned for max_result_rows=2 -> truncated=False
+    conn_exact = _FakeConnection([(1,), (2,)])
+    rq_exact = RowQuery(
+        cast(Any, _FakeEngine(conn_exact)), statement_timeout_ms=1000, max_result_rows=2
+    )
+    exact = await rq_exact.run("SELECT value FROM document_rows", workspace_ids=(uuid4(),))
+    assert exact.truncated is False
+    assert exact.values == [{"value": 1}, {"value": 2}]

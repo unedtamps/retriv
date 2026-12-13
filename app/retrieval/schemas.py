@@ -32,3 +32,5 @@ class NavigationWindow:
     sources: list[ContextSource]
     total: int
     next_ordinal: int | None
+    workspace_id: UUID | None = None
+    filename: str | None = None

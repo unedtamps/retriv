@@ -154,6 +154,7 @@ class CatalogueEntry:
     row_count: int
     columns: list[str]
     sheet: str = ""
+    media_type: str = ""
 
 
 @dataclass(frozen=True)
@@ -171,6 +172,7 @@ class RowQueryResult:
     sources: list[RowResult]
     values: list[dict[str, Any]]
     columns: list[str]
+    truncated: bool = False
 
     def __bool__(self) -> bool:
         return bool(self.sources or self.values)
@@ -230,6 +232,7 @@ class CatalogueReader:
                 DocumentWorkspace.filename,
                 ProcessingRun.row_count,
                 ProcessingRun.csv_columns,
+                Document.detected_media_type,
             )
             .join(
                 DocumentWorkspace,
@@ -261,6 +264,7 @@ class CatalogueReader:
                 row_count=sheet_rows,
                 columns=columns,
                 sheet=sheet_name,
+                media_type=str(row[6] or ""),
             )
             for row in (tuple(row) for row in rows)
             for sheet_name, columns, sheet_rows in catalogue_entries(row[5], int(row[4] or 0))
@@ -349,7 +353,7 @@ class RowQuery:
         scope = "{" + ",".join(str(workspace_id) for workspace_id in workspace_ids) + "}"
         limited = (
             f"select * from ({sql.rstrip().rstrip(';')}) "  # noqa: S608
-            f"as retriv_rows limit {self._max_result_rows}"
+            f"as retriv_rows limit {self._max_result_rows + 1}"
         )
 
         async with self._engine.connect() as connection:
@@ -364,6 +368,8 @@ class RowQuery:
                 )
                 result = await connection.execute(text(limited))
                 rows = result.fetchall()
+                truncated = len(rows) > self._max_result_rows
+                rows = rows[: self._max_result_rows]
                 keys = tuple(result.keys())
                 link_scope = await self._link_scope_map(connection, rows, keys, workspace_ids)
             except DBAPIError as exc:
@@ -371,7 +377,7 @@ class RowQuery:
             finally:
                 await connection.rollback()
 
-        return self._to_results(rows, keys, link_scope)
+        return self._to_results(rows, keys, link_scope, truncated=truncated)
 
     async def _link_scope_map(
         self,
@@ -434,6 +440,7 @@ class RowQuery:
         rows: Sequence[Any],
         keys: tuple[str, ...],
         link_scope: dict[UUID, UUID] | None = None,
+        truncated: bool = False,
     ) -> RowQueryResult:
         if all(column in keys for column in _REQUIRED_COLUMNS):
             duplicates = sorted(column for column in _REQUIRED_COLUMNS if keys.count(column) > 1)
@@ -472,6 +479,7 @@ class RowQuery:
             sources=sources,
             values=values,
             columns=[str(key) for key in keys],
+            truncated=truncated,
         )
         _require_one_document(outcome)
         return outcome
