@@ -761,3 +761,124 @@ async def test_e2e_document_version_linking_and_superseded_signals(
     assert signal.status == "superseded"
     assert signal.latest_document_id == v2_id
     assert signal.latest_filename == "data-retention-standard-2026.pdf"
+
+
+async def test_e2e_telegram_bot_login_chat_citations_and_logout(
+    e2e_telegram: E2EEnv,
+    require_real_embeddings: None,
+) -> None:
+    """Real TelegramPoller + TelegramBot + real embeddings + citation PNG/PDF + logout."""
+    del require_real_embeddings
+    tg = e2e_telegram.telegram_server
+    assert tg is not None
+
+    # Bootstrap admin, user, workspace, real PDF with real embeddings, and agent model.
+    admin_headers = await e2e_telegram.bootstrap_admin()
+    user = await e2e_telegram.create_user(admin_headers, username="tg_analyst")
+    ws = await e2e_telegram.create_workspace(
+        admin_headers, slug="tg-finance", name="TG Finance", owner_user_id=user["id"]
+    )
+    user_headers = await e2e_telegram.login_headers("tg_analyst", user["initial_password"])
+
+    pdf_bytes = make_pdf_bytes(
+        "Board Dividend Resolution",
+        [
+            "The board approved a special dividend of four dollars fifty cents per share "
+            "payable on December fifteenth to shareholders of record."
+        ],
+    )
+    up = await e2e_telegram.client.post(
+        f"/v1/workspaces/{ws['id']}/documents",
+        headers=user_headers,
+        files={"file": ("dividend-resolution.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert up.status_code == 202
+    await e2e_telegram.drain_worker()
+
+    model_cfg = await e2e_telegram.client.put(
+        "/v1/admin/agent-model",
+        headers=admin_headers,
+        json={
+            "provider": "custom",
+            "base_url": e2e_telegram.chat_server.base_url,
+            "api_key": "e2e-chat-secret-key-for-telegram-test",
+            "model": "e2e-chat-model",
+        },
+    )
+    assert model_cfg.status_code == 200 and model_cfg.json()["last_test_ok"] is True
+    api_key = await e2e_telegram.create_api_key(user_headers, name="telegram-bot")
+
+    # 1. Unauthenticated message is prompted to /login.
+    tg.push_message("What is the special dividend?")
+    unauth_reply = await tg.wait_for_call("sendMessage", count=1)
+    assert "/login" in unauth_reply["payload"]["text"]
+
+    # 2. /login <api-key> binds the Telegram account and deletes the message carrying the key.
+    login_msg_id = tg.push_message(f"/login {api_key}")
+    login_reply = await tg.wait_for_call("sendMessage", count=2)
+    assert "tg_analyst" in login_reply["payload"]["text"]
+    del_call = await tg.wait_for_call("deleteMessage", count=1)
+    assert del_call["payload"]["message_id"] == login_msg_id
+
+    # 3. Ask a question -> real TelegramPoller -> real search_context (real embeddings) ->
+    #    HTML reply + inline citation & download buttons.
+    def _tg_chat_turns(body: dict[str, Any], _idx: int) -> dict[str, Any]:
+        has_tool = any(m.get("role") == "tool" for m in body.get("messages", []))
+        if not has_tool:
+            return {
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "tg-call-1",
+                        "type": "function",
+                        "function": {
+                            "name": "search_context",
+                            "arguments": json.dumps({"query": "special dividend per share"}),
+                        },
+                    }
+                ],
+            }
+        return {
+            "content": "The board approved a special dividend of $4.50 per share [1].",
+            "tool_calls": [],
+        }
+
+    e2e_telegram.chat_server.set_handler(_tg_chat_turns)
+
+    tg.push_message("How much is the special dividend?")
+    answer_call = await tg.wait_for_call("sendMessage", count=3)
+    assert "$4.50" in answer_call["payload"]["text"]
+    assert len(tg.calls_for("sendChatAction")) >= 1
+
+    keyboard = answer_call["payload"]["reply_markup"]["inline_keyboard"]
+    buttons = [btn for row in keyboard for btn in row]
+    cite_btn = next(b for b in buttons if str(b["callback_data"]).startswith("cit:"))
+    doc_btn = next(b for b in buttons if str(b["callback_data"]).startswith("doc:"))
+
+    # 4. Tap the [1] citation button -> bot answers callback and uploads a real rendered PNG.
+    tg.push_callback_query(cite_btn["callback_data"], message_id=answer_call["message_id"])
+    photo_call = await tg.wait_for_call("sendPhoto", count=1)
+    assert len(tg.calls_for("answerCallbackQuery")) >= 1
+    _photo_name, photo_bytes = photo_call["files"]["photo"]
+    assert photo_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+
+    # 5. Tap the document download button twice: 1st uploads real PDF bytes, 2nd reuses file_id.
+    tg.push_callback_query(doc_btn["callback_data"], message_id=answer_call["message_id"])
+    first_doc = await tg.wait_for_call("sendDocument", count=1)
+    uploaded_name, uploaded_bytes = first_doc["files"]["document"]
+    assert uploaded_name == "dividend-resolution.pdf"
+    assert uploaded_bytes == pdf_bytes
+
+    tg.push_callback_query(doc_btn["callback_data"], message_id=answer_call["message_id"])
+    second_doc = await tg.wait_for_call("sendDocument", count=2)
+    assert second_doc["files"] == {}
+    assert str(second_doc["payload"]["document"]).startswith("tg-file-")
+
+    # 6. /logout disconnects the chat; next question asks to /login again.
+    tg.push_message("/logout")
+    logout_reply = await tg.wait_for_call("sendMessage", count=4)
+    assert "Logged out" in logout_reply["payload"]["text"]
+
+    tg.push_message("Still connected?")
+    after_logout = await tg.wait_for_call("sendMessage", count=5)
+    assert "/login" in after_logout["payload"]["text"]

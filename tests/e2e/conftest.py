@@ -21,7 +21,10 @@ import shutil
 import socket
 import threading
 from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from email.parser import BytesParser
+from email.policy import default as email_default_policy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -423,6 +426,241 @@ class LocalChatServer:
 
 
 # ---------------------------------------------------------------------------
+# Local Telegram Bot API HTTP server (drives real TelegramPoller + TelegramBot)
+# ---------------------------------------------------------------------------
+
+
+def _parse_multipart_form(
+    content_type: str, raw_body: bytes
+) -> tuple[dict[str, str], dict[str, tuple[str, bytes]]]:
+    """Parse a multipart/form-data request body into text fields and uploaded files."""
+    header = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode()
+    msg = BytesParser(policy=email_default_policy).parsebytes(header + raw_body)
+    fields: dict[str, str] = {}
+    files: dict[str, tuple[str, bytes]] = {}
+    for part in msg.iter_parts():
+        name = part.get_param("name", header="content-disposition")
+        if not isinstance(name, str):
+            continue
+        payload = part.get_payload(decode=True)
+        raw = payload if isinstance(payload, bytes) else b""
+        filename = part.get_filename()
+        if filename is not None:
+            files[name] = (filename, raw)
+        else:
+            fields[name] = raw.decode("utf-8", errors="replace")
+    return fields, files
+
+
+class LocalTelegramApiServer:
+    """Real localhost HTTP server emulating the Telegram Bot API endpoints.
+
+    Retriv's real ``TelegramPoller`` long-polls ``/bot<token>/getUpdates`` here,
+    and ``TelegramBot`` sends real ``sendMessage``, ``sendPhoto``, ``sendDocument``,
+    ``answerCallbackQuery``, ``sendChatAction``, and ``deleteMessage`` HTTP requests.
+    """
+
+    def __init__(self, token: str = "123456:e2e-telegram-test-token") -> None:
+        self.token = token
+        self._port = _free_port()
+        self._cond = threading.Condition()
+        self._closed = False
+        self._next_update_id = 1
+        self._next_message_id = 100
+        self._pending_updates: list[dict[str, Any]] = []
+        self.calls: list[dict[str, Any]] = []
+        parent = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                prefix = f"/bot{parent.token}/"
+                if not self.path.startswith(prefix):
+                    self._send_json(401, {"ok": False, "description": "Unauthorized"})
+                    return
+                method = self.path[len(prefix) :].split("?", 1)[0]
+                length = int(self.headers.get("Content-Length", "0"))
+                raw_body = self.rfile.read(length) if length > 0 else b""
+                content_type = self.headers.get("Content-Type", "")
+
+                if "multipart/form-data" in content_type:
+                    fields, files = _parse_multipart_form(content_type, raw_body)
+                    payload: dict[str, Any] = dict(fields)
+                else:
+                    payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                    files = {}
+
+                if method == "getUpdates":
+                    offset = int(payload.get("offset", 0))
+                    poll_timeout = min(float(payload.get("timeout", 1)), 5.0)
+                    updates = parent._pop_updates(offset, timeout=poll_timeout)
+                    self._send_json(200, {"ok": True, "result": updates})
+                    return
+
+                with parent._cond:
+                    msg_id = parent._next_message_id
+                    parent._next_message_id += 1
+                    record: dict[str, Any] = {
+                        "method": method,
+                        "payload": payload,
+                        "files": files,
+                        "message_id": msg_id,
+                    }
+                    parent.calls.append(record)
+                    parent._cond.notify_all()
+
+                if method == "sendDocument":
+                    file_id = (
+                        payload["document"]
+                        if isinstance(payload.get("document"), str)
+                        else f"tg-file-{msg_id}"
+                    )
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "result": {
+                                "message_id": msg_id,
+                                "document": {"file_id": file_id},
+                            },
+                        },
+                    )
+                elif method in ("sendMessage", "sendPhoto"):
+                    self._send_json(200, {"ok": True, "result": {"message_id": msg_id}})
+                else:
+                    self._send_json(200, {"ok": True, "result": True})
+
+            def _send_json(self, status: int, body: dict[str, Any]) -> None:
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                del format, args
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", self._port), _Handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self._port}"
+
+    def _pop_updates(self, offset: int, *, timeout: float) -> list[dict[str, Any]]:
+        with self._cond:
+            self._pending_updates = [
+                u for u in self._pending_updates if int(u["update_id"]) >= offset
+            ]
+            if not self._pending_updates and not self._closed:
+                self._cond.wait(timeout=timeout)
+            ready = [u for u in self._pending_updates if int(u["update_id"]) >= offset]
+            if ready:
+                max_id = max(int(u["update_id"]) for u in ready)
+                self._pending_updates = [
+                    u for u in self._pending_updates if int(u["update_id"]) > max_id
+                ]
+            return ready
+
+    def push_message(
+        self,
+        text: str,
+        *,
+        user_id: int = 555,
+        chat_id: int = 555,
+        username: str = "e2etguser",
+        chat_type: str = "private",
+    ) -> int:
+        with self._cond:
+            update_id = self._next_update_id
+            self._next_update_id += 1
+            msg_id = self._next_message_id
+            self._next_message_id += 1
+            self._pending_updates.append(
+                {
+                    "update_id": update_id,
+                    "message": {
+                        "message_id": msg_id,
+                        "from": {
+                            "id": user_id,
+                            "is_bot": False,
+                            "username": username,
+                        },
+                        "chat": {"id": chat_id, "type": chat_type},
+                        "text": text,
+                    },
+                }
+            )
+            self._cond.notify_all()
+            return msg_id
+
+    def push_callback_query(
+        self,
+        data: str,
+        *,
+        user_id: int = 555,
+        chat_id: int = 555,
+        message_id: int = 100,
+        username: str = "e2etguser",
+    ) -> str:
+        with self._cond:
+            update_id = self._next_update_id
+            self._next_update_id += 1
+            cb_id = f"cb-{update_id}"
+            self._pending_updates.append(
+                {
+                    "update_id": update_id,
+                    "callback_query": {
+                        "id": cb_id,
+                        "from": {
+                            "id": user_id,
+                            "is_bot": False,
+                            "username": username,
+                        },
+                        "message": {
+                            "message_id": message_id,
+                            "chat": {"id": chat_id, "type": "private"},
+                        },
+                        "data": data,
+                    },
+                }
+            )
+            self._cond.notify_all()
+            return cb_id
+
+    def calls_for(self, method: str) -> list[dict[str, Any]]:
+        with self._cond:
+            return [c for c in self.calls if c["method"] == method]
+
+    async def wait_for_call(
+        self,
+        method: str,
+        *,
+        count: int = 1,
+        max_wait_seconds: float = 15.0,
+    ) -> dict[str, Any]:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max_wait_seconds
+        while loop.time() < deadline:
+            matching = self.calls_for(method)
+            if len(matching) >= count:
+                return matching[count - 1]
+            await asyncio.sleep(0.05)
+        raise AssertionError(
+            f"Timed out waiting for Telegram {method} call #{count}; "
+            f"recorded calls: {[c['method'] for c in self.calls]}"
+        )
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+        self._server.shutdown()
+        self._server.server_close()
+
+
+# ---------------------------------------------------------------------------
 # E2E bundle & helpers
 # ---------------------------------------------------------------------------
 
@@ -436,6 +674,7 @@ class E2EEnv:
     chat_server: LocalChatServer
     settings: Settings
     session_factory: async_sessionmaker[AsyncSession]
+    telegram_server: LocalTelegramApiServer | None = None
     _mcp_sessions: dict[str, str] = field(default_factory=dict)
 
     async def drain_worker(self, *, max_jobs: int = 25) -> int:
@@ -685,7 +924,12 @@ async def _ensure_reader_role(engine: AsyncEngine, reader_url: str) -> None:
         await conn.execute(text(f'GRANT SELECT ON TABLE document_rows TO "{role}"'))
 
 
-def _build_e2e_settings(db_url: str, sql_reader_url: str) -> Settings:
+def _build_e2e_settings(
+    db_url: str,
+    sql_reader_url: str,
+    *,
+    telegram_server: LocalTelegramApiServer | None = None,
+) -> Settings:
     clamd_host = os.environ.get("RETRIV_CLAMD_HOST", "127.0.0.1")
     clamd_port = int(os.environ.get("RETRIV_CLAMD_PORT", "4410"))
     use_clamav = os.environ.get("E2E_ANTIVIRUS_ENABLED", "auto").lower()
@@ -706,7 +950,13 @@ def _build_e2e_settings(db_url: str, sql_reader_url: str) -> Settings:
         clamd_host=clamd_host,
         clamd_port=clamd_port,
         tracing_enabled=False,
-        telegram_bot_token=None,
+        telegram_bot_token=(
+            SecretStr(telegram_server.token) if telegram_server is not None else None
+        ),
+        telegram_api_base_url=(
+            telegram_server.base_url if telegram_server is not None else "https://api.telegram.org"
+        ),
+        telegram_poll_timeout_seconds=2,
         image_processing_enabled=False,
         s3_raw_bucket="e2e-raw",
         s3_artifact_bucket="e2e-artifacts",
@@ -728,38 +978,43 @@ def _build_e2e_settings(db_url: str, sql_reader_url: str) -> Settings:
 
 
 @pytest_asyncio.fixture
-async def require_real_embeddings(e2e: E2EEnv) -> None:
+async def require_real_embeddings() -> None:
     """Probe the real embedding endpoint and fail loudly with setup instructions if unreachable."""
+    db_url = _e2e_database_url()
+    settings = _build_e2e_settings(db_url, _derive_sql_reader_url(db_url))
     provider = OpenAICompatibleEmbeddingProvider(
-        base_url=e2e.settings.embedding_base_url,
-        api_key=e2e.settings.embedding_api_key.get_secret_value(),
-        model=e2e.settings.embedding_model,
-        dimensions=e2e.settings.embedding_dimensions,
+        base_url=settings.embedding_base_url,
+        api_key=settings.embedding_api_key.get_secret_value(),
+        model=settings.embedding_model,
+        dimensions=settings.embedding_dimensions,
         timeout_seconds=10,
     )
     try:
         vectors = await provider.embed(["retriv real embedding health probe"])
     except Exception as exc:
         pytest.fail(
-            f"Real embedding endpoint {e2e.settings.embedding_base_url} "
-            f"(model={e2e.settings.embedding_model}) is unreachable or failed: {exc}\n"
+            f"Real embedding endpoint {settings.embedding_base_url} "
+            f"(model={settings.embedding_model}) is unreachable or failed: {exc}\n"
             "Start your local embedding server (e.g. LM Studio on 127.0.0.1:1234) or set "
             "RETRIV_EMBEDDING_BASE_URL to your deployed embedding API, then re-run `make test-e2e`."
         )
     finally:
         await provider.aclose()
-    assert len(vectors) == 1 and len(vectors[0]) == e2e.settings.embedding_dimensions
+    assert len(vectors) == 1 and len(vectors[0]) == settings.embedding_dimensions
 
 
-@pytest_asyncio.fixture
-async def e2e(
+@asynccontextmanager
+async def _start_e2e_env(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    enable_telegram: bool = False,
 ) -> AsyncIterator[E2EEnv]:
     """Spin up a live FastAPI uvicorn server + real ProcessingWorker + scratch Postgres."""
     db_url = _e2e_database_url()
     sql_reader_url = _derive_sql_reader_url(db_url)
-    settings = _build_e2e_settings(db_url, sql_reader_url)
+    telegram_server = LocalTelegramApiServer() if enable_telegram else None
+    settings = _build_e2e_settings(db_url, sql_reader_url, telegram_server=telegram_server)
 
     engine = create_async_engine(db_url, pool_pre_ping=True)
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
@@ -806,7 +1061,6 @@ async def e2e(
 
     base_url = f"http://127.0.0.1:{api_port}"
     async with httpx.AsyncClient(base_url=base_url, timeout=30.0) as client:
-        # Wait for live TCP server to accept requests.
         for _ in range(100):
             if server_task.done():
                 exc = server_task.exception()
@@ -866,14 +1120,35 @@ async def e2e(
             chat_server=chat_server,
             settings=settings,
             session_factory=session_factory,
+            telegram_server=telegram_server,
         )
         try:
             yield env
         finally:
             await embedding_provider.aclose()
+            if telegram_server is not None:
+                telegram_server.close()
             server.should_exit = True
             await server_task
             chat_server.close()
             storage.close()
             await _truncate_all_tables(engine)
             await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def e2e(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> AsyncIterator[E2EEnv]:
+    async with _start_e2e_env(tmp_path, monkeypatch, enable_telegram=False) as env:
+        yield env
+
+
+@pytest_asyncio.fixture
+async def e2e_telegram(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> AsyncIterator[E2EEnv]:
+    async with _start_e2e_env(tmp_path, monkeypatch, enable_telegram=True) as env:
+        yield env
