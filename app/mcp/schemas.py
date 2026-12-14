@@ -1,0 +1,292 @@
+"""Pydantic output schemas for the MCP text and data tools.
+
+Every model here describes the JSON object an MCP tool publishes through
+``outputSchema`` and returns in ``structuredContent``. Ids and timestamps are
+plain strings on purpose: the schemas are consumed by Code Mode clients that
+generate their own types from ``model_json_schema()``, and string keeps those
+generated schemas crisp. The text tools in :mod:`app.mcp.server` keep their
+human-readable ``TextContent`` alongside the structured object.
+"""
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+__all__ = [
+    "ChunkItem",
+    "ChunkVersionSignal",
+    "DescribeDocumentOutput",
+    "DocumentImageItem",
+    "DocumentItem",
+    "DocumentLinkOutput",
+    "DocumentOutlineOutput",
+    "FindDocumentsOutput",
+    "ListImagesOutput",
+    "ListQueryableFilesOutput",
+    "ListWorkspacesOutput",
+    "OutlineHeadingItem",
+    "QueryRowsOutput",
+    "QueryableFileItem",
+    "QueryableTableInfo",
+    "ReadDocumentOutput",
+    "SearchChunksOutput",
+    "VersionSiblingItem",
+    "WorkspaceItem",
+]
+
+
+# --- Discovery & metadata ---------------------------------------------------
+
+
+class WorkspaceItem(BaseModel):
+    """One workspace the credential may read."""
+
+    workspace_id: str
+    slug: str
+    name: str
+    role: str
+    description: str | None = None
+    document_count: int
+
+
+class ListWorkspacesOutput(BaseModel):
+    """The workspaces this API key can read."""
+
+    workspaces: list[WorkspaceItem] = Field(default_factory=list)
+
+
+class DocumentItem(BaseModel):
+    """One document in a catalogue listing."""
+
+    document_id: str
+    workspace_id: str
+    filename: str
+    status: str
+    size_bytes: int
+    media_type: str | None = None
+    title: str | None = None
+    entities: list[str] = Field(default_factory=list)
+    doc_type: str | None = None
+    period: str | None = None
+    is_latest: bool | None = None
+    is_superseded: bool = False
+    latest_document_id: str | None = None
+    version_rank: int | None = None
+    version_count: int | None = None
+    version_relation: str | None = None
+    is_row_stored: bool = False
+    row_count: int = 0
+
+
+class FindDocumentsOutput(BaseModel):
+    """Documents matching a metadata pattern."""
+
+    pattern: str | None = None
+    total: int = 0
+    documents: list[DocumentItem] = Field(default_factory=list)
+
+
+class VersionSiblingItem(BaseModel):
+    """One member of a document's confirmed version group."""
+
+    document_id: str
+    filename: str
+    period_label: str | None = None
+    version_label: str | None = None
+    version_rank: int | None = None
+    is_latest: bool = False
+    is_current: bool = False
+
+
+class QueryableTableInfo(BaseModel):
+    """One sheet or table of a row-stored file."""
+
+    sheet: str
+    columns: list[str] = Field(default_factory=list)
+    row_count: int = 0
+
+
+class DescribeDocumentOutput(BaseModel):
+    """Extracted intelligence, confirmed versions, and extraction health."""
+
+    document_id: str
+    workspace_id: str
+    workspace_name: str
+    filename: str
+    media_type: str
+    size_bytes: int
+    uploaded_at: str | None = None
+    status: str
+    pipeline: str | None = None
+    last_error: str | None = None
+    title: str | None = None
+    doc_category: str | None = None
+    doc_subtype: str | None = None
+    primary_entities: list[str] = Field(default_factory=list)
+    counterparties: list[str] = Field(default_factory=list)
+    period_label: str | None = None
+    effective_date: str | None = None
+    document_number: str | None = None
+    version_label: str | None = None
+    summary: str | None = None
+    version_group_name: str | None = None
+    version_relation: str | None = None
+    version_is_latest: bool | None = None
+    version_siblings: list[VersionSiblingItem] = Field(default_factory=list)
+    row_stored: bool = False
+    queryable: bool = False
+    chunks: int = 0
+    embedded_chunks: int = 0
+    pages: int = 0
+    sections: int = 0
+    images: int = 0
+    described_images: int = 0
+    rows: int = 0
+    columns: list[str] = Field(default_factory=list)
+    tables: list[QueryableTableInfo] = Field(default_factory=list)
+
+
+class OutlineHeadingItem(BaseModel):
+    """One heading in a document outline."""
+
+    ordinal: int
+    title: str
+    section_path: list[str] = Field(default_factory=list)
+    page_numbers: list[int] = Field(default_factory=list)
+    chunks: int = 0
+
+
+class DocumentOutlineOutput(BaseModel):
+    """A document's headings in reading order, with where each starts."""
+
+    document_id: str
+    workspace_id: str | None = None
+    filename: str
+    total_chunks: int = 0
+    page_count: int = 0
+    section_count: int = 0
+    truncated: bool = False
+    headings: list[OutlineHeadingItem] = Field(default_factory=list)
+
+
+class QueryableFileItem(BaseModel):
+    """One row-stored file and its table/column names."""
+
+    document_id: str
+    workspace_id: str
+    filename: str
+    media_type: str | None = None
+    sheet: str = ""
+    row_count: int = 0
+    columns: list[str] = Field(default_factory=list)
+
+
+class ListQueryableFilesOutput(BaseModel):
+    """The row-stored files the key may query."""
+
+    files: list[QueryableFileItem] = Field(default_factory=list)
+    offset: int = 0
+    hidden: int = 0
+    queryable: bool = True
+
+
+class DocumentImageItem(BaseModel):
+    """One picture extracted from a document."""
+
+    image_id: str
+    ref: str
+    page_number: int
+    media_type: str
+    size_bytes: int
+    caption: str = ""
+    described: bool = False
+    description: str = ""
+
+
+class ListImagesOutput(BaseModel):
+    """The pictures extracted from one document."""
+
+    document_id: str
+    workspace_id: str
+    filename: str
+    images: list[DocumentImageItem] = Field(default_factory=list)
+
+
+class DocumentLinkOutput(BaseModel):
+    """Two ways to fetch a document's original file, plus its metadata."""
+
+    document_id: str
+    workspace_id: str
+    filename: str
+    media_type: str
+    size_bytes: int
+    link: str
+    url: str
+    expires_in_seconds: int
+
+
+# --- Retrieval & SQL --------------------------------------------------------
+
+
+class ChunkVersionSignal(BaseModel):
+    """Confirmed version context attached to a retrieved chunk."""
+
+    status: str
+    group_name: str | None = None
+    version_rank: int | None = None
+    version_count: int | None = None
+    latest_document_id: str | None = None
+    latest_filename: str | None = None
+
+
+class ChunkItem(BaseModel):
+    """One retrieved or read chunk."""
+
+    index: int = Field(
+        description=(
+            "1-based citation label rendered in content[0].text; use ordinal with read_document."
+        )
+    )
+    chunk_id: str
+    document_id: str
+    workspace_id: str
+    filename: str | None = None
+    ordinal: int
+    kind: Literal["text", "heading"] = "text"
+    score: float = 0.0
+    page_numbers: list[int] = Field(default_factory=list)
+    section_path: list[str] = Field(default_factory=list)
+    version_signal: ChunkVersionSignal | None = None
+    text: str
+
+
+class SearchChunksOutput(BaseModel):
+    """Passages returned by search_context or search_text."""
+
+    query: str
+    chunks: list[ChunkItem] = Field(default_factory=list)
+
+
+class ReadDocumentOutput(BaseModel):
+    """A contiguous window of a document's chunks."""
+
+    document_id: str
+    workspace_id: str | None = None
+    filename: str | None = None
+    total_chunks: int = 0
+    next_ordinal: int | None = None
+    chunks: list[ChunkItem] = Field(default_factory=list)
+
+
+class QueryRowsOutput(BaseModel):
+    """Rows returned by one statement over a row-stored file."""
+
+    columns: list[str] = Field(default_factory=list)
+    rows: list[dict[str, Any]] = Field(default_factory=list)
+    row_count: int = Field(
+        default=0,
+        description=(
+            "Number of rows returned in this payload; check truncated to see if more rows matched."
+        ),
+    )
+    truncated: bool = False

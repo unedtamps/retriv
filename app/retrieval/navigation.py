@@ -66,6 +66,7 @@ class DocumentOutline:
     total_chunks: int
     page_count: int
     truncated: bool
+    workspace_id: UUID | None = None
 
     @property
     def has_headings(self) -> bool:
@@ -107,20 +108,29 @@ class DocumentNavigator:
 
         try:
             async with self._sessions() as session:
-                document = await session.scalar(
-                    select(Document)
-                    .join(
-                        DocumentWorkspace,
-                        DocumentWorkspace.document_id == Document.id,
+                row = (
+                    await session.execute(
+                        select(
+                            Document,
+                            DocumentWorkspace.workspace_id,
+                            DocumentWorkspace.filename,
+                        )
+                        .join(
+                            DocumentWorkspace,
+                            DocumentWorkspace.document_id == Document.id,
+                        )
+                        .where(
+                            Document.id == document_id,
+                            DocumentWorkspace.workspace_id.in_(workspace_ids),
+                            DocumentWorkspace.deleted_at.is_(None),
+                        )
+                        .order_by(DocumentWorkspace.workspace_id.asc())
+                        .limit(1)
                     )
-                    .where(
-                        Document.id == document_id,
-                        DocumentWorkspace.workspace_id.in_(workspace_ids),
-                        DocumentWorkspace.deleted_at.is_(None),
-                    )
-                )
-                if document is None:
+                ).first()
+                if row is None:
                     raise DocumentNotFound("No readable document matches that id in this scope.")
+                document, workspace_id, filename = row
                 if document.deleted_at is not None:
                     raise DocumentNotFound(
                         "That document is being deleted and can no longer be read."
@@ -147,13 +157,20 @@ class DocumentNavigator:
                         self._window_query(run_id, start_ordinal, limit, workspace_ids)
                     )
                 ).all()
-                window = self._to_window(rows, total=int(total or 0))
+                window = self._to_window(
+                    rows,
+                    total=int(total or 0),
+                    workspace_id=workspace_id,
+                    filename=filename,
+                )
                 if window.sources:
                     enriched = await attach_version_signals(session, window.sources)
                     window = NavigationWindow(
                         sources=enriched,
                         total=window.total,
                         next_ordinal=window.next_ordinal,
+                        workspace_id=workspace_id,
+                        filename=filename,
                     )
         except (DocumentNotFound, DocumentNotNavigable):
             raise
@@ -180,7 +197,11 @@ class DocumentNavigator:
             async with self._sessions() as session:
                 row = (
                     await session.execute(
-                        select(Document, DocumentWorkspace.filename)
+                        select(
+                            Document,
+                            DocumentWorkspace.workspace_id,
+                            DocumentWorkspace.filename,
+                        )
                         .join(
                             DocumentWorkspace,
                             DocumentWorkspace.document_id == Document.id,
@@ -196,7 +217,7 @@ class DocumentNavigator:
                 ).first()
                 if row is None:
                     raise DocumentNotFound("No readable document matches that id in this scope.")
-                document, filename = row
+                document, workspace_id, filename = row
                 if document.deleted_at is not None:
                     raise DocumentNotFound(
                         "That document is being deleted and can no longer be read."
@@ -242,6 +263,7 @@ class DocumentNavigator:
             document_id=document_id,
             total=int(total or 0),
             limit=limit,
+            workspace_id=workspace_id,
         )
 
     def _to_outline(
@@ -252,6 +274,7 @@ class DocumentNavigator:
         document_id: UUID,
         total: int,
         limit: int,
+        workspace_id: UUID | None = None,
     ) -> DocumentOutline:
         order: list[str] = []
         first: dict[str, tuple[list[str], int, int | None]] = {}
@@ -293,6 +316,7 @@ class DocumentNavigator:
             total_chunks=total,
             page_count=page_count,
             truncated=len(keys) > limit or len(rows) < total,
+            workspace_id=workspace_id,
         )
 
     def _window_query(
@@ -363,7 +387,14 @@ class DocumentNavigator:
             .limit(limit)
         )
 
-    def _to_window(self, rows: Sequence[Any], *, total: int) -> NavigationWindow:
+    def _to_window(
+        self,
+        rows: Sequence[Any],
+        *,
+        total: int,
+        workspace_id: UUID | None = None,
+        filename: str | None = None,
+    ) -> NavigationWindow:
         budget = self._settings.navigation_token_budget
         sources: list[ContextSource] = []
         spent = 0
@@ -399,7 +430,13 @@ class DocumentNavigator:
             candidate = sources[-1].ordinal + 1
             if candidate < total:
                 next_ordinal = candidate
-        return NavigationWindow(sources=sources, total=total, next_ordinal=next_ordinal)
+        return NavigationWindow(
+            sources=sources,
+            total=total,
+            next_ordinal=next_ordinal,
+            workspace_id=workspace_id,
+            filename=filename,
+        )
 
     async def aclose(self) -> None:
         """Nothing to release.

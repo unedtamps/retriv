@@ -2,10 +2,12 @@ import tempfile
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
 from anyio import to_thread
+from pydantic import BaseModel
+from pydantic_core import to_jsonable_python
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -22,8 +24,8 @@ from app.db.models import (
 from app.documents.versions import load_document_version_detail
 from app.infrastructure.storage import ObjectNotFoundError, ObjectTooLargeError, StorageError
 from app.mcp.auth import McpPrincipal
+from app.mcp.documents import DocumentSummary, format_documents
 from app.mcp.documents import find_documents as search_documents
-from app.mcp.documents import format_documents
 from app.mcp.overview import (
     DocumentReport,
     WorkspaceSummary,
@@ -31,6 +33,27 @@ from app.mcp.overview import (
     format_workspaces,
 )
 from app.mcp.runtime import McpRuntime
+from app.mcp.schemas import (
+    ChunkItem,
+    ChunkVersionSignal,
+    DescribeDocumentOutput,
+    DocumentImageItem,
+    DocumentItem,
+    DocumentLinkOutput,
+    DocumentOutlineOutput,
+    FindDocumentsOutput,
+    ListImagesOutput,
+    ListQueryableFilesOutput,
+    ListWorkspacesOutput,
+    OutlineHeadingItem,
+    QueryableFileItem,
+    QueryableTableInfo,
+    QueryRowsOutput,
+    ReadDocumentOutput,
+    SearchChunksOutput,
+    VersionSiblingItem,
+    WorkspaceItem,
+)
 from app.processing.service import derived_document_status
 from app.retrieval.catalogue import format_catalogue, format_values, mentions_document_id
 from app.retrieval.format import (
@@ -47,6 +70,7 @@ from app.retrieval.sql import (
     ROW_STORED_MEDIA_TYPES,
     Catalogue,
     RowQueryError,
+    RowQueryResult,
     catalogue_entries,
 )
 from app.security.authorization import (
@@ -75,6 +99,19 @@ class ImagePayload:
     data: bytes
     media_type: str
     text: str
+
+
+@dataclass(frozen=True)
+class StructuredResult[T: BaseModel]:
+    """A tool's text for the model alongside its structured payload.
+
+    ``text`` is byte-for-byte what the text tool already returned; the
+    structured side is what the MCP server publishes as ``structuredContent``,
+    so the harness keeps reading only ``text``.
+    """
+
+    text: str
+    structured: T
 
 
 @dataclass(frozen=True)
@@ -107,6 +144,7 @@ class ToolOutcome:
     text: str
     sources: tuple[ServedSource, ...] = ()
     visuals: tuple[dict[str, Any], ...] = ()
+    structured: BaseModel | None = None
 
 
 def _served_sources(
@@ -124,6 +162,73 @@ def _served_sources(
             page_numbers=list(source.page_numbers),
         )
         for source in sources
+    )
+
+
+def _chunk_items(sources: list[ContextSource], indices: dict[UUID, int]) -> list[ChunkItem]:
+    """The structured counterpart of the sources a text tool just rendered.
+
+    ``text`` is the unescaped chunk body; :func:`format_context` escapes it
+    only inside the ``<untrusted_document_text>`` envelope of the text output.
+    """
+    items: list[ChunkItem] = []
+    for source in sources:
+        kind: Literal["text", "heading"] = "text"
+        if source.is_heading_only:
+            kind = "heading"
+        signal: ChunkVersionSignal | None = None
+        if source.version_status is not None:
+            signal = ChunkVersionSignal(
+                status=source.version_status,
+                group_name=source.version_group_name,
+                version_rank=source.version_rank,
+                version_count=source.version_count,
+                latest_document_id=(
+                    str(source.latest_document_id)
+                    if source.latest_document_id is not None
+                    else None
+                ),
+                latest_filename=source.latest_filename,
+            )
+        items.append(
+            ChunkItem(
+                index=indices[source.chunk_id],
+                chunk_id=str(source.chunk_id),
+                document_id=str(source.document_id),
+                workspace_id=str(source.workspace_id),
+                filename=source.filename,
+                ordinal=source.ordinal,
+                kind=kind,
+                score=float(source.score),
+                page_numbers=list(source.page_numbers),
+                section_path=list(source.section_path),
+                version_signal=signal,
+                text=source.text,
+            )
+        )
+    return items
+
+
+def _row_query_output(outcome: RowQueryResult) -> QueryRowsOutput:
+    """The JSON-safe rows a query returned, whether cited or computed."""
+    columns: list[str] = []
+    rows: list[dict[str, Any]] = []
+    if outcome.sources:
+        for result in outcome.sources:
+            for column in result.columns or list(result.data.keys()):
+                if column not in columns:
+                    columns.append(column)
+        rows = [to_jsonable_python(dict(result.data), fallback=str) for result in outcome.sources]
+    elif outcome.values:
+        columns = list(outcome.columns) or list(outcome.values[0].keys())
+        rows = [to_jsonable_python(dict(value), fallback=str) for value in outcome.values]
+    else:
+        columns = list(outcome.columns)
+    return QueryRowsOutput(
+        columns=columns,
+        rows=rows,
+        row_count=len(rows),
+        truncated=outcome.truncated,
     )
 
 
@@ -183,6 +288,7 @@ async def _scoped_document(
                 DocumentWorkspace.workspace_id.in_(workspace_ids),
                 WorkspaceMembership.user_id == user.id,
             )
+            .order_by(DocumentWorkspace.workspace_id.asc())
         )
     ).all()
     if not rows:
@@ -232,7 +338,10 @@ class AgentToolKit:
     ) -> ToolOutcome:
         scope = self._scope(workspace_id)
         if not scope:
-            return ToolOutcome(text="No searchable workspace is in scope for this API key.")
+            return ToolOutcome(
+                text="No searchable workspace is in scope for this API key.",
+                structured=SearchChunksOutput(query=query, chunks=[]),
+            )
         sources = await self._runtime.retriever.retrieve(
             query,
             scope,
@@ -243,7 +352,10 @@ class AgentToolKit:
             include_superseded=include_superseded,
         )
         if not sources:
-            return ToolOutcome(text="No relevant sources were found.")
+            return ToolOutcome(
+                text="No relevant sources were found.",
+                structured=SearchChunksOutput(query=query, chunks=[]),
+            )
         body, indices = _format_served_context(
             sources, start_index=start_index, citations=citations
         )
@@ -251,7 +363,11 @@ class AgentToolKit:
         for extra_hint in (navigation_hint(sources, indices), version_hint(sources, indices)):
             if extra_hint:
                 parts.append(extra_hint)
-        return ToolOutcome(text="\n\n".join(parts), sources=_served_sources(sources, indices))
+        return ToolOutcome(
+            text="\n\n".join(parts),
+            sources=_served_sources(sources, indices),
+            structured=SearchChunksOutput(query=query, chunks=_chunk_items(sources, indices)),
+        )
 
     async def search_text(
         self,
@@ -266,7 +382,10 @@ class AgentToolKit:
     ) -> ToolOutcome:
         scope = self._scope(workspace_id)
         if not scope:
-            return ToolOutcome(text="No searchable workspace is in scope for this API key.")
+            return ToolOutcome(
+                text="No searchable workspace is in scope for this API key.",
+                structured=SearchChunksOutput(query=query, chunks=[]),
+            )
         sources = await self._runtime.retriever.search_text(
             query,
             scope,
@@ -280,7 +399,8 @@ class AgentToolKit:
                     f"No chunk contains the literal text {query!r} or enough "
                     "of its terms. This search is lexical; use search_context "
                     "for a paraphrase."
-                )
+                ),
+                structured=SearchChunksOutput(query=query, chunks=[]),
             )
         body, indices = _format_served_context(
             sources, start_index=start_index, citations=citations
@@ -292,6 +412,7 @@ class AgentToolKit:
         return ToolOutcome(
             text="\n\n".join(parts),
             sources=_served_sources(sources, indices),
+            structured=SearchChunksOutput(query=query, chunks=_chunk_items(sources, indices)),
         )
 
     async def read_document(
@@ -311,8 +432,25 @@ class AgentToolKit:
             start_ordinal=start_ordinal,
             limit=limit,
         )
+        window_workspace = window.workspace_id
+        if window_workspace is None and window.sources:
+            window_workspace = window.sources[0].workspace_id
+        window_filename = window.filename
+        if window_filename is None and window.sources:
+            window_filename = window.sources[0].filename
+        structured_workspace = str(window_workspace) if window_workspace is not None else None
         if not window.sources:
-            return ToolOutcome(text=navigation_footer(window))
+            return ToolOutcome(
+                text=navigation_footer(window),
+                structured=ReadDocumentOutput(
+                    document_id=str(document_id),
+                    workspace_id=structured_workspace,
+                    filename=window_filename,
+                    total_chunks=window.total,
+                    next_ordinal=window.next_ordinal,
+                    chunks=[],
+                ),
+            )
         body, indices = _format_served_context(
             window.sources, start_index=start_index, citations=citations
         )
@@ -324,11 +462,29 @@ class AgentToolKit:
         return ToolOutcome(
             text="\n\n".join(parts),
             sources=_served_sources(window.sources, indices),
+            structured=ReadDocumentOutput(
+                document_id=str(document_id),
+                workspace_id=structured_workspace,
+                filename=window_filename,
+                total_chunks=window.total,
+                next_ordinal=window.next_ordinal,
+                chunks=_chunk_items(window.sources, indices),
+            ),
         )
 
     async def get_document_outline(
         self, *, document_id: UUID, workspace_id: UUID | None = None, limit: int = 200
     ) -> str:
+        result = await self.get_document_outline_structured(
+            document_id=document_id,
+            workspace_id=workspace_id,
+            limit=limit,
+        )
+        return result.text
+
+    async def get_document_outline_structured(
+        self, *, document_id: UUID, workspace_id: UUID | None = None, limit: int = 200
+    ) -> StructuredResult[DocumentOutlineOutput]:
         scope = self._scope(workspace_id)
         try:
             outline = await self._runtime.navigator.outline(
@@ -338,7 +494,34 @@ class AgentToolKit:
             )
         except (DocumentNotFound, DocumentNotNavigable) as exc:
             raise ToolRejection(str(exc)) from exc
-        return format_outline(outline)
+        if outline.workspace_id is not None:
+            outline_workspace: str | None = str(outline.workspace_id)
+        elif workspace_id is not None:
+            outline_workspace = str(workspace_id)
+        else:
+            outline_workspace = None
+        return StructuredResult(
+            text=format_outline(outline),
+            structured=DocumentOutlineOutput(
+                document_id=str(document_id),
+                workspace_id=outline_workspace,
+                filename=outline.filename,
+                total_chunks=outline.total_chunks,
+                page_count=outline.page_count,
+                section_count=outline.section_count,
+                truncated=outline.truncated,
+                headings=[
+                    OutlineHeadingItem(
+                        ordinal=section.ordinal,
+                        title=section.section_path[-1] if section.section_path else "",
+                        section_path=list(section.section_path),
+                        page_numbers=[section.page] if section.page is not None else [],
+                        chunks=section.chunks,
+                    )
+                    for section in outline.sections
+                ],
+            ),
+        )
 
     async def list_queryable_files(
         self,
@@ -348,13 +531,34 @@ class AgentToolKit:
         limit: int = 100,
         pattern: str | None = None,
     ) -> str:
+        result = await self.list_queryable_files_structured(
+            workspace_id=workspace_id, offset=offset, limit=limit, pattern=pattern
+        )
+        return result.text
+
+    async def list_queryable_files_structured(
+        self,
+        *,
+        workspace_id: UUID | None = None,
+        offset: int = 0,
+        limit: int = 100,
+        pattern: str | None = None,
+    ) -> StructuredResult[ListQueryableFilesOutput]:
         runtime = self._runtime
         scope = tuple(self._scope(workspace_id))
         if not scope:
-            return format_catalogue(
-                Catalogue(entries=[], hidden=0),
-                header="Queryable files:",
-                queryable=runtime.row_query is not None,
+            return StructuredResult(
+                text=format_catalogue(
+                    Catalogue(entries=[], hidden=0),
+                    header="Queryable files:",
+                    queryable=runtime.row_query is not None,
+                ),
+                structured=ListQueryableFilesOutput(
+                    files=[],
+                    offset=offset,
+                    hidden=0,
+                    queryable=runtime.row_query is not None,
+                ),
             )
         catalogue = await self._catalogue_for(scope, offset=offset, limit=limit, pattern=pattern)
         body = format_catalogue(
@@ -362,7 +566,26 @@ class AgentToolKit:
         )
         if offset:
             body = f"{body}\n(showing from offset {offset})"
-        return body
+        return StructuredResult(
+            text=body,
+            structured=ListQueryableFilesOutput(
+                files=[
+                    QueryableFileItem(
+                        document_id=str(entry.document_id),
+                        workspace_id=str(entry.workspace_id),
+                        filename=entry.filename,
+                        media_type=entry.media_type or None,
+                        sheet=entry.sheet,
+                        row_count=entry.row_count,
+                        columns=list(entry.columns),
+                    )
+                    for entry in catalogue.entries
+                ],
+                offset=offset,
+                hidden=catalogue.hidden,
+                queryable=runtime.row_query is not None,
+            ),
+        )
 
     async def find_documents(
         self,
@@ -371,19 +594,74 @@ class AgentToolKit:
         workspace_id: UUID | None = None,
         limit: int = 20,
     ) -> str:
+        result = await self.find_documents_structured(
+            pattern=pattern, workspace_id=workspace_id, limit=limit
+        )
+        return result.text
+
+    async def find_documents_structured(
+        self,
+        *,
+        pattern: str | None = None,
+        workspace_id: UUID | None = None,
+        limit: int = 20,
+    ) -> StructuredResult[FindDocumentsOutput]:
         scope = self._scope(workspace_id)
         if not scope:
-            return "No searchable workspace is in scope for this API key."
+            return StructuredResult(
+                text="No searchable workspace is in scope for this API key.",
+                structured=FindDocumentsOutput(pattern=pattern, total=0, documents=[]),
+            )
         async with self._runtime.session_factory() as session:
             summaries, total = await search_documents(session, scope, pattern=pattern, limit=limit)
-        return format_documents(
-            summaries,
-            total=total,
-            pattern=pattern,
-            queryable=self.row_queries,
+        return StructuredResult(
+            text=format_documents(
+                summaries,
+                total=total,
+                pattern=pattern,
+                queryable=self.row_queries,
+            ),
+            structured=FindDocumentsOutput(
+                pattern=pattern,
+                total=total,
+                documents=[self._document_item(summary) for summary in summaries],
+            ),
+        )
+
+    @staticmethod
+    def _document_item(summary: DocumentSummary) -> DocumentItem:
+        doc_type = summary.doc_subtype or (
+            summary.doc_category.replace("_", " ")
+            if summary.doc_category and summary.doc_category != "other"
+            else None
+        )
+        signal = summary.version_signal
+        return DocumentItem(
+            document_id=str(summary.document_id),
+            workspace_id=str(summary.workspace_id),
+            filename=summary.filename,
+            status=summary.status,
+            size_bytes=summary.size_bytes,
+            media_type=summary.media_type,
+            title=summary.title,
+            entities=list(summary.primary_entities),
+            doc_type=doc_type,
+            period=summary.period_label,
+            is_latest=signal.is_latest if signal is not None else None,
+            is_superseded=signal.is_superseded if signal is not None else False,
+            latest_document_id=(str(signal.latest_document_id) if signal is not None else None),
+            version_rank=signal.version_rank if signal is not None else None,
+            version_count=signal.version_count if signal is not None else None,
+            version_relation=signal.relation_kind if signal is not None else None,
+            is_row_stored=summary.is_row_stored,
+            row_count=summary.row_count,
         )
 
     async def list_workspaces(self) -> str:
+        result = await self.list_workspaces_structured()
+        return result.text
+
+    async def list_workspaces_structured(self) -> StructuredResult[ListWorkspacesOutput]:
         """The workspaces this credential may read, with their sizes.
 
         The document tools return a workspace_id but never a name, so without
@@ -393,7 +671,10 @@ class AgentToolKit:
         """
         scope = tuple(self._principal.workspace_ids)
         if not scope:
-            return "No workspaces are in scope for this API key."
+            return StructuredResult(
+                text="No workspaces are in scope for this API key.",
+                structured=ListWorkspacesOutput(workspaces=[]),
+            )
         async with self._runtime.session_factory() as session:
             rows = (
                 await session.execute(
@@ -423,23 +704,45 @@ class AgentToolKit:
                 )
             ).all():
                 counts[workspace_id] = int(total)
-        return format_workspaces(
-            [
-                WorkspaceSummary(
-                    workspace_id=workspace.id,
-                    slug=workspace.slug,
-                    name=workspace.name,
-                    role=role,
-                    description=workspace.description,
-                    documents=int(counts.get(workspace.id, 0)),
-                )
-                for workspace, role in rows
-            ]
+        summaries = [
+            WorkspaceSummary(
+                workspace_id=workspace.id,
+                slug=workspace.slug,
+                name=workspace.name,
+                role=role,
+                description=workspace.description,
+                documents=int(counts.get(workspace.id, 0)),
+            )
+            for workspace, role in rows
+        ]
+        return StructuredResult(
+            text=format_workspaces(summaries),
+            structured=ListWorkspacesOutput(
+                workspaces=[
+                    WorkspaceItem(
+                        workspace_id=str(summary.workspace_id),
+                        slug=summary.slug,
+                        name=summary.name,
+                        role=summary.role,
+                        description=summary.description,
+                        document_count=summary.documents,
+                    )
+                    for summary in summaries
+                ]
+            ),
         )
 
     async def describe_document(
         self, *, document_id: UUID, workspace_id: UUID | None = None
     ) -> str:
+        result = await self.describe_document_structured(
+            document_id=document_id, workspace_id=workspace_id
+        )
+        return result.text
+
+    async def describe_document_structured(
+        self, *, document_id: UUID, workspace_id: UUID | None = None
+    ) -> StructuredResult[DescribeDocumentOutput]:
         """What the pipeline extracted, so absence is not mistaken for silence.
 
         ``find_documents`` reports whether a document is ready; this reports
@@ -536,6 +839,7 @@ class AgentToolKit:
 
         version_is_latest: bool | None = None
         version_siblings: list[str] = []
+        version_sibling_items: list[VersionSiblingItem] = []
         if version_group is not None:
             for member in version_group.members:
                 if member.document_id == document.id:
@@ -551,47 +855,101 @@ class AgentToolKit:
                     tags.append("this document")
                 tag_str = f" ({', '.join(tags)})" if tags else ""
                 version_siblings.append(f"[{member.document_id}] {member.filename}{tag_str}")
+                version_sibling_items.append(
+                    VersionSiblingItem(
+                        document_id=str(member.document_id),
+                        filename=member.filename,
+                        period_label=member.period_label,
+                        version_label=member.version_label,
+                        version_rank=member.version_rank,
+                        is_latest=member.is_latest,
+                        is_current=member.document_id == document.id,
+                    )
+                )
 
-        return format_document_report(
-            DocumentReport(
-                filename=link.filename,
-                document_id=document.id,
-                workspace_name=workspace.name if workspace is not None else "",
-                workspace_id=link.workspace_id,
-                media_type=document.detected_media_type,
-                size_bytes=document.size_bytes,
-                uploaded_at=document.created_at,
-                status=derived_document_status(document, run),
-                pipeline=(f"{run.job_kind} {run.pipeline_version}" if run is not None else None),
-                chunks=chunks,
-                embedded_chunks=run.embedded_chunk_count if run is not None else 0,
-                pages=pages,
-                sections=sections,
-                images=images,
-                described_images=described,
-                rows=run.row_count if run is not None else 0,
-                columns=columns,
-                last_error=run.last_error if run is not None else None,
-                queryable=self.row_queries,
-                row_stored=row_stored,
-                tables=tables,
-                title=profile.title if profile is not None else None,
-                doc_category=profile.doc_category if profile is not None else None,
-                doc_subtype=profile.doc_subtype if profile is not None else None,
-                primary_entities=primary_entities,
-                counterparties=counterparties,
-                period_label=profile.period_label if profile is not None else None,
-                effective_date=profile.effective_date if profile is not None else None,
-                document_number=profile.document_number if profile is not None else None,
-                version_label=profile.version_label if profile is not None else None,
-                summary=profile.summary if profile is not None else None,
-                version_group_name=version_group.name if version_group is not None else None,
-                version_relation=(
-                    version_group.relation_kind if version_group is not None else None
+        report = DocumentReport(
+            filename=link.filename,
+            document_id=document.id,
+            workspace_name=workspace.name if workspace is not None else "",
+            workspace_id=link.workspace_id,
+            media_type=document.detected_media_type,
+            size_bytes=document.size_bytes,
+            uploaded_at=document.created_at,
+            status=derived_document_status(document, run),
+            pipeline=(f"{run.job_kind} {run.pipeline_version}" if run is not None else None),
+            chunks=chunks,
+            embedded_chunks=run.embedded_chunk_count if run is not None else 0,
+            pages=pages,
+            sections=sections,
+            images=images,
+            described_images=described,
+            rows=run.row_count if run is not None else 0,
+            columns=columns,
+            last_error=run.last_error if run is not None else None,
+            queryable=self.row_queries,
+            row_stored=row_stored,
+            tables=tables,
+            title=profile.title if profile is not None else None,
+            doc_category=profile.doc_category if profile is not None else None,
+            doc_subtype=profile.doc_subtype if profile is not None else None,
+            primary_entities=primary_entities,
+            counterparties=counterparties,
+            period_label=profile.period_label if profile is not None else None,
+            effective_date=profile.effective_date if profile is not None else None,
+            document_number=profile.document_number if profile is not None else None,
+            version_label=profile.version_label if profile is not None else None,
+            summary=profile.summary if profile is not None else None,
+            version_group_name=version_group.name if version_group is not None else None,
+            version_relation=(version_group.relation_kind if version_group is not None else None),
+            version_is_latest=version_is_latest,
+            version_siblings=version_siblings,
+        )
+        return StructuredResult(
+            text=format_document_report(report),
+            structured=DescribeDocumentOutput(
+                document_id=str(report.document_id),
+                workspace_id=str(report.workspace_id),
+                workspace_name=report.workspace_name,
+                filename=report.filename,
+                media_type=report.media_type,
+                size_bytes=report.size_bytes,
+                uploaded_at=(
+                    report.uploaded_at.isoformat() if report.uploaded_at is not None else None
                 ),
-                version_is_latest=version_is_latest,
-                version_siblings=version_siblings,
-            )
+                status=report.status,
+                pipeline=report.pipeline,
+                last_error=report.last_error,
+                title=report.title,
+                doc_category=report.doc_category,
+                doc_subtype=report.doc_subtype,
+                primary_entities=list(report.primary_entities),
+                counterparties=list(report.counterparties),
+                period_label=report.period_label,
+                effective_date=report.effective_date,
+                document_number=report.document_number,
+                version_label=report.version_label,
+                summary=report.summary,
+                version_group_name=report.version_group_name,
+                version_relation=report.version_relation,
+                version_is_latest=report.version_is_latest,
+                version_siblings=version_sibling_items,
+                row_stored=report.row_stored,
+                queryable=report.queryable,
+                chunks=report.chunks,
+                embedded_chunks=report.embedded_chunks,
+                pages=report.pages,
+                sections=report.sections,
+                images=report.images,
+                described_images=report.described_images,
+                rows=report.rows,
+                columns=list(report.columns),
+                tables=[
+                    QueryableTableInfo(
+                        sheet=name, columns=list(table_columns), row_count=table_rows
+                    )
+                    for name, table_columns, table_rows in report.tables
+                ],
+            ),
         )
 
     async def query_rows(
@@ -607,7 +965,10 @@ class AgentToolKit:
             raise ToolRejection("Row queries are not enabled on this deployment.")
         scope = tuple(self._principal.workspace_ids)
         if not scope:
-            return ToolOutcome(text=format_catalogue(Catalogue(entries=[], hidden=0)))
+            return ToolOutcome(
+                text=format_catalogue(Catalogue(entries=[], hidden=0)),
+                structured=QueryRowsOutput(columns=[], rows=[], row_count=0, truncated=False),
+            )
         if not mentions_document_id(sql):
             prefix = await self._rejection_prefix(scope)
             raise ToolRejection(
@@ -637,6 +998,7 @@ class AgentToolKit:
             return ToolOutcome(
                 text=f"{body}{computed}",
                 sources=_served_sources(sources, indices),
+                structured=_row_query_output(outcome),
             )
         if computed:
             return ToolOutcome(
@@ -645,19 +1007,29 @@ class AgentToolKit:
                     "These values are computed from the rows, so there is no "
                     "single row to cite. Give the number and name the file it "
                     "came from.\n"
-                )
+                ),
+                structured=_row_query_output(outcome),
             )
         return ToolOutcome(
             text=(
                 "No rows matched. Check the document_id and column names "
                 "against the catalogue from list_queryable_files; a "
                 "misspelled column returns nothing."
-            )
+            ),
+            structured=_row_query_output(outcome),
         )
 
     async def get_document_link(
         self, *, document_id: UUID, workspace_id: UUID | None = None
     ) -> str:
+        result = await self.get_document_link_structured(
+            document_id=document_id, workspace_id=workspace_id
+        )
+        return result.text
+
+    async def get_document_link_structured(
+        self, *, document_id: UUID, workspace_id: UUID | None = None
+    ) -> StructuredResult[DocumentLinkOutput]:
         runtime = self._runtime
         async with runtime.session_factory() as session:
             document, document_link = await _scoped_document(
@@ -686,20 +1058,42 @@ class AgentToolKit:
                 f"/v1/workspaces/{owning_workspace}/documents/{document_id}/download"
             ) from exc
 
-        return "\n".join(
+        url = f"/v1/workspaces/{owning_workspace}/documents/{document_id}/download"
+        text = "\n".join(
             (
                 f"link={link}",
                 f"link_expires_in_seconds={ttl}",
-                f"url=/v1/workspaces/{owning_workspace}/documents/{document_id}/download",
+                f"url={url}",
                 f"filename={document_link.filename}",
                 f"media_type={document.detected_media_type}",
                 f"size_bytes={document.size_bytes}",
             )
         )
+        return StructuredResult(
+            text=text,
+            structured=DocumentLinkOutput(
+                document_id=str(document_id),
+                workspace_id=str(owning_workspace),
+                filename=document_link.filename,
+                media_type=document.detected_media_type,
+                size_bytes=document.size_bytes,
+                link=link,
+                url=url,
+                expires_in_seconds=ttl,
+            ),
+        )
 
     async def list_images(self, *, document_id: UUID, workspace_id: UUID | None = None) -> str:
+        result = await self.list_images_structured(
+            document_id=document_id, workspace_id=workspace_id
+        )
+        return result.text
+
+    async def list_images_structured(
+        self, *, document_id: UUID, workspace_id: UUID | None = None
+    ) -> StructuredResult[ListImagesOutput]:
         async with self._runtime.session_factory() as session:
-            document, _link = await _scoped_document(
+            document, link = await _scoped_document(
                 session,
                 user=self._principal.user,
                 workspace_ids=self._scope(workspace_id),
@@ -717,8 +1111,29 @@ class AgentToolKit:
                 .scalars()
                 .all()
             )
+        structured_images = [
+            DocumentImageItem(
+                image_id=str(image.id),
+                ref=image.ref,
+                page_number=image.page_number,
+                media_type=image.media_type,
+                size_bytes=image.size_bytes,
+                caption=image.caption,
+                described=image.described,
+                description=image.description,
+            )
+            for image in images
+        ]
         if not images:
-            return "This document has no extracted pictures."
+            return StructuredResult(
+                text="This document has no extracted pictures.",
+                structured=ListImagesOutput(
+                    document_id=str(document.id),
+                    workspace_id=str(link.workspace_id),
+                    filename=link.filename,
+                    images=[],
+                ),
+            )
         lines = [f"{len(images)} picture(s):"]
         for image in images:
             state = "described" if image.described else "undescribed"
@@ -729,7 +1144,15 @@ class AgentToolKit:
             if image.caption:
                 line += f" caption={image.caption}"
             lines.append(line)
-        return "\n".join(lines)
+        return StructuredResult(
+            text="\n".join(lines),
+            structured=ListImagesOutput(
+                document_id=str(document.id),
+                workspace_id=str(link.workspace_id),
+                filename=link.filename,
+                images=structured_images,
+            ),
+        )
 
     async def get_image(
         self, *, document_id: UUID, workspace_id: UUID | None = None, ref: str

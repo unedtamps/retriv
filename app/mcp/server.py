@@ -7,16 +7,28 @@ from uuid import UUID
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import ImageContent, TextContent
-from pydantic import Field
+from mcp.types import CallToolResult, ImageContent, TextContent
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
 
-from app.agents.toolkit import AgentToolKit, ToolRejection
+from app.agents.toolkit import AgentToolKit, ToolOutcome, ToolRejection
 from app.core.config import Settings
 from app.core.errors import AppError
 from app.mcp.auth import McpPrincipal, principal_from_headers
 from app.mcp.runtime import McpNotReadyError, McpRuntime, McpRuntimeBox
+from app.mcp.schemas import (
+    DescribeDocumentOutput,
+    DocumentLinkOutput,
+    DocumentOutlineOutput,
+    FindDocumentsOutput,
+    ListImagesOutput,
+    ListQueryableFilesOutput,
+    ListWorkspacesOutput,
+    QueryRowsOutput,
+    ReadDocumentOutput,
+    SearchChunksOutput,
+)
 from app.retrieval.context import RetrievalUnavailable
 from app.retrieval.navigation import DocumentNotFound, DocumentNotNavigable
 from app.visuals import VisualKind
@@ -125,6 +137,21 @@ async def _kit(runtime: McpRuntime, headers: Mapping[str, str] | None) -> AgentT
     return AgentToolKit(runtime, await _principal(runtime.session_factory, headers))
 
 
+def _structured_result(text: str, payload: BaseModel) -> CallToolResult:
+    """The text block a tool already returned, plus its structured payload."""
+    return CallToolResult(
+        content=[TextContent(type="text", text=text)],
+        structured_content=payload.model_dump(mode="json"),
+    )
+
+
+def _outcome_result(outcome: ToolOutcome) -> CallToolResult:
+    structured = outcome.structured
+    if structured is None:
+        raise RuntimeError("Structured MCP tool returned an outcome without structured data.")
+    return _structured_result(outcome.text, structured)
+
+
 def build_mcp_server(settings: Settings, box: McpRuntimeBox) -> tuple[MCPServer, Starlette]:
     mcp = MCPServer(
         name="retriv",
@@ -134,7 +161,7 @@ def build_mcp_server(settings: Settings, box: McpRuntimeBox) -> tuple[MCPServer,
         enable_dns_rebinding_protection=False,
     )
 
-    @mcp.tool()
+    @mcp.tool(structured_output=True)
     @_guarded
     async def search_context(
         ctx: Context,
@@ -158,7 +185,7 @@ def build_mcp_server(settings: Settings, box: McpRuntimeBox) -> tuple[MCPServer,
                 "confirmed version. Defaults to false unless document_id is set."
             ),
         ] = False,
-    ) -> str:
+    ) -> Annotated[CallToolResult, SearchChunksOutput]:
         """Search the documents for passages relevant to a query.
 
         Returns labelled sources, each wrapped in untrusted-document tags
@@ -176,7 +203,7 @@ def build_mcp_server(settings: Settings, box: McpRuntimeBox) -> tuple[MCPServer,
         Superseded versions are excluded by default unless `include_superseded`
         is true or `document_id` is explicitly provided.
         """
-        return (
+        return _outcome_result(
             await (await _kit(box.runtime, ctx.headers)).search_context(
                 query=query,
                 limit=limit,
@@ -185,9 +212,9 @@ def build_mcp_server(settings: Settings, box: McpRuntimeBox) -> tuple[MCPServer,
                 min_score=min_score,
                 include_superseded=include_superseded,
             )
-        ).text
+        )
 
-    @mcp.tool()
+    @mcp.tool(structured_output=True)
     @_guarded
     async def search_text(
         ctx: Context,
@@ -202,7 +229,7 @@ def build_mcp_server(settings: Settings, box: McpRuntimeBox) -> tuple[MCPServer,
                 "confirmed version. Defaults to false unless document_id is set."
             ),
         ] = False,
-    ) -> str:
+    ) -> Annotated[CallToolResult, SearchChunksOutput]:
         """Find chunks containing the query's terms, exact phrase first.
 
         search_context answers "what is this about" and is the right tool for a
@@ -218,7 +245,7 @@ def build_mcp_server(settings: Settings, box: McpRuntimeBox) -> tuple[MCPServer,
         every document in scope. Superseded versions are excluded by default
         unless `include_superseded` is true or `document_id` is provided.
         """
-        return (
+        return _outcome_result(
             await (await _kit(box.runtime, ctx.headers)).search_text(
                 query=query,
                 limit=limit,
@@ -226,9 +253,9 @@ def build_mcp_server(settings: Settings, box: McpRuntimeBox) -> tuple[MCPServer,
                 document_id=document_id,
                 include_superseded=include_superseded,
             )
-        ).text
+        )
 
-    @mcp.tool()
+    @mcp.tool(structured_output=True)
     @_guarded
     async def read_document(
         ctx: Context,
@@ -236,7 +263,7 @@ def build_mcp_server(settings: Settings, box: McpRuntimeBox) -> tuple[MCPServer,
         start_ordinal: Annotated[int, Field(ge=0)] = 0,
         workspace_id: UUID | None = None,
         limit: Annotated[int, Field(ge=1, le=50)] = 20,
-    ) -> str:
+    ) -> Annotated[CallToolResult, ReadDocumentOutput]:
         """Read a document in order, from a point onward.
 
         search_context finds passages by meaning and cannot answer "what comes
@@ -256,23 +283,23 @@ def build_mcp_server(settings: Settings, box: McpRuntimeBox) -> tuple[MCPServer,
         Omit `workspace_id` to read the document from whichever workspace in
         scope holds it.
         """
-        return (
+        return _outcome_result(
             await (await _kit(box.runtime, ctx.headers)).read_document(
                 document_id=document_id,
                 workspace_id=workspace_id,
                 start_ordinal=start_ordinal,
                 limit=limit,
             )
-        ).text
+        )
 
-    @mcp.tool()
+    @mcp.tool(structured_output=True)
     @_guarded
     async def get_document_outline(
         ctx: Context,
         document_id: UUID,
         limit: Annotated[int, Field(ge=1, le=500)] = 200,
         workspace_id: UUID | None = None,
-    ) -> str:
+    ) -> Annotated[CallToolResult, DocumentOutlineOutput]:
         """List a document's sections, with where each one starts.
 
         Reading a long document from ordinal 0 to find "Bab 3" spends the
@@ -285,19 +312,20 @@ def build_mcp_server(settings: Settings, box: McpRuntimeBox) -> tuple[MCPServer,
         says so and points at read_document instead of returning an empty list
         that reads like a failure.
         """
-        return await (await _kit(box.runtime, ctx.headers)).get_document_outline(
+        result = await (await _kit(box.runtime, ctx.headers)).get_document_outline_structured(
             document_id=document_id,
             workspace_id=workspace_id,
             limit=limit,
         )
+        return _structured_result(result.text, result.structured)
 
-    @mcp.tool()
+    @mcp.tool(structured_output=True)
     @_guarded
     async def describe_document(
         ctx: Context,
         document_id: UUID,
         workspace_id: UUID | None = None,
-    ) -> str:
+    ) -> Annotated[CallToolResult, DescribeDocumentOutput]:
         """Report extracted intelligence, confirmed versions, and extraction health.
 
         `find_documents` says a document is `ready`; that only means the
@@ -312,12 +340,13 @@ def build_mcp_server(settings: Settings, box: McpRuntimeBox) -> tuple[MCPServer,
 
         `last_error` carries the pipeline's own message when a run failed.
         """
-        return await (await _kit(box.runtime, ctx.headers)).describe_document(
+        result = await (await _kit(box.runtime, ctx.headers)).describe_document_structured(
             document_id=document_id,
             workspace_id=workspace_id,
         )
+        return _structured_result(result.text, result.structured)
 
-    @mcp.tool()
+    @mcp.tool(structured_output=True)
     @_guarded
     async def list_queryable_files(
         ctx: Context,
@@ -325,7 +354,7 @@ def build_mcp_server(settings: Settings, box: McpRuntimeBox) -> tuple[MCPServer,
         limit: Annotated[int, Field(ge=1, le=100)] = 100,
         pattern: Annotated[str, Field(max_length=200)] | None = None,
         workspace_id: UUID | None = None,
-    ) -> str:
+    ) -> Annotated[CallToolResult, ListQueryableFilesOutput]:
         """List the row-stored files you may query, with their column names.
 
         Use this when the catalogue was truncated, or to find one file among
@@ -333,11 +362,12 @@ def build_mcp_server(settings: Settings, box: McpRuntimeBox) -> tuple[MCPServer,
         than paging through offsets. Omit `workspace_id` to list every
         queryable file in scope.
         """
-        return await (await _kit(box.runtime, ctx.headers)).list_queryable_files(
+        result = await (await _kit(box.runtime, ctx.headers)).list_queryable_files_structured(
             workspace_id=workspace_id, offset=offset, limit=limit, pattern=pattern
         )
+        return _structured_result(result.text, result.structured)
 
-    @mcp.tool()
+    @mcp.tool(structured_output=True)
     @_guarded
     async def find_documents(
         ctx: Context,
@@ -353,7 +383,7 @@ def build_mcp_server(settings: Settings, box: McpRuntimeBox) -> tuple[MCPServer,
         ] = None,
         workspace_id: UUID | None = None,
         limit: Annotated[int, Field(ge=1, le=100)] = 20,
-    ) -> str:
+    ) -> Annotated[CallToolResult, FindDocumentsOutput]:
         """Find documents by filename or extracted metadata, and report what each is.
 
         Use this when the question names a file, company/entity, document
@@ -373,13 +403,14 @@ def build_mcp_server(settings: Settings, box: McpRuntimeBox) -> tuple[MCPServer,
         workspace_id, size, version, and status to pick, and never assume the
         first line is the one wanted.
         """
-        return await (await _kit(box.runtime, ctx.headers)).find_documents(
+        result = await (await _kit(box.runtime, ctx.headers)).find_documents_structured(
             pattern=pattern, workspace_id=workspace_id, limit=limit
         )
+        return _structured_result(result.text, result.structured)
 
-    @mcp.tool()
+    @mcp.tool(structured_output=True)
     @_guarded
-    async def list_workspaces(ctx: Context) -> str:
+    async def list_workspaces(ctx: Context) -> Annotated[CallToolResult, ListWorkspacesOutput]:
         """List the workspaces this API key can read.
 
         Every document line carries a workspace_id, but nothing so far turns
@@ -392,16 +423,17 @@ def build_mcp_server(settings: Settings, box: McpRuntimeBox) -> tuple[MCPServer,
         memberships: a workspace the user cannot search does not appear here,
         and one they join appears on the next call.
         """
-        return await (await _kit(box.runtime, ctx.headers)).list_workspaces()
+        result = await (await _kit(box.runtime, ctx.headers)).list_workspaces_structured()
+        return _structured_result(result.text, result.structured)
 
     if settings.sql_database_url:
 
-        @mcp.tool()
+        @mcp.tool(structured_output=True)
         @_guarded
         async def query_rows(
             ctx: Context,
             sql: Annotated[str, Field(min_length=1, max_length=8000)],
-        ) -> str:
+        ) -> Annotated[CallToolResult, QueryRowsOutput]:
             """Run one SQL statement over the rows of a row-stored file.
 
             Two tables may be read: `document_rows` and `documents`. A CSV or
@@ -420,15 +452,15 @@ def build_mcp_server(settings: Settings, box: McpRuntimeBox) -> tuple[MCPServer,
             names from list_queryable_files. An aggregate such as `count(*)`
             returns no rows and is reported as a value.
             """
-            return (await (await _kit(box.runtime, ctx.headers)).query_rows(sql=sql)).text
+            return _outcome_result(await (await _kit(box.runtime, ctx.headers)).query_rows(sql=sql))
 
-    @mcp.tool()
+    @mcp.tool(structured_output=True)
     @_guarded
     async def get_document_link(
         ctx: Context,
         document_id: UUID,
         workspace_id: UUID | None = None,
-    ) -> str:
+    ) -> Annotated[CallToolResult, DocumentLinkOutput]:
         """Return two ways to get a document's original file, and its metadata.
 
         Neither one sends the bytes through this server, so the file never
@@ -446,13 +478,16 @@ def build_mcp_server(settings: Settings, box: McpRuntimeBox) -> tuple[MCPServer,
         Requires the download permission on the workspace, so a viewer is
         refused before either address is minted.
         """
-        return await (await _kit(box.runtime, ctx.headers)).get_document_link(
+        result = await (await _kit(box.runtime, ctx.headers)).get_document_link_structured(
             workspace_id=workspace_id, document_id=document_id
         )
+        return _structured_result(result.text, result.structured)
 
-    @mcp.tool()
+    @mcp.tool(structured_output=True)
     @_guarded
-    async def list_images(ctx: Context, document_id: UUID, workspace_id: UUID | None = None) -> str:
+    async def list_images(
+        ctx: Context, document_id: UUID, workspace_id: UUID | None = None
+    ) -> Annotated[CallToolResult, ListImagesOutput]:
         """List the pictures extracted from a document, by ref.
 
         The document text names a picture by ref wherever the prose sat next
@@ -461,9 +496,10 @@ def build_mcp_server(settings: Settings, box: McpRuntimeBox) -> tuple[MCPServer,
         JSON data file has no pictures, and neither does a document that was
         processed without the vision stage.
         """
-        return await (await _kit(box.runtime, ctx.headers)).list_images(
+        result = await (await _kit(box.runtime, ctx.headers)).list_images_structured(
             workspace_id=workspace_id, document_id=document_id
         )
+        return _structured_result(result.text, result.structured)
 
     @mcp.tool()
     @_guarded
