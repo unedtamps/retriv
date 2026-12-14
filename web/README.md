@@ -88,16 +88,17 @@ npm run preview    # serve the production build
 | `src/api.ts` | Typed API client, token storage, renewal and session-loss handling |
 | `src/session.ts` | Session helpers around stored tokens |
 | `src/types.ts` | Shared API and UI types |
-| `src/components/` | Screens, panels and dialogs (shell, chat, workspaces, admin, document previews) |
+| `src/components/` | Screens, panels and dialogs (shell, chat, workspaces, admin, document previews, `visuals/` chart/table renderers) |
 | `src/components/ui/` | Primitives: `Avatar`, `Brand`, `DataTable`, `Feedback`, `Panel`, `RefreshButton`, `RoleTiles`, `SearchField`, `UserSearchRoster` |
 | `src/hooks/` | `useAgentConversation`, `useApiResource`, `useIsDesktop`, `useProcessingRuns`, `useTheme`, `useWorkspaceDocuments` |
-| `src/lib/` | `chatHistoryStore`, `dashboardLocation`, `documentCache`, `docxPreview`, `pdf`, `sheetPreview`, `visuals` |
+| `src/lib/` | `chatHistoryStore`, `dashboardLocation`, `documentCache`, `docxPreview`, `pdf`, `sheetPreview`, `visualExport`, `visuals` |
+| `src/styles/` | Surface stylesheets (`tokens.css`, `layout.css`, `documents.css`, `chat.css`, `admin.css`) imported by `src/index.css` |
 | `src/test/` | Vitest setup and fixtures |
 | `public/pdfjs/` | Bundled PDF.js worker and decoders |
 
 ## Design system
 
-The interface is described once in `src/index.css` and everything else is
+The interface is described once in `src/index.css` (split by surface under `src/styles/`) and everything else is
 Tailwind utilities over those tokens.
 
 - **Tokens** (`@theme`): surfaces (`paper`, `surface`, `sunken`), lines (`line`,
