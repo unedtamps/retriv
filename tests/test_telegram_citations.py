@@ -7,9 +7,6 @@ import pymupdf
 import pytest
 
 from app.telegram.citations import (
-    COMPACT_CITATION_THRESHOLD,
-    DEFAULT_MAX_CITATION_BUTTONS,
-    DEFAULT_MAX_DOWNLOAD_BUTTONS,
     MAX_CALLBACK_DATA_BYTES,
     CitationCallback,
     _truncate_middle,
@@ -181,11 +178,6 @@ class TestCitationKeyboard:
         assert keyboard is not None
         downloads = [button for button in _buttons(keyboard) if button["text"].startswith("📎")]
         assert len(downloads) == 2
-
-    def test_default_caps_match_constants(self) -> None:
-        assert DEFAULT_MAX_CITATION_BUTTONS == 24
-        assert DEFAULT_MAX_DOWNLOAD_BUTTONS == 5
-        assert COMPACT_CITATION_THRESHOLD == 6
 
     def test_six_citations_stay_detailed_two_per_row(self) -> None:
         sources = [

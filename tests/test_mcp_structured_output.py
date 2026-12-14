@@ -45,7 +45,20 @@ from tests.test_mcp import (  # noqa: F401 - `mcp` is the shared pytest fixture
     text_of,
 )
 from tests.test_mcp import mcp as _shared_mcp_fixture  # noqa: F401
-from tests.test_mcp_schemas import OUTPUT_BY_TOOL as TEXT_TOOLS
+
+TEXT_TOOLS: dict[str, type[BaseModel]] = {
+    "list_workspaces": ListWorkspacesOutput,
+    "find_documents": FindDocumentsOutput,
+    "describe_document": DescribeDocumentOutput,
+    "get_document_outline": DocumentOutlineOutput,
+    "list_queryable_files": ListQueryableFilesOutput,
+    "list_images": ListImagesOutput,
+    "get_document_link": DocumentLinkOutput,
+    "read_document": ReadDocumentOutput,
+    "search_context": SearchChunksOutput,
+    "search_text": SearchChunksOutput,
+    "query_rows": QueryRowsOutput,
+}
 
 BINARY_TOOLS = ("get_image", "create_visual")
 

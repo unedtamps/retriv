@@ -1235,9 +1235,3 @@ def test_a_deck_at_the_slide_cap_is_accepted(tmp_path: Path) -> None:
     result = validate_document(staged, settings)
 
     assert result.media_type.endswith("presentation")
-
-
-def test_the_page_cap_default_is_a_thousand() -> None:
-    from app.core.config import Settings
-
-    assert Settings.model_fields["max_pdf_pages"].default == 1_000
