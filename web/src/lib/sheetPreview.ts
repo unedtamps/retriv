@@ -131,16 +131,6 @@ export async function renderSheetPreview(
   return preview
 }
 
-export async function listSheets(blob: Blob, format: 'csv' | 'xlsx'): Promise<string[]> {
-  const XLSX = await loadXlsx()
-  const data = format === 'csv' ? await blob.text() : new Uint8Array(await blob.arrayBuffer())
-  const workbook =
-    format === 'csv'
-      ? XLSX.read(data, { type: 'string' })
-      : XLSX.read(data, { type: 'array', bookSheets: true })
-  return workbook.SheetNames.slice(0, PREVIEW_SHEET_LIMIT)
-}
-
 function cacheKey(key: string, sheetName: string | undefined): string {
   return `${key}:${sheetName ?? ''}`
 }

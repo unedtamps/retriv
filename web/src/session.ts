@@ -87,7 +87,3 @@ export function readSessionToken(): string | null {
 export function writeSessionToken(token: string, refreshToken: string | null = null): void {
   writeSession({ accessToken: token, refreshToken })
 }
-
-export function updateSessionTokens(accessToken: string, refreshToken: string): void {
-  writeSession({ accessToken, refreshToken })
-}

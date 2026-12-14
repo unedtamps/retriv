@@ -41,10 +41,6 @@ def hash_password(password: str) -> str:
     return password_hash.hash(password)
 
 
-def verify_password(password: str, encoded_hash: str) -> bool:
-    return password_hash.verify(password, encoded_hash)
-
-
 def verify_and_update_password(password: str, encoded_hash: str) -> tuple[bool, str | None]:
     return password_hash.verify_and_update(password, encoded_hash)
 

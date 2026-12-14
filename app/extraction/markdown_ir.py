@@ -298,15 +298,6 @@ def _extract_page_text_layer(page: pymupdf.Page, page_no: int) -> tuple[int, lis
     return char_count, lines
 
 
-def _pdf_text_lines(page: pymupdf.Page, page_no: int) -> list[PageLine]:
-    _, lines = _extract_page_text_layer(page, page_no)
-    return lines
-
-
-def ocr_page_text(pdf: pymupdf.Document, page_index: int) -> str:
-    return "\n".join(line.text for line in ocr_page_lines(pdf, page_index))
-
-
 _OCR_FRAGMENT = tuple[float, float, float, float, str]
 _NUMERIC_TOKEN_RE = re.compile(r"^[\s$€£¥Rp.,%()+\-\d/]+$")
 
@@ -563,10 +554,6 @@ class _RapidOcr:
             ys = [float(point[1]) for point in box]
             fragments.append((min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys), str(text)))
         return fragments
-
-
-def _pixmap_bytes(pixmap: pymupdf.Pixmap) -> bytes:
-    return pixmap.tobytes("png")
 
 
 _OCR: "_RapidOcr | None" = None

@@ -2073,15 +2073,6 @@ class ProcessingWorker:
             run.completed_at = None
             return True
 
-    def _embedding_record(self, chunk: DocumentChunk) -> ChunkEmbedding:
-        return self._new_embedding_record(
-            chunk_id=chunk.id,
-            origin_workspace_id=chunk.origin_workspace_id,
-            document_id=chunk.document_id,
-            processing_run_id=chunk.processing_run_id,
-            content_hash=chunk.content_hash,
-        )
-
     def _new_embedding_record(
         self,
         *,
@@ -2373,13 +2364,6 @@ class ProcessingWorker:
         return {
             image.ref: str(description) for image, description in zip(images, results, strict=True)
         }
-
-    @staticmethod
-    def _image_context(chunks: list[ExtractedChunk], image: ExtractedImage) -> str:
-        for chunk in chunks:
-            if image.ref in picture_refs(chunk.text):
-                return build_context(chunk.section_path, image.caption)
-        return build_context([], image.caption)
 
     async def _discard_previous_attempt_artifacts(
         self, run: ProcessingRun, lease_token: UUID
