@@ -7,9 +7,9 @@ These tests lock in the four levers that keep the agent's input bill down:
 * a citation retry re-sends the cached prefix instead of dropping the tools;
 * repeated read-only lookups inside one run are answered from memory.
 
-The last test replays two recorded conversations through a deterministic
-block-prefix cache simulator and compares them with the measured baseline
-from before the optimisation.
+The replay tests drive recorded conversations through a deterministic
+block-prefix cache simulator and compare them with the measured baseline from
+before the optimisation.
 """
 
 from __future__ import annotations
@@ -35,6 +35,7 @@ from app.agents.toolkit import AgentToolKit, ServedSource, ToolOutcome
 from app.db.models import AGENT_MESSAGE_ASSISTANT, AGENT_MESSAGE_USER, AgentMessage, AgentSession
 from app.retrieval.format import CitationIndex, format_context
 from app.retrieval.schemas import ContextSource
+from tests.helpers import make_served_source, make_source
 
 _ENC = tiktoken.get_encoding("cl100k_base")
 
@@ -50,12 +51,23 @@ BASELINE_SCENARIOS: dict[str, tuple[float, float, float]] = {
 
 _DOC_A = UUID("00000000-0000-0000-0000-00000000000a")
 _DOC_B = UUID("00000000-0000-0000-0000-00000000000b")
+_DOC_C = UUID("00000000-0000-0000-0000-00000000000c")
 _WORKSPACE = UUID("00000000-0000-0000-0000-0000000000ff")
 
 
 def _tokens(value: Any) -> int:
     text = value if isinstance(value, str) else json.dumps(value)
     return len(_ENC.encode(text))
+
+
+def _tool_turn(*calls: tuple[str, str, dict[str, Any]]) -> ChatTurn:
+    return ChatTurn(
+        content=None,
+        tool_calls=[
+            ToolCall(id=call_id, name=name, arguments=arguments)
+            for call_id, name, arguments in calls
+        ],
+    )
 
 
 class _ScriptedProvider:
@@ -95,7 +107,7 @@ class _RecordingKit:
         self.find_documents_calls = 0
 
     def _source(self) -> ServedSource:
-        return ServedSource(
+        return make_served_source(
             index=1,
             chunk_id=UUID("00000000-0000-0000-0000-0000000000c1"),
             document_id=_DOC_A,
@@ -217,12 +229,7 @@ def test_all_tool_array_schemas_define_items() -> None:
 
 
 def test_canonical_tool_call_arguments_are_stable() -> None:
-    turn = ChatTurn(
-        content=None,
-        tool_calls=[
-            ToolCall(id="call-1", name="search_context", arguments={"query": "x", "limit": 5})
-        ],
-    )
+    turn = _tool_turn(("call-1", "search_context", {"query": "x", "limit": 5}))
     message = _assistant_message(turn)
     serialized = message["tool_calls"][0]["function"]["arguments"]
     assert serialized == '{"limit":5,"query":"x"}'
@@ -279,12 +286,7 @@ async def test_citation_retry_keeps_tools_and_forces_no_tool_choice() -> None:
     kit = _RecordingKit()
     provider = _ScriptedProvider(
         [
-            ChatTurn(
-                content=None,
-                tool_calls=[
-                    ToolCall(id="call-1", name="search_context", arguments={"query": "revenue"})
-                ],
-            ),
+            _tool_turn(("call-1", "search_context", {"query": "revenue"})),
             ChatTurn(content="Revenue rose.", tool_calls=[]),
             ChatTurn(content="Revenue rose by a tenth [1].", tool_calls=[]),
         ]
@@ -314,21 +316,11 @@ async def test_citation_retry_keeps_tools_and_forces_no_tool_choice() -> None:
 
 async def test_repeated_read_tool_is_answered_from_memory() -> None:
     kit = _RecordingKit()
-    duplicate = ToolCall(
-        id="call-1", name="find_documents", arguments={"pattern": "report", "limit": 20}
-    )
     provider = _ScriptedProvider(
         [
-            ChatTurn(
-                content=None,
-                tool_calls=[
-                    duplicate,
-                    ToolCall(
-                        id="call-2",
-                        name="find_documents",
-                        arguments={"limit": 20, "pattern": "report"},
-                    ),
-                ],
+            _tool_turn(
+                ("call-1", "find_documents", {"pattern": "report", "limit": 20}),
+                ("call-2", "find_documents", {"limit": 20, "pattern": "report"}),
             ),
             ChatTurn(content="Done.", tool_calls=[]),
         ]
@@ -397,7 +389,6 @@ async def test_final_event_omits_usage_without_provider_counters() -> None:
 def _make_bench_chunks(
     ws_id: UUID, doc_id: UUID, filename: str, count: int, topic: str
 ) -> list[ContextSource]:
-    rid = uuid4()
     out: list[ContextSource] = []
     for i in range(count):
         body = (
@@ -409,17 +400,14 @@ def _make_bench_chunks(
             f"maturing before 2029, supporting continued R&D investment in core retrieval."
         )
         out.append(
-            ContextSource(
+            make_source(
                 workspace_id=ws_id,
                 document_id=doc_id,
-                processing_run_id=rid,
-                chunk_id=uuid4(),
+                filename=filename,
                 ordinal=i,
                 score=0.92 - i * 0.01,
                 content_hash=hashlib.sha256(f"{doc_id}-{i}".encode()).hexdigest(),
-                filename=filename,
                 section_path=["Financial Results", f"{topic} Analysis"],
-                is_heading_only=False,
                 page_numbers=[4 + i // 2],
                 text=body,
             )
@@ -493,6 +481,13 @@ def _encode_request(tools: list[dict[str, Any]], messages: list[dict[str, Any]])
     return tokens
 
 
+def _encode_requests(provider: _ScriptedProvider) -> list[list[int]]:
+    return [
+        _encode_request(request["tools"], messages)
+        for request, messages in zip(provider.requests, provider.prompts, strict=True)
+    ]
+
+
 @dataclass
 class _PrefixCacheSim:
     """Deterministic block-prefix KV cache simulator (DeepSeek 64 / OpenAI 128 blocks)."""
@@ -553,58 +548,35 @@ def _legacy_format_context(sources: list[ContextSource], indices: dict[UUID, int
     return "\n\n".join(blocks)
 
 
-async def test_apples_to_apples_deep_research_and_multiturn_achieve_50pct_reduction() -> None:
-    """Apples-to-apples replay proving >=50% reduction in tokens and blended provider cost.
+# --- Replay harness -------------------------------------------------------
 
-    Compares the real optimized pipeline (compact P0, prefix-stable session context,
-    compact/deduped retrieval formatting, read-tool dedup, and cache-preserving
-    citation retry) against the exact pre-optimization layout on identical workloads:
-      - S1: Single-turn 4-tool deep research with overlapping retrieval + citation retry
-      - S4: 8-turn multi-document session with repeated lookups, growing referenced_docs,
-            summary epoch, and a citation retry
-    """
-    doc_c = UUID("00000000-0000-0000-0000-00000000000c")
+
+def _observe_all(
+    prompts: list[list[int]],
+    *sims: _PrefixCacheSim,
+) -> None:
+    for tokens in prompts:
+        for sim in sims:
+            sim.observe(tokens)
+
+
+async def _run_single_turn_research() -> tuple[_PrefixCacheSim, _PrefixCacheSim]:
+    """S1: one 4-tool deep-research turn with overlapping retrieval + a citation retry."""
     chunks_a = _make_bench_chunks(_WORKSPACE, _DOC_A, "FY2025_10K_Report.pdf", 8, "Cloud Revenue")
     chunks_b = _make_bench_chunks(_WORKSPACE, _DOC_B, "Q4_Board_Deck.pdf", 8, "Operating Margin")
-    chunks_c = _make_bench_chunks(_WORKSPACE, doc_c, "APAC_Expansion_Memo.pdf", 8, "APAC Pipeline")
-
-    # --- S1: Exact 4-tool overlapping research + citation retry against recorded baseline ---
-    s1_batches = [
+    chunks_c = _make_bench_chunks(_WORKSPACE, _DOC_C, "APAC_Expansion_Memo.pdf", 8, "APAC Pipeline")
+    batches = [
         chunks_a[:6],
         chunks_a[1:6] + chunks_b[:3],
         chunks_a[2:6] + chunks_b[0:3],
         chunks_c[:4],
     ]
-    s1_provider = _ScriptedProvider(
+    provider = _ScriptedProvider(
         [
-            ChatTurn(
-                content=None,
-                tool_calls=[
-                    ToolCall(id="c1", name="search_context", arguments={"query": "cloud revenue"})
-                ],
-            ),
-            ChatTurn(
-                content=None,
-                tool_calls=[
-                    ToolCall(
-                        id="c2", name="search_context", arguments={"query": "operating margin"}
-                    )
-                ],
-            ),
-            ChatTurn(
-                content=None,
-                tool_calls=[
-                    ToolCall(
-                        id="c3", name="search_text", arguments={"query": "net dollar retention"}
-                    )
-                ],
-            ),
-            ChatTurn(
-                content=None,
-                tool_calls=[
-                    ToolCall(id="c4", name="search_context", arguments={"query": "APAC pipeline"})
-                ],
-            ),
+            _tool_turn(("c1", "search_context", {"query": "cloud revenue"})),
+            _tool_turn(("c2", "search_context", {"query": "operating margin"})),
+            _tool_turn(("c3", "search_text", {"query": "net dollar retention"})),
+            _tool_turn(("c4", "search_context", {"query": "APAC pipeline"})),
             ChatTurn(
                 content="Enterprise revenue grew 18.4% YoY with 74% margin and APAC growth.",
                 tool_calls=[],
@@ -615,52 +587,206 @@ async def test_apples_to_apples_deep_research_and_multiturn_achieve_50pct_reduct
             ),
         ]
     )
-    s1_provider.supports_tool_choice = True
+    provider.supports_tool_choice = True
     await _collect(
-        s1_provider,
-        _ReplayKit(s1_batches, row_queries=False),
+        provider,
+        _ReplayKit(batches, row_queries=False),
         history=[],
         message="Give a full breakdown of FY2025 cloud revenue, margins, and APAC expansion.",
     )
-    s1_ds = _PrefixCacheSim(block_size=64, min_tokens=0)
-    s1_oa = _PrefixCacheSim(block_size=128, min_tokens=1024)
-    for req, msgs in zip(s1_provider.requests, s1_provider.prompts, strict=True):
-        toks = _encode_request(req["tools"], msgs)
-        s1_ds.observe(toks)
-        s1_oa.observe(toks)
+    ds = _PrefixCacheSim(block_size=64, min_tokens=0)
+    oa = _PrefixCacheSim(block_size=128, min_tokens=1024)
+    _observe_all(_encode_requests(provider), ds, oa)
+    return ds, oa
 
-    base_s1_total, base_s1_uncached, base_s1_blended = BASELINE_SCENARIOS["S1"]
-    assert s1_ds.total <= base_s1_total * 0.50
-    assert s1_ds.uncached <= base_s1_uncached * 0.32
-    assert s1_ds.ds_blended <= base_s1_blended * 0.36
-    assert s1_oa.oa_blended <= 20_236.0 * 0.42
 
-    # --- S4: Identical 8-turn multi-doc session: legacy layout vs real optimized pipeline ---
-    # Calibrate legacy P0 to exact recorded HEAD static prefix: 702 system + 2,883 tools = 3,585.
-    legacy_system_pad = "legacy instruction token " * 234
-    legacy_tools_pad = [
-        {"type": "function", "function": {"name": f"t{i}", "description": "desc " * 201}}
-        for i in range(13)
+async def test_single_turn_deep_research_replay_matches_recorded_baseline() -> None:
+    """The S1 replay stays within the recorded pre-optimization baseline."""
+    ds, oa = await _run_single_turn_research()
+
+    base_total, base_uncached, base_blended = BASELINE_SCENARIOS["S1"]
+    assert ds.total <= base_total * 0.50
+    assert ds.uncached <= base_uncached * 0.32
+    assert ds.ds_blended <= base_blended * 0.36
+    assert oa.oa_blended <= 20_236.0 * 0.42
+
+
+# Calibrated to the exact recorded HEAD static prefix: 702 system + 2,883 tools = 3,585.
+_LEGACY_SYSTEM_PAD = "legacy instruction token " * 234
+_LEGACY_TOOLS_PAD = [
+    {"type": "function", "function": {"name": f"t{i}", "description": "desc " * 201}}
+    for i in range(13)
+]
+
+
+@dataclass
+class _ReplayState:
+    """The 8-turn session state, kept in both the optimized and legacy shapes."""
+
+    session: AgentSession
+    legacy_referenced: list[dict[str, str]] = field(default_factory=list)
+    legacy_history: list[dict[str, Any]] = field(default_factory=list)
+    db_messages: list[AgentMessage] = field(default_factory=list)
+
+    def persist(self, question: str, answer: str, document_id: UUID, filename: str) -> None:
+        for role, content in (
+            (AGENT_MESSAGE_USER, question),
+            (AGENT_MESSAGE_ASSISTANT, answer),
+        ):
+            self.db_messages.append(
+                AgentMessage(
+                    id=uuid4(),
+                    session_id=self.session.id,
+                    seq=len(self.db_messages) + 1,
+                    role=role,
+                    content=content,
+                )
+            )
+        self.legacy_history.extend(
+            [{"role": "user", "content": question}, {"role": "assistant", "content": answer}]
+        )
+        new_ref = {
+            "document_id": str(document_id),
+            "workspace_id": str(_WORKSPACE),
+            "filename": filename,
+        }
+        self.session.referenced_docs = merge_referenced_docs(
+            self.session.referenced_docs or [], [new_ref]
+        )
+        # Legacy prepended the newly cited doc to index 0 (churning the prefix every turn).
+        self.legacy_referenced = [new_ref] + [
+            d for d in self.legacy_referenced if d["document_id"] != str(document_id)
+        ]
+
+
+def _legacy_turn_prompts(
+    state: _ReplayState,
+    question: str,
+    batch1: list[ContextSource],
+    batch2: list[ContextSource],
+    *,
+    citation_retry: bool,
+) -> list[list[int]]:
+    """Every legacy call in one turn: no read dedup, full XML, tools dropped on retry.
+
+    The pre-optimization prompt kept the session context at index 1 and prepended
+    the referenced documents, so the prefix churned every turn.
+    """
+    messages: list[dict[str, Any]] = [{"role": "system", "content": _LEGACY_SYSTEM_PAD}]
+    preamble: list[str] = []
+    if state.session.summary:
+        preamble.append(f"Earlier conversation summary:\n{state.session.summary}")
+    if state.legacy_referenced:
+        preamble.append(
+            "Recently referenced documents:\n"
+            + "\n".join(
+                f"- {d['filename']} (document_id={d['document_id']}, workspace_id={_WORKSPACE})"
+                for d in state.legacy_referenced
+            )
+        )
+    if preamble:
+        messages.append({"role": "system", "content": "\n\n".join(preamble)})
+    messages.extend(state.legacy_history)
+    messages.append({"role": "user", "content": question})
+    prompts = [_encode_request(_LEGACY_TOOLS_PAD, messages)]
+
+    find_out = f"FY2025_10K_Report.pdf document_id={_DOC_A}\nQ4_Board_Deck.pdf document_id={_DOC_B}"
+    messages.append(
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "f1"}, {"id": "f2"}]}
+    )
+    messages.append({"role": "tool", "tool_call_id": "f1", "content": find_out})
+    messages.append({"role": "tool", "tool_call_id": "f2", "content": find_out})
+    prompts.append(_encode_request(_LEGACY_TOOLS_PAD, messages))
+
+    citation_index = CitationIndex()
+    for tool_id, batch in (("s1", batch1), ("s2", batch2)):
+        indices = citation_index.indices_for(batch)
+        messages.append({"role": "assistant", "content": None, "tool_calls": [{"id": tool_id}]})
+        messages.append(
+            {
+                "role": "tool",
+                "tool_call_id": tool_id,
+                "content": _legacy_format_context(batch, indices),
+            }
+        )
+        prompts.append(_encode_request(_LEGACY_TOOLS_PAD, messages))
+
+    if citation_retry:
+        # Legacy dropped tools=[] and used the system role -> 100% cache miss!
+        prompts.append(
+            _encode_request(
+                [],
+                [
+                    *messages,
+                    {"role": "assistant", "content": "Revenue grew 18.4% YoY."},
+                    {
+                        "role": "system",
+                        "content": "Your previous answer did not include citations.",
+                    },
+                ],
+            )
+        )
+    return prompts
+
+
+async def _optimized_turn_prompts(
+    state: _ReplayState,
+    question: str,
+    batch1: list[ContextSource],
+    batch2: list[ContextSource],
+    answer: str,
+    turn_idx: int,
+) -> list[list[int]]:
+    """Drive one turn through the real session context + run_agent + format_context."""
+    ctx = build_session_context_parts(state.session, state.db_messages)
+    turns = [
+        _tool_turn(
+            (f"f{turn_idx}-1", "find_documents", {"pattern": "FY"}),
+            (f"f{turn_idx}-2", "find_documents", {"pattern": "FY"}),
+        ),
+        _tool_turn((f"s{turn_idx}-1", "search_context", {"query": f"revenue {turn_idx}"})),
+        _tool_turn((f"s{turn_idx}-2", "search_context", {"query": f"margin {turn_idx}"})),
     ]
-    assert 695 <= _tokens(legacy_system_pad) <= 710
-    assert 2_860 <= _tokens(json.dumps(legacy_tools_pad, sort_keys=True)) <= 2_900
+    if turn_idx % 3 == 0:
+        # Citation retry on turns 0, 3, 6.
+        turns.append(ChatTurn(content="Revenue grew 18.4% YoY.", tool_calls=[]))
+    turns.append(ChatTurn(content=answer, tool_calls=[]))
 
-    session = AgentSession(user_id=uuid4(), title="Enterprise FY2025 Review", referenced_docs=[])
-    db_messages: list[AgentMessage] = []
-    legacy_history: list[dict[str, Any]] = []
-    legacy_referenced: list[dict[str, str]] = []
+    provider = _ScriptedProvider(turns)
+    provider.supports_tool_choice = True
+    await _collect(
+        provider,
+        _ReplayKit([batch1, batch2]),
+        history=ctx.history,
+        message=question,
+        session_summary=ctx.summary_prompt,
+        turn_context=ctx.turn_context,
+    )
+    return _encode_requests(provider)
 
+
+async def test_multiturn_session_replay_halves_provider_cost() -> None:
+    """S4: an identical 8-turn session run through the legacy layout and the real pipeline."""
+    assert 695 <= _tokens(_LEGACY_SYSTEM_PAD) <= 710
+    assert 2_860 <= _tokens(json.dumps(_LEGACY_TOOLS_PAD, sort_keys=True)) <= 2_900
+
+    chunks_a = _make_bench_chunks(_WORKSPACE, _DOC_A, "FY2025_10K_Report.pdf", 8, "Cloud Revenue")
+    chunks_b = _make_bench_chunks(_WORKSPACE, _DOC_B, "Q4_Board_Deck.pdf", 8, "Operating Margin")
+    chunks_c = _make_bench_chunks(_WORKSPACE, _DOC_C, "APAC_Expansion_Memo.pdf", 8, "APAC Pipeline")
+    doc_cycle = [
+        (_DOC_A, "FY2025_10K_Report.pdf", chunks_a),
+        (_DOC_B, "Q4_Board_Deck.pdf", chunks_b),
+        (_DOC_C, "APAC_Expansion_Memo.pdf", chunks_c),
+    ]
+
+    state = _ReplayState(
+        session=AgentSession(user_id=uuid4(), title="Enterprise FY2025 Review", referenced_docs=[])
+    )
     opt_ds = _PrefixCacheSim(block_size=64, min_tokens=0)
     opt_oa = _PrefixCacheSim(block_size=128, min_tokens=1024)
     leg_ds = _PrefixCacheSim(block_size=64, min_tokens=0)
     leg_oa = _PrefixCacheSim(block_size=128, min_tokens=1024)
 
-    doc_cycle = [
-        (_DOC_A, "FY2025_10K_Report.pdf", chunks_a),
-        (_DOC_B, "Q4_Board_Deck.pdf", chunks_b),
-        (doc_c, "APAC_Expansion_Memo.pdf", chunks_c),
-    ]
-    seq_counter = 0
     for turn_idx in range(8):
         doc_id, fname, pool = doc_cycle[turn_idx % 3]
         question = f"Turn {turn_idx + 1}: analyze {fname} revenue and margin details."
@@ -673,169 +799,30 @@ async def test_apples_to_apples_deep_research_and_multiturn_achieve_50pct_reduct
 
         # Trigger a summary epoch once enough turns exist beyond MIN_RECENT_MESSAGES (8).
         if turn_idx == 5:
-            session.summary = "- Turn 1 reviewed Cloud Revenue figures from FY2025_10K_Report.pdf."
-            session.summary_through_seq = 2
-
-        # Optimized turn via real build_session_context_parts + run_agent + format_context
-        ctx = build_session_context_parts(session, db_messages)
-        opt_turns = [
-            ChatTurn(
-                content=None,
-                tool_calls=[
-                    ToolCall(
-                        id=f"f{turn_idx}-1", name="find_documents", arguments={"pattern": "FY"}
-                    ),
-                    ToolCall(
-                        id=f"f{turn_idx}-2", name="find_documents", arguments={"pattern": "FY"}
-                    ),
-                ],
-            ),
-            ChatTurn(
-                content=None,
-                tool_calls=[
-                    ToolCall(
-                        id=f"s{turn_idx}-1",
-                        name="search_context",
-                        arguments={"query": f"revenue {turn_idx}"},
-                    )
-                ],
-            ),
-            ChatTurn(
-                content=None,
-                tool_calls=[
-                    ToolCall(
-                        id=f"s{turn_idx}-2",
-                        name="search_context",
-                        arguments={"query": f"margin {turn_idx}"},
-                    )
-                ],
-            ),
-        ]
-        if turn_idx % 3 == 0:
-            # Citation retry on turns 0, 3, 6
-            opt_turns.append(ChatTurn(content="Revenue grew 18.4% YoY.", tool_calls=[]))
-        opt_turns.append(ChatTurn(content=answer, tool_calls=[]))
-
-        opt_prov = _ScriptedProvider(opt_turns)
-        opt_prov.supports_tool_choice = True
-        await _collect(
-            opt_prov,
-            _ReplayKit([batch1, batch2]),
-            history=ctx.history,
-            message=question,
-            session_summary=ctx.summary_prompt,
-            turn_context=ctx.turn_context,
-        )
-        for req, msgs in zip(opt_prov.requests, opt_prov.prompts, strict=True):
-            toks = _encode_request(req["tools"], msgs)
-            opt_ds.observe(toks)
-            opt_oa.observe(toks)
-
-        # Legacy turn (pre-optimization): session_context at messages[1], prepend docs,
-        # no summary/history exclusion, full XML per chunk, no read dedup, tools=[] retry.
-        legacy_msgs: list[dict[str, Any]] = [{"role": "system", "content": legacy_system_pad}]
-        preamble_parts: list[str] = []
-        if session.summary:
-            preamble_parts.append(f"Earlier conversation summary:\n{session.summary}")
-        if legacy_referenced:
-            preamble_parts.append(
-                "Recently referenced documents:\n"
-                + "\n".join(
-                    f"- {d['filename']} (document_id={d['document_id']}, workspace_id={_WORKSPACE})"
-                    for d in legacy_referenced
-                )
+            state.session.summary = (
+                "- Turn 1 reviewed Cloud Revenue figures from FY2025_10K_Report.pdf."
             )
-        if preamble_parts:
-            legacy_msgs.append({"role": "system", "content": "\n\n".join(preamble_parts)})
-        legacy_msgs.extend(legacy_history)
-        legacy_msgs.append({"role": "user", "content": question})
+            state.session.summary_through_seq = 2
 
-        # Call 1 (initial)
-        leg_toks = _encode_request(legacy_tools_pad, legacy_msgs)
-        leg_ds.observe(leg_toks)
-        leg_oa.observe(leg_toks)
+        _observe_all(
+            await _optimized_turn_prompts(state, question, batch1, batch2, answer, turn_idx),
+            opt_ds,
+            opt_oa,
+        )
+        _observe_all(
+            _legacy_turn_prompts(
+                state,
+                question,
+                batch1,
+                batch2,
+                citation_retry=turn_idx % 3 == 0,
+            ),
+            leg_ds,
+            leg_oa,
+        )
+        state.persist(question, answer, doc_id, fname)
 
-        # Call 2 (after duplicate find_documents — no dedup)
-        find_out = (
-            f"FY2025_10K_Report.pdf document_id={_DOC_A}\nQ4_Board_Deck.pdf document_id={_DOC_B}"
-        )
-        legacy_msgs.append(
-            {"role": "assistant", "content": None, "tool_calls": [{"id": "f1"}, {"id": "f2"}]}
-        )
-        legacy_msgs.append({"role": "tool", "tool_call_id": "f1", "content": find_out})
-        legacy_msgs.append({"role": "tool", "tool_call_id": "f2", "content": find_out})
-        leg_toks = _encode_request(legacy_tools_pad, legacy_msgs)
-        leg_ds.observe(leg_toks)
-        leg_oa.observe(leg_toks)
-
-        # Call 3 (after batch1 — full legacy XML)
-        leg_ci = CitationIndex()
-        idx1 = leg_ci.indices_for(batch1)
-        legacy_msgs.append({"role": "assistant", "content": None, "tool_calls": [{"id": "s1"}]})
-        legacy_msgs.append(
-            {"role": "tool", "tool_call_id": "s1", "content": _legacy_format_context(batch1, idx1)}
-        )
-        leg_toks = _encode_request(legacy_tools_pad, legacy_msgs)
-        leg_ds.observe(leg_toks)
-        leg_oa.observe(leg_toks)
-
-        # Call 4 (after batch2 — full legacy XML, no chunk dedup)
-        idx2 = leg_ci.indices_for(batch2)
-        legacy_msgs.append({"role": "assistant", "content": None, "tool_calls": [{"id": "s2"}]})
-        legacy_msgs.append(
-            {"role": "tool", "tool_call_id": "s2", "content": _legacy_format_context(batch2, idx2)}
-        )
-        leg_toks = _encode_request(legacy_tools_pad, legacy_msgs)
-        leg_ds.observe(leg_toks)
-        leg_oa.observe(leg_toks)
-
-        if turn_idx % 3 == 0:
-            # Legacy citation retry dropped tools=[] and used system role -> 100% cache miss!
-            retry_msgs = [
-                *legacy_msgs,
-                {"role": "assistant", "content": "Revenue grew 18.4% YoY."},
-                {"role": "system", "content": "Your previous answer did not include citations."},
-            ]
-            leg_toks = _encode_request([], retry_msgs)
-            leg_ds.observe(leg_toks)
-            leg_oa.observe(leg_toks)
-
-        # Persist turn into session state for next turn
-        seq_counter += 1
-        db_messages.append(
-            AgentMessage(
-                id=uuid4(),
-                session_id=session.id,
-                seq=seq_counter,
-                role=AGENT_MESSAGE_USER,
-                content=question,
-            )
-        )
-        seq_counter += 1
-        db_messages.append(
-            AgentMessage(
-                id=uuid4(),
-                session_id=session.id,
-                seq=seq_counter,
-                role=AGENT_MESSAGE_ASSISTANT,
-                content=answer,
-            )
-        )
-        legacy_history.extend(
-            [{"role": "user", "content": question}, {"role": "assistant", "content": answer}]
-        )
-        new_ref = {
-            "document_id": str(doc_id),
-            "workspace_id": str(_WORKSPACE),
-            "filename": fname,
-        }
-        session.referenced_docs = merge_referenced_docs(session.referenced_docs or [], [new_ref])
-        # Legacy prepended newly cited doc to index 0 (churning prefix every turn!)
-        legacy_referenced = [new_ref] + [
-            d for d in legacy_referenced if d["document_id"] != str(doc_id)
-        ]
-
-    # Assert >=50% provider cost / uncached reduction and higher cache hit rate on 8-turn workload.
+    # >=50% provider cost / uncached reduction and a higher cache hit rate on the 8-turn workload.
     assert opt_ds.total <= leg_ds.total * 0.58, (opt_ds.total, leg_ds.total)
     assert opt_ds.uncached <= leg_ds.uncached * 0.45, (opt_ds.uncached, leg_ds.uncached)
     assert opt_ds.ds_blended <= leg_ds.ds_blended * 0.48, (opt_ds.ds_blended, leg_ds.ds_blended)

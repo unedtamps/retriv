@@ -22,40 +22,9 @@ from app.telegram.citations import (
     render_highlighted_pdf_pages,
 )
 from app.telegram.text import render_telegram_html
+from tests.helpers import make_citation_source, make_pdf
 
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-
-
-def _make_pdf(page_count: int = 3) -> bytes:
-    document = pymupdf.open()
-    for page_number in range(1, page_count + 1):
-        page = document.new_page(width=400, height=500)
-        page.insert_text((72, 72), f"Page {page_number} heading", fontsize=20)
-        page.insert_text(
-            (72, 120),
-            "The quick brown fox jumps over the lazy dog. " * 12,
-            fontsize=12,
-        )
-    data = document.tobytes()
-    document.close()
-    return data
-
-
-def _source(
-    index: Any,
-    *,
-    document_id: Any = None,
-    workspace_id: Any = None,
-    filename: Any = "document.pdf",
-    page_numbers: Any = None,
-) -> dict[str, Any]:
-    return {
-        "index": index,
-        "document_id": document_id or uuid4(),
-        "workspace_id": workspace_id or uuid4(),
-        "filename": filename,
-        "page_numbers": page_numbers or [],
-    }
 
 
 def _buttons(keyboard: dict[str, Any]) -> list[dict[str, str]]:
@@ -111,13 +80,13 @@ class TestCallbackCodec:
 class TestCitationKeyboard:
     def test_two_citation_buttons_per_row(self) -> None:
         message_id = uuid4()
-        sources = [_source(index) for index in range(1, 5)]
+        sources = [make_citation_source(index) for index in range(1, 5)]
         keyboard = build_citation_keyboard(message_id, sources)
         assert keyboard is not None
         assert [len(row) for row in keyboard["inline_keyboard"]] == [2, 2]
 
     def test_caps_citation_buttons(self) -> None:
-        sources = [_source(index) for index in range(1, 8)]
+        sources = [make_citation_source(index) for index in range(1, 8)]
         keyboard = build_citation_keyboard(
             sources=sources, message_id=uuid4(), max_citation_buttons=3
         )
@@ -126,7 +95,13 @@ class TestCitationKeyboard:
         assert len(keyboard["inline_keyboard"]) == 2
 
     def test_skips_duplicate_and_invalid_indices(self) -> None:
-        sources = [_source(1), _source(1), _source(0), _source("2"), _source(3)]
+        sources = [
+            make_citation_source(1),
+            make_citation_source(1),
+            make_citation_source(0),
+            make_citation_source("2"),
+            make_citation_source(3),
+        ]
         keyboard = build_citation_keyboard(uuid4(), sources)
         assert keyboard is not None
         assert len(_buttons(keyboard)) == 2
@@ -135,7 +110,7 @@ class TestCitationKeyboard:
         long_name = "Microsoft annual report and financial statements 2024 final version.pdf"
         keyboard = build_citation_keyboard(
             uuid4(),
-            [_source(1, filename=long_name, page_numbers=[38])],
+            [make_citation_source(1, filename=long_name, page_numbers=[38])],
         )
         assert keyboard is not None
         label = _buttons(keyboard)[0]["text"]
@@ -147,8 +122,8 @@ class TestCitationKeyboard:
         keyboard = build_citation_keyboard(
             uuid4(),
             [
-                _source(1, filename="Microsoft.pdf", page_numbers=[3, 4, 5]),
-                _source(2, filename="Other.pdf", page_numbers=[]),
+                make_citation_source(1, filename="Microsoft.pdf", page_numbers=[3, 4, 5]),
+                make_citation_source(2, filename="Other.pdf", page_numbers=[]),
             ],
         )
         assert keyboard is not None
@@ -161,19 +136,19 @@ class TestCitationKeyboard:
         denied_workspace = uuid4()
         shared_document = uuid4()
         sources = [
-            _source(
+            make_citation_source(
                 1,
                 document_id=shared_document,
                 workspace_id=allowed_workspace,
                 filename="Allowed.pdf",
             ),
-            _source(
+            make_citation_source(
                 2,
                 document_id=shared_document,
                 workspace_id=allowed_workspace,
                 filename="Allowed.pdf",
             ),
-            _source(
+            make_citation_source(
                 3,
                 document_id=uuid4(),
                 workspace_id=denied_workspace,
@@ -196,7 +171,7 @@ class TestCitationKeyboard:
 
     def test_caps_download_buttons(self) -> None:
         workspace = uuid4()
-        sources = [_source(index, workspace_id=workspace) for index in range(1, 6)]
+        sources = [make_citation_source(index, workspace_id=workspace) for index in range(1, 6)]
         keyboard = build_citation_keyboard(
             uuid4(),
             sources,
@@ -214,7 +189,8 @@ class TestCitationKeyboard:
 
     def test_six_citations_stay_detailed_two_per_row(self) -> None:
         sources = [
-            _source(index, filename="Report.pdf", page_numbers=[index]) for index in range(1, 7)
+            make_citation_source(index, filename="Report.pdf", page_numbers=[index])
+            for index in range(1, 7)
         ]
         keyboard = build_citation_keyboard(uuid4(), sources)
         assert keyboard is not None
@@ -223,12 +199,12 @@ class TestCitationKeyboard:
 
     def test_more_than_six_citations_switch_to_compact_four_per_row(self) -> None:
         sources = [
-            _source(1, filename="Report.pdf", page_numbers=[4]),
-            _source(2, filename="Report.pdf", page_numbers=[3, 4, 5]),
-            _source(3, filename="Notes.docx", page_numbers=[]),
-            _source(4, filename="Report.pdf", page_numbers=[1, 3, 5, 7, 9, 11]),
+            make_citation_source(1, filename="Report.pdf", page_numbers=[4]),
+            make_citation_source(2, filename="Report.pdf", page_numbers=[3, 4, 5]),
+            make_citation_source(3, filename="Notes.docx", page_numbers=[]),
+            make_citation_source(4, filename="Report.pdf", page_numbers=[1, 3, 5, 7, 9, 11]),
             *[
-                _source(index, filename="Report.pdf", page_numbers=[index])
+                make_citation_source(index, filename="Report.pdf", page_numbers=[index])
                 for index in range(5, 11)
             ],
         ]
@@ -246,7 +222,7 @@ class TestCitationKeyboard:
 
     def test_default_caps_include_up_to_24_citations_and_5_downloads(self) -> None:
         workspace = uuid4()
-        sources = [_source(index, workspace_id=workspace) for index in range(1, 30)]
+        sources = [make_citation_source(index, workspace_id=workspace) for index in range(1, 30)]
         keyboard = build_citation_keyboard(uuid4(), sources, downloadable_workspace_ids={workspace})
         assert keyboard is not None
         citation_buttons = [b for b in _buttons(keyboard) if b["text"].startswith("📄")]
@@ -269,11 +245,14 @@ class TestCitationKeyboard:
 
     def test_empty_or_invalid_sources_return_none(self) -> None:
         assert build_citation_keyboard(uuid4(), []) is None
-        assert build_citation_keyboard(uuid4(), [_source(0), _source(-1)]) is None
+        assert (
+            build_citation_keyboard(uuid4(), [make_citation_source(0), make_citation_source(-1)])
+            is None
+        )
 
     def test_every_callback_data_is_within_limit(self) -> None:
         workspace = uuid4()
-        sources = [_source(index, workspace_id=workspace) for index in range(1, 10)]
+        sources = [make_citation_source(index, workspace_id=workspace) for index in range(1, 10)]
         keyboard = build_citation_keyboard(uuid4(), sources, downloadable_workspace_ids={workspace})
         assert keyboard is not None
         for button in _buttons(keyboard):
@@ -327,13 +306,13 @@ class TestExtractPdfRegions:
 
 class TestRenderHighlightedPages:
     def test_renders_png_with_signature(self) -> None:
-        pages = render_highlighted_pdf_pages(_make_pdf(), page_numbers=[1])
+        pages = render_highlighted_pdf_pages(make_pdf(3), page_numbers=[1])
         assert len(pages) == 1
         assert pages[0].page_number == 1
         assert pages[0].png.startswith(_PNG_SIGNATURE)
 
     def test_highlight_scales_normalized_bbox_to_page_coordinates(self) -> None:
-        pdf = _make_pdf()
+        pdf = make_pdf(3)
         plain = render_highlighted_pdf_pages(pdf, page_numbers=[1])
         # Normalized (0..1) region covering the center band of the 400x500 page.
         highlighted = render_highlighted_pdf_pages(
@@ -357,7 +336,7 @@ class TestRenderHighlightedPages:
 
     def test_prefers_region_pages_and_caps_output(self) -> None:
         pages = render_highlighted_pdf_pages(
-            _make_pdf(5),
+            make_pdf(5),
             page_numbers=[5],
             regions_by_page={1: [(0.1, 0.1, 0.5, 0.3)], 2: [(0.1, 0.1, 0.5, 0.3)]},
             max_pages=1,
@@ -365,14 +344,14 @@ class TestRenderHighlightedPages:
         assert [page.page_number for page in pages] == [1]
 
     def test_falls_back_to_page_numbers_when_regions_empty(self) -> None:
-        pdf = _make_pdf()
+        pdf = make_pdf(3)
         regions: dict[int, list[tuple[float, float, float, float]]] | None
         for regions in (None, {}):
             pages = render_highlighted_pdf_pages(pdf, page_numbers=[2], regions_by_page=regions)
             assert [page.page_number for page in pages] == [2]
 
     def test_downsamples_when_png_is_too_large(self) -> None:
-        pdf = _make_pdf(1)
+        pdf = make_pdf(1)
         document = pymupdf.open(stream=pdf, filetype="pdf")
         try:
             page = document.load_page(0)
@@ -408,7 +387,7 @@ class TestRenderHighlightedPages:
         assert pix.width * pix.height <= 16_000_000
 
     def test_skips_page_when_every_scale_is_too_large(self) -> None:
-        pages = render_highlighted_pdf_pages(_make_pdf(1), page_numbers=[1], max_png_bytes=10)
+        pages = render_highlighted_pdf_pages(make_pdf(1), page_numbers=[1], max_png_bytes=10)
         assert pages == []
 
     def test_invalid_pdf_bytes_return_empty(self) -> None:
@@ -417,13 +396,13 @@ class TestRenderHighlightedPages:
 
     def test_ignores_out_of_range_pages(self) -> None:
         pages = render_highlighted_pdf_pages(
-            _make_pdf(2), page_numbers=[0, 9], regions_by_page={3: [(1, 1, 20, 20)]}
+            make_pdf(2), page_numbers=[0, 9], regions_by_page={3: [(1, 1, 20, 20)]}
         )
         assert pages == []
 
     def test_bboxes_are_clamped_to_the_page(self) -> None:
         pages = render_highlighted_pdf_pages(
-            _make_pdf(1),
+            make_pdf(1),
             page_numbers=[1],
             regions_by_page={1: [(-100, -100, 5000, 5000)]},
         )

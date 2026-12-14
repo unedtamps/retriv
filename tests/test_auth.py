@@ -188,3 +188,35 @@ def test_decode_rejects_invalid_jwt_variants(
     with pytest.raises(AppError) as error:
         decode_access_token(invalid_token, settings)
     assert error.value.status_code == 401
+
+
+async def test_admin_test_endpoints_require_platform_admin(
+    client: httpx.AsyncClient,
+    entities: SeededEntities,
+    auth_headers: dict[str, str],
+) -> None:
+    del entities
+    model_payload = {
+        "provider": "custom",
+        "base_url": "https://attacker.example/v1",
+        "model": "gpt-4o-mini",
+    }
+    retrieval_payload = {
+        "rerank_enabled": True,
+        "rerank_provider": "laya",
+        "rerank_model": "rerank-v1",
+        "rerank_blend": 1.0,
+        "rerank_candidates": 20,
+        "rerank_concurrency": 4,
+        "rerank_timeout_ms": 5000,
+    }
+
+    r1 = await client.post("/v1/admin/agent-model/test", json=model_payload)
+    assert r1.status_code == 401
+    r2 = await client.post("/v1/admin/retrieval/test", json=retrieval_payload)
+    assert r2.status_code == 401
+
+    r3 = await client.post("/v1/admin/agent-model/test", headers=auth_headers, json=model_payload)
+    assert r3.status_code == 403
+    r4 = await client.post("/v1/admin/retrieval/test", headers=auth_headers, json=retrieval_payload)
+    assert r4.status_code == 403

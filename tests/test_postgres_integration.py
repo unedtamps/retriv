@@ -2,14 +2,16 @@ import asyncio
 import hashlib
 import os
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
+import pytest_asyncio
 from sqlalchemy import delete, func, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import (
@@ -39,11 +41,7 @@ from app.db.models import (
     WorkspaceMembership,
 )
 from app.db.session import get_session
-from app.infrastructure.storage import (
-    DownloadResult,
-    ObjectTooLargeError,
-    get_object_storage,
-)
+from app.infrastructure.storage import ArtifactStorage, get_object_storage
 from app.main import create_app
 from app.processing.worker import ProcessingWorker
 from app.retrieval.context import ContextRetriever
@@ -75,10 +73,25 @@ if POSTGRES_URL is not None and _TARGET_DATABASE == _APPLICATION_DATABASE:
 
 pytestmark = pytest.mark.skipif(POSTGRES_URL is None, reason="TEST_POSTGRES_URL is not configured")
 
+Postgres = tuple[AsyncEngine, async_sessionmaker[AsyncSession]]
+
+READER_TABLES = "document_rows, documents, document_workspaces, processing_runs"
+
 
 def database_url() -> str:
     assert POSTGRES_URL is not None
     return POSTGRES_URL
+
+
+def postgres_settings(**updates: Any) -> Settings:
+    return get_settings().model_copy(
+        update={
+            "environment": "test",
+            "database_url": database_url(),
+            "antivirus_enabled": False,
+            **updates,
+        }
+    )
 
 
 async def clear_database(session: AsyncSession) -> None:
@@ -95,6 +108,20 @@ async def clear_database(session: AsyncSession) -> None:
     ):
         await session.execute(delete(model))
     await session.commit()
+
+
+@pytest_asyncio.fixture
+async def pg() -> AsyncIterator[Postgres]:
+    engine = create_async_engine(database_url(), pool_pre_ping=True)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with factory() as session:
+            await clear_database(session)
+        yield engine, factory
+    finally:
+        async with factory() as session:
+            await clear_database(session)
+        await engine.dispose()
 
 
 async def seed_owner(
@@ -117,20 +144,96 @@ async def seed_owner(
     return workspace.id, {"username": user.username, "password": "pw-12345678"}
 
 
-async def test_concurrent_identical_uploads_converge_in_postgresql() -> None:
-    from tests.document_samples import pdf_bytes
+async def seed_owner_now(
+    factory: async_sessionmaker[AsyncSession], *, slug: str = "finance", username: str = "alice"
+) -> tuple[UUID, dict[str, str]]:
+    async with factory() as session:
+        return await seed_owner(session, slug=slug, username=username)
 
-    engine = create_async_engine(database_url(), pool_pre_ping=True)
-    factory = async_sessionmaker(engine, expire_on_commit=False)
-    settings = get_settings().model_copy(
-        update={
-            "environment": "test",
-            "database_url": database_url(),
-            "antivirus_enabled": False,
-        }
+
+def reader_url(url: str, role: str) -> str:
+    parts = urlsplit(url)
+    return urlunsplit(parts._replace(netloc=f"{role}:rls-probe@{parts.hostname}:{parts.port}"))
+
+
+def scope_literal(*workspace_ids: UUID) -> str:
+    return "{" + ",".join(str(workspace_id) for workspace_id in workspace_ids) + "}"
+
+
+async def create_reader_role(engine: AsyncEngine, role: str, *, grant_rows: bool = True) -> None:
+    async with engine.begin() as conn:
+        await conn.execute(text(f"drop role if exists {role}"))
+        await conn.execute(text(f"create role {role} login password 'rls-probe'"))
+        await conn.execute(text(f"grant usage on schema public to {role}"))
+        if grant_rows:
+            await conn.execute(text(f"grant select on {READER_TABLES} to {role}"))
+
+
+async def drop_reader_role(engine: AsyncEngine, role: str, *, grant_rows: bool = True) -> None:
+    async with engine.connect() as conn:
+        if grant_rows:
+            await conn.execute(text(f"revoke all on {READER_TABLES} from {role}"))
+        await conn.execute(text(f"revoke usage on schema public from {role}"))
+        await conn.commit()
+    async with engine.begin() as conn:
+        await conn.execute(text(f"drop role if exists {role}"))
+
+
+@asynccontextmanager
+async def reader_role(
+    engine: AsyncEngine, role: str, *, grant_rows: bool = True
+) -> AsyncIterator[AsyncEngine]:
+    await create_reader_role(engine, role, grant_rows=grant_rows)
+    reader = create_async_engine(reader_url(database_url(), role))
+    try:
+        yield reader
+    finally:
+        await reader.dispose()
+        await drop_reader_role(engine, role, grant_rows=grant_rows)
+
+
+@asynccontextmanager
+async def row_query() -> AsyncIterator[RowQuery]:
+    engine = create_async_engine(database_url())
+    query = RowQuery(engine, statement_timeout_ms=5_000, max_result_rows=100)
+    try:
+        yield query
+    finally:
+        await query.aclose()
+
+
+async def login(client: httpx.AsyncClient, credentials: dict[str, str]) -> dict[str, str]:
+    token = await client.post("/v1/auth/token", data=credentials)
+    assert token.status_code == 200
+    return {"Authorization": f"Bearer {token.json()['access_token']}"}
+
+
+async def upload_document(
+    client: httpx.AsyncClient,
+    workspace_id: UUID,
+    headers: dict[str, str],
+    *,
+    filename: str,
+    content: bytes,
+    media_type: str,
+) -> dict[str, Any]:
+    response = await client.post(
+        f"/v1/workspaces/{workspace_id}/documents",
+        headers=headers,
+        files={"file": (filename, content, media_type)},
     )
+    assert response.status_code == 202, response.text
+    body: dict[str, Any] = response.json()
+    return body
+
+
+@asynccontextmanager
+async def api_client(
+    factory: async_sessionmaker[AsyncSession],
+    storage: InMemoryObjectStorage,
+    settings: Settings,
+) -> AsyncIterator[httpx.AsyncClient]:
     application = create_app(settings)
-    storage = InMemoryObjectStorage()
 
     async def override_session() -> AsyncIterator[AsyncSession]:
         async with factory() as session:
@@ -141,29 +244,320 @@ async def test_concurrent_identical_uploads_converge_in_postgresql() -> None:
     application.dependency_overrides[get_object_storage] = lambda: storage
     application.dependency_overrides[get_malware_scanner] = lambda: CleanScanner()
     try:
-        async with factory() as session:
-            await clear_database(session)
-            workspace_id, credentials = await seed_owner(session)
-
         transport = httpx.ASGITransport(app=application)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            token = await client.post(
-                "/v1/auth/token",
-                data=credentials,
-            )
-            assert token.status_code == 200
-            headers = {"Authorization": f"Bearer {token.json()['access_token']}"}
-            content = pdf_bytes()
-            responses = await asyncio.gather(
-                *(
-                    client.post(
-                        f"/v1/workspaces/{workspace_id}/documents",
-                        headers=headers,
-                        files={"file": ("report.pdf", content, "application/pdf")},
-                    )
-                    for _ in range(2)
+            yield client
+    finally:
+        application.dependency_overrides.clear()
+
+
+async def add_document(
+    session: AsyncSession,
+    workspace_id: UUID,
+    *,
+    filename: str = "report.csv",
+    media_type: str = "text/csv",
+    size_bytes: int = 10,
+    sha256: str = "a" * 64,
+    bucket: str = "raw",
+    object_key: str | None = None,
+    deleted_at: datetime | None = None,
+) -> Document:
+    document = Document(
+        origin_workspace_id=workspace_id,
+        original_filename=filename,
+        detected_media_type=media_type,
+        size_bytes=size_bytes,
+        sha256=sha256,
+        bucket=bucket,
+        object_key=object_key if object_key is not None else f"k-{filename}",
+        deleted_at=deleted_at,
+    )
+    session.add(document)
+    await session.flush()
+    session.add(
+        DocumentWorkspace(
+            workspace_id=workspace_id,
+            document_id=document.id,
+            filename=filename,
+        )
+    )
+    return document
+
+
+async def add_run(
+    session: AsyncSession,
+    document: Document,
+    *,
+    status: str = RUN_READY,
+    job_kind: str = JOB_EXTRACT,
+    pipeline_version: str = "2026.1",
+    activate: bool = True,
+    flush: bool = True,
+    **fields: Any,
+) -> ProcessingRun:
+    run = ProcessingRun(
+        document_id=document.id,
+        origin_workspace_id=document.origin_workspace_id,
+        job_kind=job_kind,
+        pipeline_version=pipeline_version,
+        status=status,
+        **fields,
+    )
+    session.add(run)
+    if flush:
+        await session.flush()
+    if activate:
+        document.active_processing_run_id = run.id
+    return run
+
+
+def document_row(
+    workspace_id: UUID,
+    document: Document,
+    run: ProcessingRun,
+    number: int,
+    data: dict[str, Any],
+) -> DocumentRow:
+    return DocumentRow(
+        origin_workspace_id=workspace_id,
+        document_id=document.id,
+        processing_run_id=run.id,
+        row_number=number,
+        data=data,
+    )
+
+
+async def add_catalogue_file(
+    session: AsyncSession,
+    workspace_id: UUID,
+    name: str,
+    *,
+    columns: list[str] | None = None,
+    status: str = RUN_READY,
+    row_count: int = 1,
+    deleted_at: datetime | None = None,
+) -> Document:
+    document = await add_document(
+        session,
+        workspace_id,
+        filename=name,
+        sha256=hashlib.sha256(name.encode()).hexdigest(),
+        object_key=f"k-{name}",
+        deleted_at=deleted_at,
+    )
+    await add_run(
+        session, document, status=status, row_count=row_count, csv_columns=columns or ["a"]
+    )
+    return document
+
+
+def pending_run(document_id: UUID, workspace_id: UUID, job_kind: str, status: str) -> ProcessingRun:
+    return ProcessingRun(
+        id=uuid4(),
+        document_id=document_id,
+        origin_workspace_id=workspace_id,
+        job_kind=job_kind,
+        pipeline_version="2026.1",
+        status=status,
+    )
+
+
+def build_worker(
+    factory: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    *,
+    storage: ArtifactStorage | None = None,
+    extractor: FakeExtractor | None = None,
+    vision: FakeVisionProvider | None = None,
+) -> ProcessingWorker:
+    return ProcessingWorker(
+        factory,
+        storage or FakeStorage(),
+        extractor or FakeExtractor(),
+        settings,
+        FakeEmbeddingProvider(dimensions=settings.embedding_dimensions),
+        vision,
+    )
+
+
+async def seed_worker_document(
+    session: AsyncSession,
+    workspace_id: UUID,
+    *,
+    run_id: UUID,
+    lease_token: UUID,
+    pipeline_version: str,
+) -> Document:
+    document = await add_document(
+        session,
+        workspace_id,
+        filename="report.pdf",
+        media_type="application/pdf",
+        size_bytes=1024,
+        bucket="raw-documents",
+        object_key=f"workspaces/{workspace_id}/objects/{uuid4()}",
+    )
+    await add_run(
+        session,
+        document,
+        status=RUN_CHUNKING,
+        pipeline_version=pipeline_version,
+        id=run_id,
+        lease_token=lease_token,
+    )
+    return document
+
+
+async def persist_chunks(
+    worker: ProcessingWorker,
+    extractor: FakeExtractor,
+    document: Document,
+    run_id: UUID,
+    lease_token: UUID,
+) -> bool:
+    return await worker._persist_chunks(
+        run_id,
+        lease_token,
+        document,
+        extractor.extract(Path("unused.pdf"), media_type="application/pdf"),
+        artifact_key="artifact.json.gz",
+        manifest_key="manifest.json",
+        stored_images=[],
+    )
+
+
+async def add_indexed_chunk(
+    session: AsyncSession,
+    *,
+    settings: Settings,
+    workspace_id: UUID,
+    document_id: UUID,
+    run_id: UUID,
+    text: str,
+    ordinal: int = 0,
+    section: str = "Body",
+    page: int = 1,
+) -> None:
+    chunk_id = uuid4()
+    content_hash = hashlib.sha256(text.encode()).hexdigest()
+    session.add(
+        DocumentChunk(
+            id=chunk_id,
+            origin_workspace_id=workspace_id,
+            document_id=document_id,
+            processing_run_id=run_id,
+            ordinal=ordinal,
+            text=text,
+            token_count=len(text.split()),
+            content_hash=content_hash,
+            section_path=[section],
+            section_key=encode_section_key([section]),
+            is_heading_only=False,
+            page_numbers=[page],
+        )
+    )
+    await session.flush()
+    session.add(
+        ChunkEmbedding(
+            chunk_id=chunk_id,
+            embedding_profile=settings.embedding_profile,
+            origin_workspace_id=workspace_id,
+            document_id=document_id,
+            processing_run_id=run_id,
+            model=settings.embedding_model,
+            dimensions=settings.embedding_dimensions,
+            content_hash=content_hash,
+            status=EMBEDDING_INDEXED,
+        )
+    )
+
+
+async def copy_embedding(
+    factory: async_sessionmaker[AsyncSession], *, source_run: UUID, target_run: UUID
+) -> None:
+    async with factory() as session, session.begin():
+        await session.execute(
+            text(
+                "UPDATE chunk_embeddings SET embedding = "
+                "(SELECT embedding FROM chunk_embeddings "
+                "WHERE processing_run_id = :source LIMIT 1) "
+                "WHERE processing_run_id = :target"
+            ),
+            {"source": source_run, "target": target_run},
+        )
+
+
+def mock_embedding_client(settings: Settings) -> httpx.AsyncClient:
+    payload = {"data": [{"index": 0, "embedding": [1.0] * settings.embedding_dimensions}]}
+    return httpx.AsyncClient(
+        base_url="http://embedding.test/v1/",
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, json=payload)),
+    )
+
+
+Uploaded = tuple[
+    async_sessionmaker[AsyncSession],
+    UUID,
+    UUID,
+    dict[str, Any],
+    InMemoryObjectStorage,
+    ProcessingWorker,
+]
+
+
+async def upload_and_process(
+    pg: Postgres,
+    *,
+    filename: str,
+    content: bytes,
+    media_type: str,
+    vision: FakeVisionProvider | None = None,
+) -> Uploaded:
+    _, factory = pg
+    settings = postgres_settings(processing_temp_dir=Path("/tmp"))
+    storage = InMemoryObjectStorage()
+    worker = build_worker(
+        factory,
+        settings.model_copy(update={"processing_poll_interval_seconds": 0.0}),
+        storage=storage,
+        vision=vision,
+    )
+    async with api_client(factory, storage, settings) as client:
+        workspace_id, credentials = await seed_owner_now(factory)
+        headers = await login(client, credentials)
+        body = await upload_document(
+            client,
+            workspace_id,
+            headers,
+            filename=filename,
+            content=content,
+            media_type=media_type,
+        )
+    return factory, workspace_id, UUID(body["id"]), body, storage, worker
+
+
+async def test_concurrent_identical_uploads_converge_in_postgresql(pg: Postgres) -> None:
+    from tests.document_samples import pdf_bytes
+
+    _, factory = pg
+    settings = postgres_settings()
+    storage = InMemoryObjectStorage()
+
+    async with api_client(factory, storage, settings) as client:
+        workspace_id, credentials = await seed_owner_now(factory)
+        headers = await login(client, credentials)
+        content = pdf_bytes()
+        responses = await asyncio.gather(
+            *(
+                client.post(
+                    f"/v1/workspaces/{workspace_id}/documents",
+                    headers=headers,
+                    files={"file": ("report.pdf", content, "application/pdf")},
                 )
+                for _ in range(2)
             )
+        )
 
         assert sorted(response.status_code for response in responses) == [200, 202], [
             response.text for response in responses
@@ -176,203 +570,70 @@ async def test_concurrent_identical_uploads_converge_in_postgresql() -> None:
         async with factory() as session:
             assert await session.scalar(select(func.count()).select_from(Document)) == 1
             assert await session.scalar(select(func.count()).select_from(ProcessingRun)) == 1
-    finally:
-        application.dependency_overrides.clear()
-        async with factory() as session:
-            await clear_database(session)
-        await engine.dispose()
 
 
 async def test_chunk_and_embedding_rows_commit_in_foreign_key_order(
-    settings: Settings,
+    pg: Postgres, settings: Settings
 ) -> None:
-    engine = create_async_engine(database_url(), pool_pre_ping=True)
-    factory = async_sessionmaker(engine, expire_on_commit=False)
+    _, factory = pg
     worker_settings = settings.model_copy(update={"database_url": database_url()})
     extractor = FakeExtractor()
-    worker = ProcessingWorker(
-        factory,
-        FakeStorage(),
-        extractor,
-        worker_settings,
-        FakeEmbeddingProvider(dimensions=worker_settings.embedding_dimensions),
-    )
+    worker = build_worker(factory, worker_settings, extractor=extractor)
     run_id, lease_token = uuid4(), uuid4()
-    try:
-        async with factory() as session:
-            await clear_database(session)
-            user = User(username="chunking", password_hash=hash_password("pw-12345678"))
-            workspace = Workspace(slug="chunking", name="Chunking")
-            session.add_all([user, workspace])
-            await session.flush()
-            document = Document(
-                id=uuid4(),
-                origin_workspace_id=workspace.id,
-                original_filename="report.pdf",
-                detected_media_type="application/pdf",
-                size_bytes=1024,
-                sha256="a" * 64,
-                bucket="raw-documents",
-                object_key=f"workspaces/{workspace.id}/objects/{uuid4()}",
-            )
-            session.add(document)
-            await session.flush()
-            session.add(
-                DocumentWorkspace(
-                    workspace_id=document.origin_workspace_id,
-                    document_id=document.id,
-                    filename=document.original_filename,
-                )
-            )
-            session.add(
-                ProcessingRun(
-                    id=run_id,
-                    origin_workspace_id=workspace.id,
-                    document_id=document.id,
-                    job_kind=JOB_EXTRACT,
-                    pipeline_version=worker_settings.pipeline_version,
-                    status=RUN_CHUNKING,
-                    lease_token=lease_token,
-                )
-            )
-            document.active_processing_run_id = run_id
-            await session.commit()
 
-        persisted = await worker._persist_chunks(
-            run_id,
-            lease_token,
-            document,
-            extractor.extract(Path("unused.pdf"), media_type="application/pdf"),
-            artifact_key="artifact.json.gz",
-            manifest_key="manifest.json",
-            stored_images=[],
+    async with factory() as session:
+        user = User(username="chunking", password_hash=hash_password("pw-12345678"))
+        workspace = Workspace(slug="chunking", name="Chunking")
+        session.add_all([user, workspace])
+        await session.flush()
+        document = await seed_worker_document(
+            session,
+            workspace.id,
+            run_id=run_id,
+            lease_token=lease_token,
+            pipeline_version=worker_settings.pipeline_version,
         )
+        await session.commit()
 
-        async with factory() as session:
-            run = await session.get(ProcessingRun, run_id)
-            chunks = (
-                await session.scalars(
-                    select(DocumentChunk).where(DocumentChunk.processing_run_id == run_id)
-                )
-            ).all()
-        assert persisted is True
-        assert run is not None
-        assert run.status == RUN_EMBEDDING
-        assert [chunk.ordinal for chunk in chunks] == sorted(chunk.ordinal for chunk in chunks)
-    finally:
-        async with factory() as session:
-            await clear_database(session)
-        await engine.dispose()
+    persisted = await persist_chunks(worker, extractor, document, run_id, lease_token)
 
-
-def reader_url(url: str, role: str) -> str:
-    parts = urlsplit(url)
-    return urlunsplit(parts._replace(netloc=f"{role}:rls-probe@{parts.hostname}:{parts.port}"))
-
-
-def scope_literal(*workspace_ids: UUID) -> str:
-    return "{" + ",".join(str(workspace_id) for workspace_id in workspace_ids) + "}"
-
-
-async def test_rls_scopes_csv_rows_to_the_reader_workspace() -> None:
-    engine = create_async_engine(database_url())
-    role = "rls_probe_reader"
-    reader: AsyncEngine | None = None
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text(f"drop role if exists {role}"))
-            await conn.execute(text(f"create role {role} login password 'rls-probe'"))
-            await conn.execute(text(f"grant usage on schema public to {role}"))
-            await conn.execute(
-                text(
-                    "grant select on document_rows, documents, "
-                    f"document_workspaces, processing_runs to {role}"
-                )
+    async with factory() as session:
+        run = await session.get(ProcessingRun, run_id)
+        chunks = (
+            await session.scalars(
+                select(DocumentChunk).where(DocumentChunk.processing_run_id == run_id)
             )
+        ).all()
+    assert persisted is True
+    assert run is not None
+    assert run.status == RUN_EMBEDDING
+    assert [chunk.ordinal for chunk in chunks] == sorted(chunk.ordinal for chunk in chunks)
 
-        factory = async_sessionmaker(engine, expire_on_commit=False)
+
+async def test_rls_scopes_csv_rows_to_the_reader_workspace(pg: Postgres) -> None:
+    engine, factory = pg
+    role = "rls_probe_reader"
+    async with reader_role(engine, role) as reader:
         async with factory() as session:
-            await clear_database(session)
             first, _ = await seed_owner(session, slug="alpha", username="alice")
             second, _ = await seed_owner(session, slug="beta", username="bob")
-            document = Document(
-                origin_workspace_id=first,
-                original_filename="s.csv",
-                detected_media_type="text/csv",
-                size_bytes=10,
-                sha256="a" * 64,
-                bucket="raw",
-                object_key="k",
+            document = await add_document(session, first, filename="s.csv")
+            run = await add_run(session, document, activate=False)
+            other_document = await add_document(
+                session, second, filename="other.csv", sha256="e" * 64, object_key="other"
             )
-            session.add(document)
-            await session.flush()
-            session.add(
-                DocumentWorkspace(
-                    workspace_id=document.origin_workspace_id,
-                    document_id=document.id,
-                    filename=document.original_filename,
-                )
-            )
-            run = ProcessingRun(
-                document_id=document.id,
-                origin_workspace_id=first,
-                job_kind="extract",
-                pipeline_version="2026.1",
-                status="ready",
-            )
-            session.add(run)
-            other_document = Document(
-                origin_workspace_id=second,
-                original_filename="other.csv",
-                detected_media_type="text/csv",
-                size_bytes=10,
-                sha256="e" * 64,
-                bucket="raw",
-                object_key="other",
-            )
-            session.add(other_document)
-            await session.flush()
-            session.add(
-                DocumentWorkspace(
-                    workspace_id=second,
-                    document_id=other_document.id,
-                    filename=other_document.original_filename,
-                )
-            )
-            other_run = ProcessingRun(
-                document_id=other_document.id,
-                origin_workspace_id=second,
-                job_kind="extract",
-                pipeline_version="2026.1",
-                status="ready",
-            )
-            session.add(other_run)
-            await session.flush()
+            other_run = await add_run(session, other_document, activate=False)
             session.add_all(
                 [
-                    DocumentRow(
-                        origin_workspace_id=first,
-                        document_id=document.id,
-                        processing_run_id=run.id,
-                        row_number=number,
-                        data={"status": "OPEN"},
-                    )
+                    document_row(first, document, run, number, {"status": "OPEN"})
                     for number in (1, 2, 3)
                 ]
                 + [
-                    DocumentRow(
-                        origin_workspace_id=second,
-                        document_id=other_document.id,
-                        processing_run_id=other_run.id,
-                        row_number=number,
-                        data={"status": "OPEN"},
-                    )
+                    document_row(second, other_document, other_run, number, {"status": "OPEN"})
                     for number in (4, 5)
                 ]
             )
             await session.commit()
-
-        reader = create_async_engine(reader_url(database_url(), role))
 
         async def visible_rows(scope: str | None) -> int:
             async with reader.connect() as conn:
@@ -391,85 +652,19 @@ async def test_rls_scopes_csv_rows_to_the_reader_workspace() -> None:
         assert await visible_rows(scope_literal(second)) == 2
         assert await visible_rows(scope_literal(first, second)) == 5
         assert await visible_rows("{}") == 0
-    finally:
-        if reader is not None:
-            await reader.dispose()
-        async with engine.connect() as conn:
-            await conn.execute(
-                text(
-                    f"revoke all on document_rows, documents, document_workspaces, processing_runs "
-                    f"from {role}"
-                )
-            )
-            await conn.execute(text(f"revoke usage on schema public from {role}"))
-            await conn.commit()
-        async with engine.begin() as conn:
-            await conn.execute(text(f"drop role if exists {role}"))
-        async with async_sessionmaker(engine, expire_on_commit=False)() as session:
-            await clear_database(session)
-        await engine.dispose()
 
 
-async def test_the_reader_role_cannot_write_or_reach_other_tables() -> None:
-    engine = create_async_engine(database_url())
+async def test_the_reader_role_cannot_write_or_reach_other_tables(pg: Postgres) -> None:
+    engine, factory = pg
     role = "rls_probe_writer"
-    reader: AsyncEngine | None = None
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text(f"drop role if exists {role}"))
-            await conn.execute(text(f"create role {role} login password 'rls-probe'"))
-            await conn.execute(text(f"grant usage on schema public to {role}"))
-            await conn.execute(
-                text(
-                    "grant select on document_rows, documents, "
-                    f"document_workspaces, processing_runs to {role}"
-                )
-            )
-
-        factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with reader_role(engine, role) as reader:
         async with factory() as session:
-            await clear_database(session)
             workspace, _ = await seed_owner(session, slug="gamma", username="carol")
-            document = Document(
-                origin_workspace_id=workspace,
-                original_filename="s.csv",
-                detected_media_type="text/csv",
-                size_bytes=10,
-                sha256="b" * 64,
-                bucket="raw",
-                object_key="k",
-            )
-            session.add(document)
-            await session.flush()
-            session.add(
-                DocumentWorkspace(
-                    workspace_id=document.origin_workspace_id,
-                    document_id=document.id,
-                    filename=document.original_filename,
-                )
-            )
-            run = ProcessingRun(
-                document_id=document.id,
-                origin_workspace_id=workspace,
-                job_kind="extract",
-                pipeline_version="2026.1",
-                status="ready",
-            )
-            session.add(run)
-            await session.flush()
-            document.active_processing_run_id = run.id
-            session.add(
-                DocumentRow(
-                    origin_workspace_id=workspace,
-                    document_id=document.id,
-                    processing_run_id=run.id,
-                    row_number=1,
-                    data={"status": "OPEN"},
-                )
-            )
+            document = await add_document(session, workspace, filename="s.csv", sha256="b" * 64)
+            run = await add_run(session, document)
+            session.add(document_row(workspace, document, run, 1, {"status": "OPEN"}))
             await session.commit()
 
-        reader = create_async_engine(reader_url(database_url(), role))
         statements = [
             "insert into document_rows (id, origin_workspace_id, document_id, "
             "processing_run_id, row_number, data, created_at) values "
@@ -490,132 +685,49 @@ async def test_the_reader_role_cannot_write_or_reach_other_tables() -> None:
                 with pytest.raises(DBAPIError):
                     await conn.execute(text(statement))
                 await conn.rollback()
-    finally:
-        if reader is not None:
-            await reader.dispose()
-        async with engine.connect() as conn:
-            await conn.execute(
-                text(
-                    f"revoke all on document_rows, documents, document_workspaces, processing_runs "
-                    f"from {role}"
-                )
-            )
-            await conn.execute(text(f"revoke usage on schema public from {role}"))
-            await conn.commit()
-        async with engine.begin() as conn:
-            await conn.execute(text(f"drop role if exists {role}"))
-        async with async_sessionmaker(engine, expire_on_commit=False)() as session:
-            await clear_database(session)
-        await engine.dispose()
 
 
-async def test_a_connection_that_can_bypass_rls_is_refused() -> None:
-    engine = create_async_engine(database_url())
-    try:
-        role = RowQuery(engine, statement_timeout_ms=1_000, max_result_rows=10)
-        async with engine.connect() as conn:
-            is_superuser = await conn.scalar(
-                text("select rolsuper from pg_roles where rolname = current_user")
-            )
-        if not is_superuser:
-            pytest.skip("The application role is not a superuser on this server")
-        with pytest.raises(RowQueryError, match="bypass"):
-            await role.verify_reader()
-    finally:
-        await engine.dispose()
+async def test_a_connection_that_can_bypass_rls_is_refused(pg: Postgres) -> None:
+    engine, _ = pg
+    role = RowQuery(engine, statement_timeout_ms=1_000, max_result_rows=10)
+    async with engine.connect() as conn:
+        is_superuser = await conn.scalar(
+            text("select rolsuper from pg_roles where rolname = current_user")
+        )
+    if not is_superuser:
+        pytest.skip("The application role is not a superuser on this server")
+    with pytest.raises(RowQueryError, match="bypass"):
+        await role.verify_reader()
 
 
-async def test_a_plain_reader_role_passes_the_guard() -> None:
-    engine = create_async_engine(database_url())
+async def test_a_plain_reader_role_passes_the_guard(pg: Postgres) -> None:
+    engine, _ = pg
     role = "rls_probe_ok"
-    reader: AsyncEngine | None = None
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text(f"drop role if exists {role}"))
-            await conn.execute(text(f"create role {role} login password 'rls-probe'"))
-            await conn.execute(text(f"grant usage on schema public to {role}"))
-        reader = create_async_engine(reader_url(database_url(), role))
+    async with reader_role(engine, role, grant_rows=False) as reader:
         query = RowQuery(reader, statement_timeout_ms=1_000, max_result_rows=10)
         await query.verify_reader()
-    finally:
-        if reader is not None:
-            await reader.dispose()
-        async with engine.connect() as conn:
-            await conn.execute(text(f"revoke usage on schema public from {role}"))
-            await conn.commit()
-        async with engine.begin() as conn:
-            await conn.execute(text(f"drop role if exists {role}"))
-        await engine.dispose()
 
 
-async def test_rows_survive_the_limit_wrapper_and_render_with_column_names() -> None:
-    engine = create_async_engine(database_url())
+async def test_rows_survive_the_limit_wrapper_and_render_with_column_names(
+    pg: Postgres,
+) -> None:
+    engine, factory = pg
     role = "rls_probe_run"
-    reader: AsyncEngine | None = None
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text(f"drop role if exists {role}"))
-            await conn.execute(text(f"create role {role} login password 'rls-probe'"))
-            await conn.execute(text(f"grant usage on schema public to {role}"))
-            await conn.execute(
-                text(
-                    "grant select on document_rows, documents, "
-                    f"document_workspaces, processing_runs to {role}"
-                )
-            )
-
-        factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with reader_role(engine, role) as reader:
         async with factory() as session:
-            await clear_database(session)
             workspace, _ = await seed_owner(session, slug="rows", username="dana")
-            document = Document(
-                origin_workspace_id=workspace,
-                original_filename="sales.csv",
-                detected_media_type="text/csv",
-                size_bytes=10,
-                sha256="d" * 64,
-                bucket="raw",
-                object_key="k",
-            )
-            session.add(document)
-            await session.flush()
-            session.add(
-                DocumentWorkspace(
-                    workspace_id=document.origin_workspace_id,
-                    document_id=document.id,
-                    filename=document.original_filename,
-                )
-            )
-            run = ProcessingRun(
-                document_id=document.id,
-                origin_workspace_id=workspace,
-                job_kind="extract",
-                pipeline_version="2026.1",
-                status="ready",
-                csv_columns=["id", "status", "amount"],
-            )
-            session.add(run)
-            await session.flush()
-            document.active_processing_run_id = run.id
+            document = await add_document(session, workspace, filename="sales.csv", sha256="d" * 64)
+            run = await add_run(session, document, csv_columns=["id", "status", "amount"])
             session.add_all(
-                [
-                    DocumentRow(
-                        origin_workspace_id=workspace,
-                        document_id=document.id,
-                        processing_run_id=run.id,
-                        row_number=number,
-                        data=data,
-                    )
-                    for number, data in (
-                        (1, {"id": "1", "status": "OPEN", "amount": "1500"}),
-                        (2, {"id": "2", "status": "CLOSED", "amount": "250"}),
-                        (3, {"id": "3", "status": "OPEN", "amount": "9800"}),
-                    )
-                ]
+                document_row(workspace, document, run, number, data)
+                for number, data in (
+                    (1, {"id": "1", "status": "OPEN", "amount": "1500"}),
+                    (2, {"id": "2", "status": "CLOSED", "amount": "250"}),
+                    (3, {"id": "3", "status": "OPEN", "amount": "9800"}),
+                )
             )
             await session.commit()
 
-        reader = create_async_engine(reader_url(database_url(), role))
         query = RowQuery(reader, statement_timeout_ms=5_000, max_result_rows=200)
         catalogue_reader = CatalogueReader(factory)
         scope = (workspace,)
@@ -664,86 +776,23 @@ async def test_rows_survive_the_limit_wrapper_and_render_with_column_names() -> 
         assert [entry.filename for entry in catalogue.entries] == ["sales.csv"]
         assert sorted(catalogue.entries[0].columns) == ["amount", "id", "status"]
         assert catalogue.hidden == 0
-    finally:
-        if reader is not None:
-            await reader.dispose()
-        async with engine.connect() as conn:
-            await conn.execute(
-                text(
-                    f"revoke all on document_rows, documents, document_workspaces, processing_runs "
-                    f"from {role}"
-                )
-            )
-            await conn.execute(text(f"revoke usage on schema public from {role}"))
-            await conn.commit()
-        async with engine.begin() as conn:
-            await conn.execute(text(f"drop role if exists {role}"))
-        async with async_sessionmaker(engine, expire_on_commit=False)() as session:
-            await clear_database(session)
-        await engine.dispose()
 
 
-async def test_the_catalogue_is_scoped_and_the_model_cannot_name_processing_runs() -> None:
-    engine = create_async_engine(database_url())
+async def test_the_catalogue_is_scoped_and_the_model_cannot_name_processing_runs(
+    pg: Postgres,
+) -> None:
+    engine, factory = pg
     role = "rls_probe_catalogue"
-    reader: AsyncEngine | None = None
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text(f"drop role if exists {role}"))
-            await conn.execute(text(f"create role {role} login password 'rls-probe'"))
-            await conn.execute(text(f"grant usage on schema public to {role}"))
-            await conn.execute(
-                text(
-                    "grant select on document_rows, documents, "
-                    f"document_workspaces, processing_runs to {role}"
-                )
-            )
-
-        factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with reader_role(engine, role) as reader:
         async with factory() as session:
-            await clear_database(session)
             mine, _ = await seed_owner(session, slug="mine", username="mine")
             theirs, _ = await seed_owner(session, slug="theirs", username="theirs")
-            made: list[Document] = []
-            for workspace, name, columns in (
-                (mine, "sales.csv", ["id", "status", "amount"]),
-                (theirs, "theirs.csv", ["secret"]),
-            ):
-                document = Document(
-                    origin_workspace_id=workspace,
-                    original_filename=name,
-                    detected_media_type="text/csv",
-                    size_bytes=10,
-                    sha256=hashlib.sha256(name.encode()).hexdigest(),
-                    bucket="raw",
-                    object_key=f"k-{name}",
-                )
-                session.add(document)
-                await session.flush()
-                session.add(
-                    DocumentWorkspace(
-                        workspace_id=document.origin_workspace_id,
-                        document_id=document.id,
-                        filename=document.original_filename,
-                    )
-                )
-                run = ProcessingRun(
-                    document_id=document.id,
-                    origin_workspace_id=workspace,
-                    job_kind="extract",
-                    pipeline_version="2026.1",
-                    status="ready",
-                    row_count=1,
-                    csv_columns=columns,
-                )
-                session.add(run)
-                await session.flush()
-                document.active_processing_run_id = run.id
-                made.append(document)
+            mine_document = await add_catalogue_file(
+                session, mine, "sales.csv", columns=["id", "status", "amount"]
+            )
+            await add_catalogue_file(session, theirs, "theirs.csv", columns=["secret"])
             await session.commit()
-            mine_document = made[0]
 
-        reader = create_async_engine(reader_url(database_url(), role))
         query = RowQuery(reader, statement_timeout_ms=5_000, max_result_rows=200)
         catalogue_reader = CatalogueReader(factory)
 
@@ -764,43 +813,13 @@ async def test_the_catalogue_is_scoped_and_the_model_cannot_name_processing_runs
                 "select lease_token from processing_runs where document_id = :d",
                 workspace_ids=(mine,),
             )
-    finally:
-        if reader is not None:
-            await reader.dispose()
-        async with engine.connect() as conn:
-            await conn.execute(
-                text(
-                    f"revoke all on document_rows, documents, "
-                    f"document_workspaces, processing_runs from {role}"
-                )
-            )
-            await conn.execute(text(f"revoke usage on schema public from {role}"))
-            await conn.commit()
-        async with engine.begin() as conn:
-            await conn.execute(text(f"drop role if exists {role}"))
-        async with async_sessionmaker(engine, expire_on_commit=False)() as session:
-            await clear_database(session)
-        await engine.dispose()
 
 
-async def test_the_catalogue_omits_deleted_and_unfinished_documents() -> None:
-    engine = create_async_engine(database_url())
+async def test_the_catalogue_omits_deleted_and_unfinished_documents(pg: Postgres) -> None:
+    engine, factory = pg
     role = "rls_probe_inflight"
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text(f"drop role if exists {role}"))
-            await conn.execute(text(f"create role {role} login password 'rls-probe'"))
-            await conn.execute(text(f"grant usage on schema public to {role}"))
-            await conn.execute(
-                text(
-                    "grant select on document_rows, documents, "
-                    f"document_workspaces, processing_runs to {role}"
-                )
-            )
-
-        factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with reader_role(engine, role):
         async with factory() as session:
-            await clear_database(session)
             workspace, _ = await seed_owner(session, slug="mixed", username="mixed")
             now = datetime.now(UTC)
             for name, status, deleted in (
@@ -808,110 +827,28 @@ async def test_the_catalogue_omits_deleted_and_unfinished_documents() -> None:
                 ("gone.csv", "ready", now),
                 ("inflight.csv", "embedding", None),
             ):
-                document = Document(
-                    origin_workspace_id=workspace,
-                    original_filename=name,
-                    detected_media_type="text/csv",
-                    size_bytes=10,
-                    sha256=hashlib.sha256(name.encode()).hexdigest(),
-                    bucket="raw",
-                    object_key=f"k-{name}",
-                    deleted_at=deleted,
-                )
-                session.add(document)
-                await session.flush()
-                session.add(
-                    DocumentWorkspace(
-                        workspace_id=document.origin_workspace_id,
-                        document_id=document.id,
-                        filename=document.original_filename,
-                    )
-                )
-                run = ProcessingRun(
-                    document_id=document.id,
-                    origin_workspace_id=workspace,
-                    job_kind="extract",
-                    pipeline_version="2026.1",
+                await add_catalogue_file(
+                    session,
+                    workspace,
+                    name,
                     status=status,
                     row_count=5,
-                    csv_columns=["a"],
+                    deleted_at=deleted,
                 )
-                session.add(run)
-                await session.flush()
-                document.active_processing_run_id = run.id
             await session.commit()
 
-        catalogue_reader = CatalogueReader(factory)
-        catalogue = await catalogue_reader.queryable_files(workspace_ids=(workspace,))
+        catalogue = await CatalogueReader(factory).queryable_files(workspace_ids=(workspace,))
         assert [entry.filename for entry in catalogue.entries] == ["ready.csv"]
-    finally:
-        async with engine.connect() as conn:
-            await conn.execute(
-                text(
-                    f"revoke all on document_rows, documents, "
-                    f"document_workspaces, processing_runs from {role}"
-                )
-            )
-            await conn.execute(text(f"revoke usage on schema public from {role}"))
-            await conn.commit()
-        async with engine.begin() as conn:
-            await conn.execute(text(f"drop role if exists {role}"))
-        async with async_sessionmaker(engine, expire_on_commit=False)() as session:
-            await clear_database(session)
-        await engine.dispose()
 
 
-async def test_the_catalogue_reports_files_it_hid_and_pages_past_them() -> None:
-    engine = create_async_engine(database_url())
+async def test_the_catalogue_reports_files_it_hid_and_pages_past_them(pg: Postgres) -> None:
+    engine, factory = pg
     role = "rls_probe_paging"
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text(f"drop role if exists {role}"))
-            await conn.execute(text(f"create role {role} login password 'rls-probe'"))
-            await conn.execute(text(f"grant usage on schema public to {role}"))
-            await conn.execute(
-                text(
-                    "grant select on document_rows, documents, "
-                    f"document_workspaces, processing_runs to {role}"
-                )
-            )
-
-        factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with reader_role(engine, role):
         async with factory() as session:
-            await clear_database(session)
             workspace, _ = await seed_owner(session, slug="many", username="many")
             for index in range(5):
-                name = f"file-{index:02d}.csv"
-                document = Document(
-                    origin_workspace_id=workspace,
-                    original_filename=name,
-                    detected_media_type="text/csv",
-                    size_bytes=10,
-                    sha256=hashlib.sha256(name.encode()).hexdigest(),
-                    bucket="raw",
-                    object_key=f"k-{name}",
-                )
-                session.add(document)
-                await session.flush()
-                session.add(
-                    DocumentWorkspace(
-                        workspace_id=document.origin_workspace_id,
-                        document_id=document.id,
-                        filename=document.original_filename,
-                    )
-                )
-                run = ProcessingRun(
-                    document_id=document.id,
-                    origin_workspace_id=workspace,
-                    job_kind="extract",
-                    pipeline_version="2026.1",
-                    status="ready",
-                    row_count=1,
-                    csv_columns=["a"],
-                )
-                session.add(run)
-                await session.flush()
-                document.active_processing_run_id = run.id
+                await add_catalogue_file(session, workspace, f"file-{index:02d}.csv")
             await session.commit()
 
         catalogue_reader = CatalogueReader(factory)
@@ -940,257 +877,102 @@ async def test_the_catalogue_reports_files_it_hid_and_pages_past_them() -> None:
             workspace_ids=(workspace,), pattern="file-03"
         )
         assert [entry.filename for entry in exact.entries] == ["file-03.csv"]
-    finally:
-        async with engine.connect() as conn:
-            await conn.execute(
-                text(
-                    f"revoke all on document_rows, documents, "
-                    f"document_workspaces, processing_runs from {role}"
-                )
-            )
-            await conn.execute(text(f"revoke usage on schema public from {role}"))
-            await conn.commit()
-        async with engine.begin() as conn:
-            await conn.execute(text(f"drop role if exists {role}"))
-        async with async_sessionmaker(engine, expire_on_commit=False)() as session:
-            await clear_database(session)
-        await engine.dispose()
 
 
-class UploadAndProcessStorage(InMemoryObjectStorage):
-    def download_file(
-        self, destination: Path, *, bucket: str, key: str, max_bytes: int
-    ) -> DownloadResult:
-        data = self.objects[(bucket, key)]
-        if len(data) > max_bytes:
-            raise ObjectTooLargeError("too large")
-        Path(destination).write_bytes(data)
-        return DownloadResult(size_bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
-
-    def put_bytes(
-        self,
-        data: bytes,
-        *,
-        bucket: str,
-        key: str,
-        content_type: str,
-        content_encoding: str | None,
-        sha256: str,
-    ) -> None:
-        self.objects[(bucket, key)] = data
-
-    def delete_prefix(self, *, bucket: str, prefix: str) -> None:
-        for key in [k for (b, k) in self.objects if b == bucket and k.startswith(prefix)]:
-            del self.objects[(bucket, key)]
-
-
-async def test_a_csv_uploaded_over_http_lands_in_storage_then_rows() -> None:
+async def test_a_csv_uploaded_over_http_lands_in_storage_then_rows(pg: Postgres) -> None:
     from tests.document_samples import csv_bytes
 
-    engine = create_async_engine(database_url(), pool_pre_ping=True)
-    factory = async_sessionmaker(engine, expire_on_commit=False)
-    settings = get_settings().model_copy(
-        update={
-            "environment": "test",
-            "database_url": database_url(),
-            "processing_temp_dir": Path("/tmp"),
-            "antivirus_enabled": False,
-        }
+    factory, workspace_id, document_id, body, storage, worker = await upload_and_process(
+        pg, filename="sales.csv", content=csv_bytes(), media_type="text/csv"
     )
-    application = create_app(settings)
-    storage = UploadAndProcessStorage()
+    assert body["detected_media_type"] == "text/csv"
+    assert body["status"] == "processing"
 
-    async def override_session() -> AsyncIterator[AsyncSession]:
-        async with factory() as session:
-            yield session
+    async with factory() as session:
+        document = await session.get(Document, document_id)
+    assert document is not None
+    assert storage.objects[(document.bucket, document.object_key)] == csv_bytes()
 
-    application.dependency_overrides[get_settings] = lambda: settings
-    application.dependency_overrides[get_session] = override_session
-    application.dependency_overrides[get_object_storage] = lambda: storage
-    application.dependency_overrides[get_malware_scanner] = lambda: CleanScanner()
+    assert await worker.run_once() is True
 
-    worker_settings = settings.model_copy(update={"processing_poll_interval_seconds": 0.0})
-    worker = ProcessingWorker(
-        factory,
-        storage,
-        FakeExtractor(),
-        worker_settings,
-        FakeEmbeddingProvider(dimensions=worker_settings.embedding_dimensions),
-    )
-
-    try:
-        async with factory() as session:
-            await clear_database(session)
-            workspace_id, credentials = await seed_owner(session)
-
-        transport = httpx.ASGITransport(app=application)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            token = await client.post("/v1/auth/token", data=credentials)
-            assert token.status_code == 200
-            headers = {"Authorization": f"Bearer {token.json()['access_token']}"}
-            response = await client.post(
-                f"/v1/workspaces/{workspace_id}/documents",
-                headers=headers,
-                files={"file": ("sales.csv", csv_bytes(), "text/csv")},
-            )
-            assert response.status_code == 202, response.text
-            body = response.json()
-            assert body["detected_media_type"] == "text/csv"
-            assert body["status"] == "processing"
-
-        document_id = UUID(body["id"])
-        async with factory() as session:
-            document = await session.get(Document, document_id)
-        assert document is not None
-        assert storage.objects[(document.bucket, document.object_key)] == csv_bytes()
-
-        assert await worker.run_once() is True
-
-        async with factory() as session:
-            run = await session.scalar(
-                select(ProcessingRun).where(ProcessingRun.document_id == document_id)
-            )
-            rows = (
-                await session.scalars(
-                    select(DocumentRow).where(DocumentRow.document_id == document_id)
-                )
-            ).all()
-        assert run is not None
-        assert run.status == "ready"
-        assert run.row_count == 3
-        assert run.chunk_count == 0
-        assert run.csv_columns == [
-            {"sheet": "", "columns": ["id", "status", "amount", "currency"], "rows": 3}
-        ]
-
-        assert [row.row_number for row in rows] == [1, 2, 3]
-        assert rows[0].data == {
-            "id": "1001",
-            "status": "OPEN",
-            "amount": "1500.00",
-            "currency": "USD",
-        }
-
-        catalogue_reader = create_async_engine(database_url())
-        catalogue = RowQuery(
-            catalogue_reader,
-            statement_timeout_ms=5_000,
-            max_result_rows=100,
+    async with factory() as session:
+        run = await session.scalar(
+            select(ProcessingRun).where(ProcessingRun.document_id == document_id)
         )
+        rows = (
+            await session.scalars(select(DocumentRow).where(DocumentRow.document_id == document_id))
+        ).all()
+    assert run is not None
+    assert run.status == "ready"
+    assert run.row_count == 3
+    assert run.chunk_count == 0
+    assert run.csv_columns == [
+        {"sheet": "", "columns": ["id", "status", "amount", "currency"], "rows": 3}
+    ]
+
+    assert [row.row_number for row in rows] == [1, 2, 3]
+    assert rows[0].data == {
+        "id": "1001",
+        "status": "OPEN",
+        "amount": "1500.00",
+        "currency": "USD",
+    }
+
+    async with row_query():
         listed = await CatalogueReader(factory).queryable_files(workspace_ids=(workspace_id,))
         assert [entry.filename for entry in listed.entries] == ["sales.csv"]
         assert listed.entries[0].document_id == document_id
         assert sorted(listed.entries[0].columns) == ["amount", "currency", "id", "status"]
-        await catalogue.aclose()
-        await catalogue_reader.dispose()
-    finally:
-        async with factory() as session:
-            await clear_database(session)
-        await engine.dispose()
 
 
-async def test_an_xlsx_upload_lands_as_named_sheets_with_visuals() -> None:
+async def test_an_xlsx_upload_lands_as_named_sheets_with_visuals(pg: Postgres) -> None:
     from tests.document_samples import xlsx_visual_bytes
 
-    engine = create_async_engine(database_url(), pool_pre_ping=True)
-    factory = async_sessionmaker(engine, expire_on_commit=False)
-    settings = get_settings().model_copy(
-        update={
-            "environment": "test",
-            "database_url": database_url(),
-            "processing_temp_dir": Path("/tmp"),
-            "antivirus_enabled": False,
-        }
+    factory, workspace_id, document_id, body, _, worker = await upload_and_process(
+        pg,
+        filename="visual.xlsx",
+        content=xlsx_visual_bytes(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        vision=FakeVisionProvider(),
     )
-    application = create_app(settings)
-    storage = UploadAndProcessStorage()
-
-    async def override_session() -> AsyncIterator[AsyncSession]:
-        async with factory() as session:
-            yield session
-
-    application.dependency_overrides[get_settings] = lambda: settings
-    application.dependency_overrides[get_session] = override_session
-    application.dependency_overrides[get_object_storage] = lambda: storage
-    application.dependency_overrides[get_malware_scanner] = lambda: CleanScanner()
-
-    worker_settings = settings.model_copy(update={"processing_poll_interval_seconds": 0.0})
-    worker = ProcessingWorker(
-        factory,
-        storage,
-        FakeExtractor(),
-        worker_settings,
-        FakeEmbeddingProvider(dimensions=worker_settings.embedding_dimensions),
-        FakeVisionProvider(),
+    assert body["detected_media_type"] == (
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     )
+    assert body["status"] == "processing"
 
-    try:
-        async with factory() as session:
-            await clear_database(session)
-            workspace_id, credentials = await seed_owner(session)
+    assert await worker.run_once() is True
 
-        transport = httpx.ASGITransport(app=application)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            token = await client.post("/v1/auth/token", data=credentials)
-            assert token.status_code == 200
-            headers = {"Authorization": f"Bearer {token.json()['access_token']}"}
-            response = await client.post(
-                f"/v1/workspaces/{workspace_id}/documents",
-                headers=headers,
-                files={
-                    "file": (
-                        "visual.xlsx",
-                        xlsx_visual_bytes(),
-                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    )
-                },
-            )
-            assert response.status_code == 202, response.text
-            body = response.json()
-            assert body["detected_media_type"] == (
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-            )
-            assert body["status"] == "processing"
-
-        document_id = UUID(body["id"])
-        assert await worker.run_once() is True
-
-        async with factory() as session:
-            run = await session.scalar(
-                select(ProcessingRun).where(ProcessingRun.document_id == document_id)
-            )
-            rows = (
-                await session.scalars(
-                    select(DocumentRow)
-                    .where(DocumentRow.document_id == document_id)
-                    .order_by(DocumentRow.row_number)
-                )
-            ).all()
-            images = (
-                await session.scalars(
-                    select(DocumentImage).where(DocumentImage.document_id == document_id)
-                )
-            ).all()
-        assert run is not None
-        assert run.status == "ready"
-        assert run.row_count == 4
-        assert run.chunk_count == 0
-        assert run.csv_columns is not None
-        assert run.csv_columns[0]["sheet"] == "Data"
-        assert run.csv_columns[0]["columns"] == ["Month", "Revenue"]
-        assert run.csv_columns[0]["rows"] == 4
-
-        assert [row.sheet for row in rows] == ["Data"] * 4
-        assert rows[0].data == {"Month": "Jan", "Revenue": "100"}
-        assert sorted(image.ref for image in images) == ["chart-1", "picture-1"]
-        assert all(image.described for image in images)
-
-        catalogue_reader = create_async_engine(database_url())
-        catalogue = RowQuery(
-            catalogue_reader,
-            statement_timeout_ms=5_000,
-            max_result_rows=100,
+    async with factory() as session:
+        run = await session.scalar(
+            select(ProcessingRun).where(ProcessingRun.document_id == document_id)
         )
+        rows = (
+            await session.scalars(
+                select(DocumentRow)
+                .where(DocumentRow.document_id == document_id)
+                .order_by(DocumentRow.row_number)
+            )
+        ).all()
+        images = (
+            await session.scalars(
+                select(DocumentImage).where(DocumentImage.document_id == document_id)
+            )
+        ).all()
+    assert run is not None
+    assert run.status == "ready"
+    assert run.row_count == 4
+    assert run.chunk_count == 0
+    assert run.csv_columns is not None
+    assert run.csv_columns[0]["sheet"] == "Data"
+    assert run.csv_columns[0]["columns"] == ["Month", "Revenue"]
+    assert run.csv_columns[0]["rows"] == 4
+
+    assert [row.sheet for row in rows] == ["Data"] * 4
+    assert rows[0].data == {"Month": "Jan", "Revenue": "100"}
+    assert sorted(image.ref for image in images) == ["chart-1", "picture-1"]
+    assert all(image.described for image in images)
+
+    async with row_query() as catalogue:
         listed = await CatalogueReader(factory).queryable_files(workspace_ids=(workspace_id,))
         assert [entry.filename for entry in listed.entries] == ["visual.xlsx"]
         assert listed.entries[0].sheet == "Data"
@@ -1201,122 +983,68 @@ async def test_an_xlsx_upload_lands_as_named_sheets_with_visuals() -> None:
             workspace_ids=(workspace_id,),
         )
         assert [row.sheet for row in spanning.sources] == ["Data"] * 4
-        await catalogue.aclose()
-        await catalogue_reader.dispose()
-    finally:
-        async with factory() as session:
-            await clear_database(session)
-        await engine.dispose()
 
 
-async def test_a_row_query_is_served_by_the_document_index() -> None:
-    engine = create_async_engine(database_url())
-    factory = async_sessionmaker(engine, expire_on_commit=False)
-    try:
-        async with factory() as session:
-            await clear_database(session)
-            workspace, _ = await seed_owner(session, slug="indexprobe", username="indexprobe-user")
-            target = Document(
-                origin_workspace_id=workspace,
-                original_filename="target.csv",
-                detected_media_type="text/csv",
-                size_bytes=10,
-                sha256="1" * 64,
-                bucket="raw",
-                object_key="target",
-            )
-            session.add(target)
-            await session.flush()
-            session.add(
-                DocumentWorkspace(
-                    workspace_id=target.origin_workspace_id,
-                    document_id=target.id,
-                    filename=target.original_filename,
-                )
-            )
-            target_run = ProcessingRun(
-                document_id=target.id,
-                origin_workspace_id=workspace,
-                job_kind="extract",
-                pipeline_version="2026.1",
-                status="ready",
-                csv_columns=["region", "amount"],
-            )
-            session.add(target_run)
-            await session.flush()
-
-            for row_number in range(1, 21):
-                session.add(
-                    DocumentRow(
-                        origin_workspace_id=workspace,
-                        document_id=target.id,
-                        processing_run_id=target_run.id,
-                        row_number=row_number,
-                        data={"region": f"r{row_number % 7}", "amount": row_number},
-                    )
-                )
-
-            for index in range(5):
-                other = Document(
-                    origin_workspace_id=workspace,
-                    original_filename=f"other-{index}.csv",
-                    detected_media_type="text/csv",
-                    size_bytes=10,
-                    sha256=str(index + 2) * 64,
-                    bucket="raw",
-                    object_key=f"other-{index}",
-                )
-                session.add(other)
-                await session.flush()
-                session.add(
-                    DocumentWorkspace(
-                        workspace_id=other.origin_workspace_id,
-                        document_id=other.id,
-                        filename=other.original_filename,
-                    )
-                )
-                other_run = ProcessingRun(
-                    document_id=other.id,
-                    origin_workspace_id=workspace,
-                    job_kind="extract",
-                    pipeline_version="2026.1",
-                    status="ready",
-                    csv_columns=["region", "amount"],
-                )
-                session.add(other_run)
-                await session.flush()
-                session.add_all(
-                    DocumentRow(
-                        origin_workspace_id=workspace,
-                        document_id=other.id,
-                        processing_run_id=other_run.id,
-                        row_number=row_number,
-                        data={"region": "noise", "amount": row_number},
-                    )
-                    for row_number in range(1, 1_001)
-                )
-            await session.commit()
-
-        async with engine.begin() as conn:
-            await conn.execute(text("ANALYZE document_rows"))
-            plan = await conn.execute(
-                text(
-                    "EXPLAIN (FORMAT JSON) SELECT count(*) FROM document_rows "
-                    "WHERE document_id = :document_id AND data->>'region' = 'r1'"
-                ),
-                {"document_id": target.id},
-            )
-            node = plan.scalar_one()[0]["Plan"]
-            methods = _plan_methods(node)
-
-        assert "ix_document_rows_document_sheet" in methods, (
-            "the document_id index is no longer part of the plan; a per-file "
-            f"row query has fallen back to a scan ({methods})"
+async def test_a_row_query_is_served_by_the_document_index(pg: Postgres) -> None:
+    engine, factory = pg
+    async with factory() as session:
+        workspace, _ = await seed_owner(session, slug="indexprobe", username="indexprobe-user")
+        target = await add_document(
+            session, workspace, filename="target.csv", sha256="1" * 64, object_key="target"
         )
-    finally:
-        async with factory() as session:
-            await clear_database(session)
-        await engine.dispose()
+        target_run = await add_run(
+            session, target, activate=False, csv_columns=["region", "amount"]
+        )
+        for row_number in range(1, 21):
+            session.add(
+                DocumentRow(
+                    origin_workspace_id=workspace,
+                    document_id=target.id,
+                    processing_run_id=target_run.id,
+                    row_number=row_number,
+                    data={"region": f"r{row_number % 7}", "amount": row_number},
+                )
+            )
+
+        for index in range(5):
+            other = await add_document(
+                session,
+                workspace,
+                filename=f"other-{index}.csv",
+                sha256=str(index + 2) * 64,
+                object_key=f"other-{index}",
+            )
+            other_run = await add_run(
+                session, other, activate=False, csv_columns=["region", "amount"]
+            )
+            session.add_all(
+                DocumentRow(
+                    origin_workspace_id=workspace,
+                    document_id=other.id,
+                    processing_run_id=other_run.id,
+                    row_number=row_number,
+                    data={"region": "noise", "amount": row_number},
+                )
+                for row_number in range(1, 1_001)
+            )
+        await session.commit()
+
+    async with engine.begin() as conn:
+        await conn.execute(text("ANALYZE document_rows"))
+        plan = await conn.execute(
+            text(
+                "EXPLAIN (FORMAT JSON) SELECT count(*) FROM document_rows "
+                "WHERE document_id = :document_id AND data->>'region' = 'r1'"
+            ),
+            {"document_id": target.id},
+        )
+        node = plan.scalar_one()[0]["Plan"]
+        methods = _plan_methods(node)
+
+    assert "ix_document_rows_document_sheet" in methods, (
+        "the document_id index is no longer part of the plan; a per-file "
+        f"row query has fallen back to a scan ({methods})"
+    )
 
 
 def _plan_methods(node: Any) -> set[str]:
@@ -1336,441 +1064,264 @@ def _plan_methods(node: Any) -> set[str]:
     return found
 
 
-async def test_the_database_allows_only_one_in_flight_extract_per_document() -> None:
-    engine = create_async_engine(database_url())
-    factory = async_sessionmaker(engine, expire_on_commit=False)
-    try:
-        async with factory() as session:
-            await clear_database(session)
-            workspace_id = uuid4()
-            session.add(Workspace(id=workspace_id, slug="index-probe", name="Index probe"))
-            await session.flush()
-            document = Document(
-                origin_workspace_id=workspace_id,
-                original_filename="probe.pdf",
-                detected_media_type="application/pdf",
-                size_bytes=10,
-                sha256="a" * 64,
-                bucket="raw-documents",
-                object_key="probe",
+async def test_the_database_allows_only_one_in_flight_extract_per_document(
+    pg: Postgres,
+) -> None:
+    _, factory = pg
+    async with factory() as session:
+        workspace_id = uuid4()
+        session.add(Workspace(id=workspace_id, slug="index-probe", name="Index probe"))
+        await session.flush()
+        document = await add_document(
+            session,
+            workspace_id,
+            filename="probe.pdf",
+            media_type="application/pdf",
+            bucket="raw-documents",
+            object_key="probe",
+        )
+        document_id = document.id
+        session.add(pending_run(document_id, workspace_id, "extract", "queued"))
+        await session.commit()
+
+        session.add(pending_run(document_id, workspace_id, "extract", "extracting"))
+        with pytest.raises(DBAPIError, match="uq_processing_runs_one_active_extract"):
+            await session.commit()
+        await session.rollback()
+
+        first = await session.scalar(
+            select(ProcessingRun).where(
+                ProcessingRun.document_id == document_id,
+                ProcessingRun.job_kind == "extract",
             )
-            session.add(document)
-            await session.flush()
-            document_id = document.id
-            session.add(_run(document_id, workspace_id, "extract", "queued"))
-            await session.commit()
-
-            session.add(_run(document_id, workspace_id, "extract", "extracting"))
-            with pytest.raises(DBAPIError, match="uq_processing_runs_one_active_extract"):
-                await session.commit()
-            await session.rollback()
-
-            first = await session.scalar(
-                select(ProcessingRun).where(
-                    ProcessingRun.document_id == document_id,
-                    ProcessingRun.job_kind == "extract",
-                )
-            )
-            assert first is not None
-            first.status = "ready"
-            await session.commit()
-            session.add(_run(document_id, workspace_id, "extract", "queued"))
-            await session.commit()
-
-            await clear_database(session)
-    finally:
-        await engine.dispose()
+        )
+        assert first is not None
+        first.status = "ready"
+        await session.commit()
+        session.add(pending_run(document_id, workspace_id, "extract", "queued"))
+        await session.commit()
 
 
-def _run(document_id: UUID, workspace_id: UUID, job_kind: str, status: str) -> ProcessingRun:
-    return ProcessingRun(
-        id=uuid4(),
-        document_id=document_id,
-        origin_workspace_id=workspace_id,
-        job_kind=job_kind,
-        pipeline_version="2026.1",
-        status=status,
-    )
+class VectorCorpus(NamedTuple):
+    factory: async_sessionmaker[AsyncSession]
+    settings: Settings
+    workspace: Workspace
+    elsewhere: Workspace
+    document: Document
+    run_id: UUID
+    retriever: ContextRetriever
 
 
-async def test_vectors_live_in_postgres_and_search_serves_only_the_active_scoped_run() -> None:
-    engine = create_async_engine(database_url(), pool_pre_ping=True)
-    factory = async_sessionmaker(engine, expire_on_commit=False)
-    worker_settings = get_settings().model_copy(
-        update={
-            "environment": "test",
-            "database_url": database_url(),
-            "antivirus_enabled": False,
-        }
-    )
+@pytest_asyncio.fixture
+async def vector_corpus(pg: Postgres) -> AsyncIterator[VectorCorpus]:
+    engine, factory = pg
+    settings = postgres_settings()
     extractor = FakeExtractor(
         chunk_texts=["Alpha body paragraph.", "Beta body paragraph."],
     )
-    worker = ProcessingWorker(
-        factory,
-        FakeStorage(),
-        extractor,
-        worker_settings,
-        FakeEmbeddingProvider(dimensions=worker_settings.embedding_dimensions),
-    )
+    worker = build_worker(factory, settings, extractor=extractor)
     run_id, lease_token = uuid4(), uuid4()
+
+    async with factory() as session:
+        user = User(username="vectors", password_hash=hash_password("pw-12345678"))
+        workspace = Workspace(slug="vectors", name="Vectors")
+        elsewhere = Workspace(slug="elsewhere", name="Elsewhere")
+        session.add_all([user, workspace, elsewhere])
+        await session.flush()
+        document = await seed_worker_document(
+            session,
+            workspace.id,
+            run_id=run_id,
+            lease_token=lease_token,
+            pipeline_version=settings.pipeline_version,
+        )
+        await session.commit()
+
+    assert await persist_chunks(worker, extractor, document, run_id, lease_token)
+
+    async with factory() as session:
+        claimed = await session.get(ProcessingRun, run_id)
+    assert claimed is not None
+    await worker._process_embeddings(claimed, lease_token)
+
+    retriever = ContextRetriever(settings, engine, embedding_client=mock_embedding_client(settings))
     try:
-        async with factory() as session:
-            await clear_database(session)
-            user = User(username="vectors", password_hash=hash_password("pw-12345678"))
-            workspace = Workspace(slug="vectors", name="Vectors")
-            elsewhere = Workspace(slug="elsewhere", name="Elsewhere")
-            session.add_all([user, workspace, elsewhere])
-            await session.flush()
-            document = Document(
-                id=uuid4(),
-                origin_workspace_id=workspace.id,
-                original_filename="report.pdf",
-                detected_media_type="application/pdf",
-                size_bytes=1024,
-                sha256="a" * 64,
-                bucket="raw-documents",
-                object_key=f"workspaces/{workspace.id}/objects/{uuid4()}",
-            )
-            session.add(document)
-            await session.flush()
-            session.add(
-                DocumentWorkspace(
-                    workspace_id=workspace.id,
-                    document_id=document.id,
-                    filename=document.original_filename,
-                )
-            )
-            session.add(
-                ProcessingRun(
-                    id=run_id,
-                    origin_workspace_id=workspace.id,
-                    document_id=document.id,
-                    job_kind=JOB_EXTRACT,
-                    pipeline_version=worker_settings.pipeline_version,
-                    status=RUN_CHUNKING,
-                    lease_token=lease_token,
-                )
-            )
-            document.active_processing_run_id = run_id
-            await session.commit()
-
-        assert await worker._persist_chunks(
-            run_id,
-            lease_token,
-            document,
-            extractor.extract(Path("unused.pdf"), media_type="application/pdf"),
-            artifact_key="artifact.json.gz",
-            manifest_key="manifest.json",
-            stored_images=[],
-        )
-
-        async with factory() as session:
-            claimed = await session.get(ProcessingRun, run_id)
-        assert claimed is not None
-        await worker._process_embeddings(claimed, lease_token)
-
-        async with factory() as session:
-            active = await session.get(Document, document.id)
-            assert active is not None
-            vectors = (
-                await session.scalars(
-                    select(ChunkEmbedding).where(ChunkEmbedding.processing_run_id == run_id)
-                )
-            ).all()
-        assert active.active_processing_run_id == run_id, "activation ran"
-        assert len(vectors) == 2
-        assert all(vector.status == EMBEDDING_INDEXED for vector in vectors)
-
-        async with factory() as session:
-            installed = await session.scalar(
-                text("SELECT 1 FROM pg_indexes WHERE indexname = 'ix_chunk_embeddings_hnsw'")
-            )
-        assert installed == 1, "the HNSW index backs the ordering"
-
-        retriever = ContextRetriever(
-            worker_settings,
-            engine,
-            embedding_client=httpx.AsyncClient(
-                base_url="http://embedding.test/v1/",
-                transport=httpx.MockTransport(
-                    lambda _: httpx.Response(
-                        200,
-                        json={
-                            "data": [
-                                {
-                                    "index": 0,
-                                    "embedding": [1.0] * worker_settings.embedding_dimensions,
-                                }
-                            ]
-                        },
-                    )
-                ),
-            ),
-        )
-        try:
-            sources = await retriever.retrieve("alpha", [workspace.id], 5)
-            assert {source.text for source in sources} == {
-                "Alpha body paragraph.",
-                "Beta body paragraph.",
-            }
-            assert all(source.score == pytest.approx(1.0) for source in sources), (
-                "identical vectors sit at cosine distance zero"
-            )
-            assert all(source.workspace_id == workspace.id for source in sources)
-
-            elsewhere_sources = await retriever.retrieve("alpha", [elsewhere.id], 5)
-            assert elsewhere_sources == [], "a workspace without the link sees nothing"
-
-            other_document_id = uuid4()
-            other_run_id = uuid4()
-            other_text = "Other document paragraph."
-            async with factory() as session, session.begin():
-                other = Document(
-                    id=other_document_id,
-                    origin_workspace_id=workspace.id,
-                    original_filename="other.pdf",
-                    detected_media_type="application/pdf",
-                    size_bytes=1024,
-                    sha256="b" * 64,
-                    bucket="raw-documents",
-                    object_key=f"workspaces/{workspace.id}/objects/{uuid4()}",
-                )
-                session.add(other)
-                await session.flush()
-                session.add(
-                    DocumentWorkspace(
-                        workspace_id=workspace.id,
-                        document_id=other_document_id,
-                        filename="other.pdf",
-                    )
-                )
-                session.add(
-                    ProcessingRun(
-                        id=other_run_id,
-                        origin_workspace_id=workspace.id,
-                        document_id=other_document_id,
-                        job_kind=JOB_EXTRACT,
-                        pipeline_version=worker_settings.pipeline_version,
-                        status=RUN_READY,
-                        chunk_count=1,
-                        embedded_chunk_count=1,
-                        embedding_profile=worker_settings.embedding_profile,
-                        embedding_model=worker_settings.embedding_model,
-                        embedding_dimensions=worker_settings.embedding_dimensions,
-                    )
-                )
-                await session.flush()
-                other.active_processing_run_id = other_run_id
-                other_chunk_id = uuid4()
-                session.add(
-                    DocumentChunk(
-                        id=other_chunk_id,
-                        origin_workspace_id=workspace.id,
-                        document_id=other_document_id,
-                        processing_run_id=other_run_id,
-                        ordinal=0,
-                        text=other_text,
-                        token_count=len(other_text.split()),
-                        content_hash=hashlib.sha256(other_text.encode()).hexdigest(),
-                        section_path=["Other"],
-                        section_key=encode_section_key(["Other"]),
-                        is_heading_only=False,
-                        page_numbers=[1],
-                    )
-                )
-                await session.flush()
-                session.add(
-                    ChunkEmbedding(
-                        chunk_id=other_chunk_id,
-                        embedding_profile=worker_settings.embedding_profile,
-                        origin_workspace_id=workspace.id,
-                        document_id=other_document_id,
-                        processing_run_id=other_run_id,
-                        model=worker_settings.embedding_model,
-                        dimensions=worker_settings.embedding_dimensions,
-                        content_hash=hashlib.sha256(other_text.encode()).hexdigest(),
-                        status=EMBEDDING_INDEXED,
-                    )
-                )
-            async with factory() as session, session.begin():
-                await session.execute(
-                    text(
-                        "UPDATE chunk_embeddings SET embedding = "
-                        "(SELECT embedding FROM chunk_embeddings "
-                        "WHERE processing_run_id = :active_run LIMIT 1) "
-                        "WHERE processing_run_id = :other_run"
-                    ),
-                    {"active_run": run_id, "other_run": other_run_id},
-                )
-
-            scoped = await retriever.retrieve("alpha", [workspace.id], 5, document_id=document.id)
-            assert all(source.document_id == document.id for source in scoped)
-            assert other_text not in {source.text for source in scoped}
-
-            other_scoped = await retriever.retrieve(
-                "alpha", [workspace.id], 5, document_id=other_document_id
-            )
-            assert {source.text for source in other_scoped} == {other_text}
-
-            stale_run_id = uuid4()
-            stale_chunk_id = uuid4()
-            stale_text = "Stale superseded text."
-            async with factory() as session, session.begin():
-                session.add(
-                    ProcessingRun(
-                        id=stale_run_id,
-                        origin_workspace_id=workspace.id,
-                        document_id=document.id,
-                        job_kind=JOB_EXTRACT,
-                        pipeline_version=worker_settings.pipeline_version,
-                        status=RUN_READY,
-                    )
-                )
-                await session.flush()
-                session.add(
-                    DocumentChunk(
-                        id=stale_chunk_id,
-                        origin_workspace_id=workspace.id,
-                        document_id=document.id,
-                        processing_run_id=stale_run_id,
-                        ordinal=9,
-                        text=stale_text,
-                        token_count=len(stale_text.split()),
-                        content_hash=hashlib.sha256(stale_text.encode()).hexdigest(),
-                        section_path=["Body"],
-                        section_key=encode_section_key(["Body"]),
-                        is_heading_only=False,
-                        page_numbers=[2],
-                    )
-                )
-                await session.flush()
-                session.add(
-                    ChunkEmbedding(
-                        chunk_id=stale_chunk_id,
-                        embedding_profile=worker_settings.embedding_profile,
-                        origin_workspace_id=workspace.id,
-                        document_id=document.id,
-                        processing_run_id=stale_run_id,
-                        model=worker_settings.embedding_model,
-                        dimensions=worker_settings.embedding_dimensions,
-                        content_hash=hashlib.sha256(stale_text.encode()).hexdigest(),
-                        status=EMBEDDING_INDEXED,
-                    )
-                )
-            async with factory() as session, session.begin():
-                await session.execute(
-                    text(
-                        "UPDATE chunk_embeddings SET embedding = "
-                        "(SELECT embedding FROM chunk_embeddings "
-                        "WHERE processing_run_id = :active_run LIMIT 1) "
-                        "WHERE processing_run_id = :stale_run"
-                    ),
-                    {"active_run": run_id, "stale_run": stale_run_id},
-                )
-
-            sources = await retriever.retrieve("stale", [workspace.id], 5)
-            assert all(source.text != stale_text for source in sources), (
-                "the active-run join is what excludes a superseded run's vectors"
-            )
-        finally:
-            await retriever.aclose()
+        yield VectorCorpus(factory, settings, workspace, elsewhere, document, run_id, retriever)
     finally:
-        async with factory() as session:
-            await clear_database(session)
-        await engine.dispose()
+        await retriever.aclose()
 
 
-async def test_text_search_matches_literals_under_postgres() -> None:
-    engine = create_async_engine(database_url(), pool_pre_ping=True)
-    factory = async_sessionmaker(engine, expire_on_commit=False)
-    settings = get_settings().model_copy(
-        update={
-            "environment": "test",
-            "database_url": database_url(),
-            "antivirus_enabled": False,
-        }
+async def test_embeddings_are_indexed_and_activated_in_postgres(
+    vector_corpus: VectorCorpus,
+) -> None:
+    factory, _, _, _, document, run_id, _ = vector_corpus
+    async with factory() as session:
+        active = await session.get(Document, document.id)
+        vectors = (
+            await session.scalars(
+                select(ChunkEmbedding).where(ChunkEmbedding.processing_run_id == run_id)
+            )
+        ).all()
+    assert active is not None
+    assert active.active_processing_run_id == run_id, "activation ran"
+    assert len(vectors) == 2
+    assert all(vector.status == EMBEDDING_INDEXED for vector in vectors)
+
+    async with factory() as session:
+        installed = await session.scalar(
+            text("SELECT 1 FROM pg_indexes WHERE indexname = 'ix_chunk_embeddings_hnsw'")
+        )
+    assert installed == 1, "the HNSW index backs the ordering"
+
+
+async def test_vector_search_serves_only_the_active_scoped_run(
+    vector_corpus: VectorCorpus,
+) -> None:
+    _, _, workspace, elsewhere, _, _, retriever = vector_corpus
+    sources = await retriever.retrieve("alpha", [workspace.id], 5)
+    assert {source.text for source in sources} == {
+        "Alpha body paragraph.",
+        "Beta body paragraph.",
+    }
+    assert all(source.score == pytest.approx(1.0) for source in sources), (
+        "identical vectors sit at cosine distance zero"
     )
+    assert all(source.workspace_id == workspace.id for source in sources)
+
+    elsewhere_sources = await retriever.retrieve("alpha", [elsewhere.id], 5)
+    assert elsewhere_sources == [], "a workspace without the link sees nothing"
+
+
+async def test_vector_search_scopes_to_a_document(vector_corpus: VectorCorpus) -> None:
+    factory, settings, workspace, _, document, run_id, retriever = vector_corpus
+    other_text = "Other document paragraph."
+    async with factory() as session, session.begin():
+        other = await add_document(
+            session,
+            workspace.id,
+            filename="other.pdf",
+            media_type="application/pdf",
+            size_bytes=1024,
+            sha256="b" * 64,
+            bucket="raw-documents",
+            object_key=f"workspaces/{workspace.id}/objects/{uuid4()}",
+        )
+        other_run = await add_run(
+            session,
+            other,
+            status=RUN_READY,
+            pipeline_version=settings.pipeline_version,
+            chunk_count=1,
+            embedded_chunk_count=1,
+            embedding_profile=settings.embedding_profile,
+            embedding_model=settings.embedding_model,
+            embedding_dimensions=settings.embedding_dimensions,
+        )
+        await add_indexed_chunk(
+            session,
+            settings=settings,
+            workspace_id=workspace.id,
+            document_id=other.id,
+            run_id=other_run.id,
+            text=other_text,
+            section="Other",
+        )
+    await copy_embedding(factory, source_run=run_id, target_run=other_run.id)
+
+    scoped = await retriever.retrieve("alpha", [workspace.id], 5, document_id=document.id)
+    assert all(source.document_id == document.id for source in scoped)
+    assert other_text not in {source.text for source in scoped}
+
+    other_scoped = await retriever.retrieve("alpha", [workspace.id], 5, document_id=other.id)
+    assert {source.text for source in other_scoped} == {other_text}
+
+
+async def test_vector_search_excludes_superseded_runs(vector_corpus: VectorCorpus) -> None:
+    factory, settings, workspace, _, document, run_id, retriever = vector_corpus
+    stale_text = "Stale superseded text."
+    async with factory() as session, session.begin():
+        stale_run = await add_run(
+            session,
+            document,
+            status=RUN_READY,
+            pipeline_version=settings.pipeline_version,
+            activate=False,
+        )
+        await add_indexed_chunk(
+            session,
+            settings=settings,
+            workspace_id=workspace.id,
+            document_id=document.id,
+            run_id=stale_run.id,
+            text=stale_text,
+            ordinal=9,
+            page=2,
+        )
+    await copy_embedding(factory, source_run=run_id, target_run=stale_run.id)
+
+    sources = await retriever.retrieve("stale", [workspace.id], 5)
+    assert all(source.text != stale_text for source in sources), (
+        "the active-run join is what excludes a superseded run's vectors"
+    )
+
+
+async def test_text_search_matches_literals_under_postgres(pg: Postgres) -> None:
+    engine, factory = pg
+    settings = postgres_settings()
     workspace_id = uuid4()
-    document_id = uuid4()
-    run_id = uuid4()
     texts = [
         "Invoice INV-2024-001 was settled in March.",
         "Invoice INV-2024-002 is still overdue.",
     ]
-    try:
-        async with factory() as session:
-            await clear_database(session)
-            session.add(Workspace(id=workspace_id, slug="text-search", name="Text search"))
-            await session.flush()
-            document = Document(
-                id=document_id,
-                origin_workspace_id=workspace_id,
-                original_filename="invoices.pdf",
-                detected_media_type="application/pdf",
-                size_bytes=1024,
-                sha256="c" * 64,
-                bucket="raw-documents",
-                object_key=f"workspaces/{workspace_id}/objects/{uuid4()}",
-            )
-            session.add(document)
-            await session.flush()
+    async with factory() as session:
+        session.add(Workspace(id=workspace_id, slug="text-search", name="Text search"))
+        await session.flush()
+        document = await add_document(
+            session,
+            workspace_id,
+            filename="invoices.pdf",
+            media_type="application/pdf",
+            size_bytes=1024,
+            sha256="c" * 64,
+            bucket="raw-documents",
+            object_key=f"workspaces/{workspace_id}/objects/{uuid4()}",
+        )
+        run = await add_run(
+            session, document, status=RUN_READY, pipeline_version=settings.pipeline_version
+        )
+        for ordinal, chunk_text in enumerate(texts):
             session.add(
-                DocumentWorkspace(
-                    workspace_id=workspace_id,
-                    document_id=document_id,
-                    filename=document.original_filename,
-                )
-            )
-            session.add(
-                ProcessingRun(
-                    id=run_id,
+                DocumentChunk(
                     origin_workspace_id=workspace_id,
-                    document_id=document_id,
-                    job_kind=JOB_EXTRACT,
-                    pipeline_version=settings.pipeline_version,
-                    status=RUN_READY,
+                    document_id=document.id,
+                    processing_run_id=run.id,
+                    ordinal=ordinal,
+                    text=chunk_text,
+                    token_count=len(chunk_text.split()),
+                    content_hash=hashlib.sha256(chunk_text.encode()).hexdigest(),
+                    section_path=["Billing"],
+                    section_key=encode_section_key(["Billing"]),
+                    is_heading_only=False,
+                    page_numbers=[ordinal + 1],
                 )
             )
-            await session.flush()
-            document.active_processing_run_id = run_id
-            for ordinal, chunk_text in enumerate(texts):
-                session.add(
-                    DocumentChunk(
-                        origin_workspace_id=workspace_id,
-                        document_id=document_id,
-                        processing_run_id=run_id,
-                        ordinal=ordinal,
-                        text=chunk_text,
-                        token_count=len(chunk_text.split()),
-                        content_hash=hashlib.sha256(chunk_text.encode()).hexdigest(),
-                        section_path=["Billing"],
-                        section_key=encode_section_key(["Billing"]),
-                        is_heading_only=False,
-                        page_numbers=[ordinal + 1],
-                    )
-                )
-            await session.commit()
+        await session.commit()
 
-        retriever = ContextRetriever(settings, engine)
-        try:
-            matches = await retriever.search_text("INV-2024-001", [workspace_id], 10)
-            assert [source.text for source in matches] == [texts[0]]
+    retriever = ContextRetriever(settings, engine)
+    try:
+        matches = await retriever.search_text("INV-2024-001", [workspace_id], 10)
+        assert [source.text for source in matches] == [texts[0]]
 
-            lowered = await retriever.search_text("invoice inv-2024-001", [workspace_id], 10)
-            assert [source.text for source in lowered] == [texts[0]]
+        lowered = await retriever.search_text("invoice inv-2024-001", [workspace_id], 10)
+        assert [source.text for source in lowered] == [texts[0]]
 
-            if not await retriever._has_bm25():
-                pytest.skip("pg_search BM25 index is not available")
+        if not await retriever._has_bm25():
+            pytest.skip("pg_search BM25 index is not available")
 
-            terms = await retriever.search_text("settled March", [workspace_id], 10)
-            assert [source.text for source in terms] == [texts[0]]
+        terms = await retriever.search_text("settled March", [workspace_id], 10)
+        assert [source.text for source in terms] == [texts[0]]
 
-            assert await retriever.search_text("%", [workspace_id], 10) == []
-            assert await retriever.search_text("INV-2024-001", [uuid4()], 10) == []
-        finally:
-            await retriever.aclose()
+        assert await retriever.search_text("%", [workspace_id], 10) == []
+        assert await retriever.search_text("INV-2024-001", [uuid4()], 10) == []
     finally:
-        async with factory() as session:
-            await clear_database(session)
-        await engine.dispose()
+        await retriever.aclose()

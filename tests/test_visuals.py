@@ -5,6 +5,7 @@ from typing import Any, cast
 
 import pytest
 from httpx import AsyncClient
+from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agents.chat import ChatTurn, ToolCall
@@ -23,6 +24,8 @@ from app.visuals import (
     render_visual_svg,
     validate_visual_spec,
 )
+from app.visuals.renderer import _format_cell, _nice_ticks
+from app.visuals.spec import VisualSpec
 from tests.conftest import SeededEntities
 from tests.test_agent import FakeChatProvider, FakeRetriever, seed_retrieval_result
 from tests.test_agent_sessions import OWNER_PASSWORD, _login, _seed_model_config
@@ -245,6 +248,23 @@ def test_visual_spec_validation_rejects_malformed_inputs(
 ) -> None:
     with pytest.raises(VisualValidationError, match=expected_fragment):
         validate_visual_spec(bad_payload)
+
+
+def test_visuals_reject_extreme_floats_and_format_percent() -> None:
+    with pytest.raises(ValidationError):
+        VisualSpec.model_validate(
+            {
+                "kind": "bar",
+                "title": "Extreme",
+                "labels": ["A", "B"],
+                "series": [{"name": "S1", "values": [1e308, -1e308]}],
+            }
+        )
+    lo, hi, ticks = _nice_ticks(-1e308, 1e308)
+    assert len(ticks) >= 2
+    assert lo <= hi
+    assert _format_cell(12.0, "percent") == "12%"
+    assert _format_cell(12.5, "percent") == "12.5%"
 
 
 def test_svg_escapes_untrusted_text_and_truncates_large_static_tables() -> None:

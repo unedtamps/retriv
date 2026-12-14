@@ -96,6 +96,27 @@ MINIMAL: dict[type[BaseModel], BaseModel] = {
     QueryRowsOutput: QueryRowsOutput(),
 }
 
+# Nested payloads reused by both a model's own case and its parent's case.
+SIBLING_ITEM = VersionSiblingItem(
+    document_id="doc-1",
+    filename="contract-2024.pdf",
+    period_label="FY2024",
+    version_label="v1",
+    version_rank=1,
+    is_latest=False,
+    is_current=True,
+)
+IMAGE_ITEM = DocumentImageItem(
+    image_id="img-1",
+    ref="page-1-image-1",
+    page_number=1,
+    media_type="image/png",
+    size_bytes=45_678,
+    caption="Figure 1: Revenue by quarter",
+    described=True,
+    description="A bar chart showing quarterly revenue.",
+)
+
 POPULATED: dict[type[BaseModel], BaseModel] = {
     WorkspaceItem: WorkspaceItem(
         workspace_id="ws-1",
@@ -172,15 +193,7 @@ POPULATED: dict[type[BaseModel], BaseModel] = {
             ),
         ],
     ),
-    VersionSiblingItem: VersionSiblingItem(
-        document_id="doc-1",
-        filename="contract-2024.pdf",
-        period_label="FY2024",
-        version_label="v1",
-        version_rank=1,
-        is_latest=False,
-        is_current=True,
-    ),
+    VersionSiblingItem: SIBLING_ITEM,
     QueryableTableInfo: QueryableTableInfo(
         sheet="Sheet1", columns=["date", "amount"], row_count=500
     ),
@@ -208,17 +221,7 @@ POPULATED: dict[type[BaseModel], BaseModel] = {
         version_group_name="MSA",
         version_relation="supersedes",
         version_is_latest=True,
-        version_siblings=[
-            VersionSiblingItem(
-                document_id="doc-1",
-                filename="contract-2024.pdf",
-                period_label="FY2024",
-                version_label="v1",
-                version_rank=1,
-                is_latest=False,
-                is_current=True,
-            )
-        ],
+        version_siblings=[SIBLING_ITEM],
         row_stored=False,
         queryable=True,
         chunks=120,
@@ -281,32 +284,12 @@ POPULATED: dict[type[BaseModel], BaseModel] = {
         hidden=2,
         queryable=True,
     ),
-    DocumentImageItem: DocumentImageItem(
-        image_id="img-1",
-        ref="page-1-image-1",
-        page_number=1,
-        media_type="image/png",
-        size_bytes=45_678,
-        caption="Figure 1: Revenue by quarter",
-        described=True,
-        description="A bar chart showing quarterly revenue.",
-    ),
+    DocumentImageItem: IMAGE_ITEM,
     ListImagesOutput: ListImagesOutput(
         document_id="doc-1",
         workspace_id="ws-1",
         filename="annual-report.pdf",
-        images=[
-            DocumentImageItem(
-                image_id="img-1",
-                ref="page-1-image-1",
-                page_number=1,
-                media_type="image/png",
-                size_bytes=45_678,
-                caption="Figure 1: Revenue by quarter",
-                described=True,
-                description="A bar chart showing quarterly revenue.",
-            )
-        ],
+        images=[IMAGE_ITEM],
     ),
     DocumentLinkOutput: DocumentLinkOutput(
         document_id="doc-1",
@@ -517,13 +500,11 @@ def test_output_model_schema_is_a_clean_object(model: type[BaseModel]) -> None:
 
 
 @pytest.mark.parametrize("model", OUTPUT_MODELS, ids=lambda model: model.__name__)
-def test_output_model_round_trips_minimal_instance(model: type[BaseModel]) -> None:
-    _assert_round_trip(model, MINIMAL[model])
-
-
-@pytest.mark.parametrize("model", OUTPUT_MODELS, ids=lambda model: model.__name__)
-def test_output_model_round_trips_populated_instance(model: type[BaseModel]) -> None:
-    _assert_round_trip(model, POPULATED[model])
+@pytest.mark.parametrize("instances", [MINIMAL, POPULATED], ids=["minimal", "populated"])
+def test_output_model_round_trips_instance(
+    model: type[BaseModel], instances: dict[type[BaseModel], BaseModel]
+) -> None:
+    _assert_round_trip(model, instances[model])
 
 
 @pytest.mark.parametrize("model", OUTPUT_MODELS, ids=lambda model: model.__name__)

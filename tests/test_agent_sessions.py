@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any, cast
+from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID
 
 import httpx
-import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -25,65 +25,23 @@ from app.db.models import (
     AGENT_MESSAGE_USER,
     AGENT_RUN_CANCELLED,
     AGENT_RUN_COMPLETED,
+    AGENT_RUN_FAILED,
     AGENT_RUN_RUNNING,
     AgentMessage,
-    AgentModelSetting,
     AgentRun,
     AgentRunEvent,
     AgentSession,
 )
-from app.infrastructure.storage import ArtifactStorage, ObjectStorage
-from app.mcp.runtime import McpRuntime
-from app.retrieval.context import ContextRetriever
-from app.retrieval.navigation import DocumentNavigator
-from app.retrieval.sql import CatalogueReader
-from tests.conftest import SeededEntities
+from tests.conftest import InMemoryObjectStorage, SeededEntities
+from tests.helpers import login_headers, make_mcp_runtime, seed_model_config
 from tests.test_agent import FakeChatProvider, FakeRetriever, seed_retrieval_result
 
 OWNER_PASSWORD = "correct-horse-battery-staple"
 OUTSIDER_PASSWORD = "another-correct-password"
 
-
-async def _login(client: httpx.AsyncClient, username: str, password: str) -> dict[str, str]:
-    response = await client.post(
-        "/v1/auth/token",
-        data={"username": username, "password": password},
-    )
-    assert response.status_code == 200, response.text
-    return {"Authorization": f"Bearer {response.json()['access_token']}"}
-
-
-async def _seed_model_config(db_session_factory: async_sessionmaker[AsyncSession]) -> None:
-    async with db_session_factory() as db:
-        existing = await db.get(AgentModelSetting, 1)
-        if existing is None:
-            db.add(
-                AgentModelSetting(
-                    id=1,
-                    provider="custom",
-                    base_url="https://models.example/v1",
-                    api_key="test-key",
-                    model="test-model",
-                )
-            )
-            await db.commit()
-
-
-def _runtime(
-    settings: Settings,
-    session_factory: async_sessionmaker[AsyncSession],
-    retriever: ContextRetriever,
-) -> McpRuntime:
-    return McpRuntime(
-        settings=settings,
-        session_factory=session_factory,
-        retriever=retriever,
-        navigator=cast(DocumentNavigator, None),
-        row_query=None,
-        catalogue_reader=cast(CatalogueReader, None),
-        storage=cast(ObjectStorage, None),
-        artifact_storage=cast(ArtifactStorage, None),
-    )
+# Kept as aliases: tests/test_visuals.py imports these names from this module.
+_login = login_headers
+_seed_model_config = seed_model_config
 
 
 def _parse_sse(text: str) -> list[dict[str, Any]]:
@@ -95,13 +53,28 @@ def _parse_sse(text: str) -> list[dict[str, Any]]:
     return events
 
 
+async def _create_session(
+    client: httpx.AsyncClient,
+    headers: dict[str, str],
+    *,
+    title: str | None = None,
+) -> str:
+    response = await client.post(
+        "/v1/agent/sessions",
+        headers=headers,
+        json={"title": title} if title else {},
+    )
+    assert response.status_code == 201, response.text
+    return response.json()["id"]
+
+
 async def test_agent_sessions_crud_lifecycle_and_isolation(
     client: httpx.AsyncClient,
     entities: SeededEntities,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    owner_headers = await _login(client, entities.user.username, OWNER_PASSWORD)
-    other_headers = await _login(client, entities.second_user.username, OUTSIDER_PASSWORD)
+    owner_headers = await login_headers(client, entities.user.username, OWNER_PASSWORD)
+    other_headers = await login_headers(client, entities.second_user.username, OUTSIDER_PASSWORD)
 
     created = await client.post(
         "/v1/agent/sessions",
@@ -234,20 +207,12 @@ async def test_background_run_streams_persists_and_supports_after_seq_resume(
     app: Any,
     entities: SeededEntities,
     db_session_factory: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
+    settings: Settings,
 ) -> None:
-    await _seed_model_config(db_session_factory)
+    await seed_model_config(db_session_factory)
     retriever = FakeRetriever()
     await seed_retrieval_result(retriever, entities.finance.id)
-    app.state.mcp.set(
-        _runtime(
-            app.state.mcp.runtime.settings
-            if app.state.mcp._runtime is not None
-            else __import__("app.core.config", fromlist=["get_settings"]).get_settings(),
-            db_session_factory,
-            retriever,
-        )
-    )
+    app.state.mcp.set(make_mcp_runtime(settings, db_session_factory, retriever=retriever))
     fake_provider = FakeChatProvider(
         [
             ChatTurn(
@@ -265,12 +230,9 @@ async def test_background_run_streams_persists_and_supports_after_seq_resume(
     )
     app.state.agent_runs = manager
 
-    owner_headers = await _login(client, entities.user.username, OWNER_PASSWORD)
-    other_headers = await _login(client, entities.second_user.username, OUTSIDER_PASSWORD)
-
-    created = await client.post("/v1/agent/sessions", headers=owner_headers, json={})
-    assert created.status_code == 201
-    session_id = created.json()["id"]
+    owner_headers = await login_headers(client, entities.user.username, OWNER_PASSWORD)
+    other_headers = await login_headers(client, entities.second_user.username, OUTSIDER_PASSWORD)
+    session_id = await _create_session(client, owner_headers)
 
     started = await client.post(
         f"/v1/agent/sessions/{session_id}/messages",
@@ -328,8 +290,9 @@ async def test_background_run_cancel_and_concurrent_conflict(
     app: Any,
     entities: SeededEntities,
     db_session_factory: async_sessionmaker[AsyncSession],
+    settings: Settings,
 ) -> None:
-    await _seed_model_config(db_session_factory)
+    await seed_model_config(db_session_factory)
     gate = asyncio.Event()
 
     class BlockingProvider:
@@ -341,24 +304,15 @@ async def test_background_run_cancel_and_concurrent_conflict(
         async def aclose(self) -> None:
             return None
 
-    retriever = FakeRetriever()
-    app.state.mcp.set(
-        _runtime(
-            __import__("app.core.config", fromlist=["get_settings"]).get_settings(),
-            db_session_factory,
-            retriever,
-        )
-    )
+    app.state.mcp.set(make_mcp_runtime(settings, db_session_factory, retriever=FakeRetriever()))
     manager = AgentRunManager(
         db_session_factory,
         provider_factory=lambda _cfg, _sid: BlockingProvider(),
     )
     app.state.agent_runs = manager
 
-    owner_headers = await _login(client, entities.user.username, OWNER_PASSWORD)
-    session_id = (await client.post("/v1/agent/sessions", headers=owner_headers, json={})).json()[
-        "id"
-    ]
+    owner_headers = await login_headers(client, entities.user.username, OWNER_PASSWORD)
+    session_id = await _create_session(client, owner_headers)
 
     first = await client.post(
         f"/v1/agent/sessions/{session_id}/messages",
@@ -455,3 +409,175 @@ async def test_context_builder_and_rolling_summary_compaction(
         assert preamble is not None
         assert "DDIA 2026 simplicity" in preamble
         assert "DDIA_2026.pdf" in preamble
+
+
+# --- agent-domain regressions folded from tests/test_bughunt_regressions.py ---
+
+
+async def test_non_ascii_agent_session_id_is_rejected_with_422(
+    app: Any,
+    client: httpx.AsyncClient,
+    settings: Settings,
+    auth_headers: dict[str, str],
+    db_session_factory: async_sessionmaker[AsyncSession],
+    object_storage: InMemoryObjectStorage,
+) -> None:
+    app.state.mcp.set(
+        make_mcp_runtime(
+            settings, db_session_factory, storage=object_storage, artifact_storage=object_storage
+        )
+    )
+    response = await client.post(
+        "/v1/agent/chat",
+        headers=auth_headers,
+        json={"message": "hello", "session_id": "ses-日本語-invalid"},
+    )
+    assert response.status_code == 422
+
+
+def _model_config() -> AgentModelConfig:
+    return AgentModelConfig(
+        provider="custom",
+        base_url="https://models.example/v1",
+        api_key="test-key",
+        model="test-model",
+    )
+
+
+async def test_runner_provider_build_failure_finalizes_run_and_clears_active_run(
+    settings: Settings,
+    entities: SeededEntities,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    object_storage: InMemoryObjectStorage,
+) -> None:
+    await seed_model_config(db_session_factory)
+    async with db_session_factory() as db:
+        session_row = AgentSession(user_id=entities.user.id, title="Broken provider test")
+        db.add(session_row)
+        await db.commit()
+        session_id = session_row.id
+
+    def exploding_factory(_config: AgentModelConfig, _sid: str) -> Any:
+        raise UnicodeEncodeError("ascii", "k", 0, 1, "non-ascii header")
+
+    manager = AgentRunManager(db_session_factory, provider_factory=exploding_factory)
+    runtime = make_mcp_runtime(
+        settings, db_session_factory, storage=object_storage, artifact_storage=object_storage
+    )
+    async with db_session_factory() as db:
+        _, run = await manager.start_run(
+            db,
+            session_id=session_id,
+            current_user=entities.user,
+            message="hi",
+            config=_model_config(),
+            runtime=runtime,
+            settings=settings,
+        )
+
+    await asyncio.gather(*manager._tasks.values(), return_exceptions=True)
+
+    async with db_session_factory() as db:
+        refreshed_run = await db.get(AgentRun, run.id)
+        refreshed_session = await db.get(AgentSession, session_id)
+        assert refreshed_run is not None
+        assert refreshed_run.status == AGENT_RUN_FAILED
+        assert refreshed_session is not None
+        assert refreshed_session.active_run_id is None
+
+
+async def test_runner_reconciles_orphaned_running_runs_on_startup(
+    entities: SeededEntities,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    async with db_session_factory() as db:
+        session_row = AgentSession(user_id=entities.user.id, title="Orphan test")
+        db.add(session_row)
+        await db.flush()
+        run = AgentRun(
+            session_id=session_row.id,
+            user_id=entities.user.id,
+            status=AGENT_RUN_RUNNING,
+            last_seq=1,
+            started_at=datetime.now(UTC),
+        )
+        db.add(run)
+        await db.flush()
+        session_row.active_run_id = run.id
+        await db.commit()
+        run_id, session_id = run.id, session_row.id
+
+    manager = AgentRunManager(db_session_factory)
+    assert await manager.reconcile_orphaned_runs() == 1
+
+    async with db_session_factory() as db:
+        refreshed_run = await db.get(AgentRun, run_id)
+        refreshed_session = await db.get(AgentSession, session_id)
+        assert refreshed_run is not None
+        assert refreshed_run.status == AGENT_RUN_FAILED
+        assert refreshed_session is not None
+        assert refreshed_session.active_run_id is None
+
+
+async def test_runner_does_not_carry_stale_resume_context_after_completed_run(
+    settings: Settings,
+    entities: SeededEntities,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    object_storage: InMemoryObjectStorage,
+) -> None:
+    now = datetime.now(UTC)
+    async with db_session_factory() as db:
+        session_row = AgentSession(user_id=entities.user.id, title="Resume context test")
+        db.add(session_row)
+        await db.flush()
+        db.add_all(
+            [
+                AgentRun(
+                    session_id=session_row.id,
+                    user_id=entities.user.id,
+                    status=AGENT_RUN_FAILED,
+                    resume_context="STALE CONTEXT FROM RUN A",
+                    started_at=now.replace(year=2025, month=1, day=1),
+                ),
+                AgentRun(
+                    session_id=session_row.id,
+                    user_id=entities.user.id,
+                    status=AGENT_RUN_COMPLETED,
+                    resume_context=None,
+                    started_at=now.replace(year=2025, month=1, day=2),
+                ),
+            ]
+        )
+        await db.commit()
+        session_id = session_row.id
+
+    captured_resume: list[str | None] = []
+
+    class CapturingManager(AgentRunManager):
+        async def _execute_run(self, **kwargs: Any) -> None:
+            captured_resume.append(kwargs["resume_context"])
+            await self._finalize_failure(
+                run_id=kwargs["run_id"],
+                session_id=kwargs["session_id"],
+                seq=1,
+                error_message="done",
+                resume_context=None,
+                event_payload={"type": "error", "message": "done"},
+            )
+
+    manager = CapturingManager(db_session_factory)
+    runtime = make_mcp_runtime(
+        settings, db_session_factory, storage=object_storage, artifact_storage=object_storage
+    )
+    async with db_session_factory() as db:
+        await manager.start_run(
+            db,
+            session_id=session_id,
+            current_user=entities.user,
+            message="New unrelated question",
+            config=_model_config(),
+            runtime=runtime,
+            settings=settings,
+        )
+    await asyncio.gather(*manager._tasks.values(), return_exceptions=True)
+    assert captured_resume == [None]
