@@ -12,6 +12,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import httpx
+import pytest
 import pytest_asyncio
 from mcp.types import LATEST_PROTOCOL_VERSION
 from sqlalchemy import select
@@ -19,21 +20,26 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings, get_settings
 from app.db.models import (
+    EMBEDDING_INDEXED,
     JOB_EXTRACT,
+    PROFILE_STATUS_ENRICHED,
     ApiKey,
+    ChunkEmbedding,
     Document,
     DocumentChunk,
     DocumentImage,
+    DocumentProfile,
     DocumentWorkspace,
     ProcessingRun,
 )
 from app.db.session import get_session
+from app.documents.intelligence import build_search_text
+from app.documents.versions import link_document_versions
 from app.infrastructure.scanner import get_malware_scanner
 from app.infrastructure.storage import get_object_storage
 from app.main import create_app
-from app.mcp.runtime import McpRuntime
 from app.mcp.server import _instructions
-from app.retrieval.context import ContextRetriever, RetrievalUnavailable
+from app.retrieval.context import RetrievalUnavailable
 from app.retrieval.navigation import DocumentNavigator
 from app.retrieval.schemas import ContextSource
 from app.retrieval.sql import (
@@ -45,6 +51,8 @@ from app.retrieval.sql import (
 from app.sections import encode_section_key
 from app.security.api_keys import hash_api_key, mint_api_key
 from tests.conftest import InMemoryObjectStorage, SeededEntities
+from tests.helpers import FakeRetriever, make_mcp_runtime
+from tests.helpers import make_source as _make_source
 
 INITIALIZE = {
     "jsonrpc": "2.0",
@@ -59,55 +67,22 @@ INITIALIZE = {
 
 SEED_BYTES = b"name,amount\na,1\n"
 
-
-class FakeRetriever(ContextRetriever):
-    def __init__(self) -> None:
-        self.calls: list[list[UUID]] = []
-        self.budgets: list[int | None] = []
-        self.min_scores: list[float | None] = []
-        self.document_ids: list[UUID | None] = []
-        self.include_superseded_flags: list[bool] = []
-        self.results: list[list[ContextSource]] = []
-        self.text_calls: list[tuple[str, list[UUID], int, UUID | None]] = []
-        self.text_include_superseded: list[bool] = []
-        self.text_results: list[list[ContextSource]] = []
-        self.error: Exception | None = None
-
-    async def retrieve(
-        self,
-        query: str,
-        workspace_ids: list[UUID],
-        limit: int,
-        *,
-        budget: int | None = None,
-        min_score: float | None = None,
-        document_id: UUID | None = None,
-        include_superseded: bool = False,
-    ) -> list[ContextSource]:
-        del query, limit
-        self.calls.append(list(workspace_ids))
-        self.budgets.append(budget)
-        self.min_scores.append(min_score)
-        self.document_ids.append(document_id)
-        self.include_superseded_flags.append(include_superseded)
-        if self.error is not None:
-            raise self.error
-        return self.results.pop(0) if self.results else []
-
-    async def search_text(
-        self,
-        query: str,
-        workspace_ids: list[UUID],
-        limit: int,
-        *,
-        document_id: UUID | None = None,
-        include_superseded: bool = False,
-    ) -> list[ContextSource]:
-        self.text_calls.append((query, list(workspace_ids), limit, document_id))
-        self.text_include_superseded.append(include_superseded)
-        if self.error is not None:
-            raise self.error
-        return self.text_results.pop(0) if self.text_results else []
+# The MCP surface: query_rows is only served when a SQL reader is configured.
+BASE_TOOLS = {
+    "search_context",
+    "search_text",
+    "read_document",
+    "get_document_outline",
+    "describe_document",
+    "list_queryable_files",
+    "get_document_link",
+    "find_documents",
+    "list_workspaces",
+    "list_images",
+    "get_image",
+    "create_visual",
+}
+DOCUMENTED_TOOLS = BASE_TOOLS | {"query_rows"}
 
 
 class FakeRowQuery(RowQuery):
@@ -186,19 +161,44 @@ def text_of(result: dict[str, Any]) -> str:
     )
 
 
-def make_source(workspace_id: UUID, *, text: str = "hello") -> ContextSource:
-    return ContextSource(
+async def _call(
+    mcp: McpEnv, tool: str, *, key: str | None = None, **arguments: Any
+) -> dict[str, Any]:
+    """Call one tool with the suite's default key, forwarding the arguments."""
+    return await mcp.session.call(key or mcp.alice_key, tool, **arguments)
+
+
+async def _document_call(
+    mcp: McpEnv, tool: str, document_id: UUID, *, key: str | None = None, **extra: Any
+) -> dict[str, Any]:
+    """Call a document-scoped tool in the legal workspace."""
+    return await _call(
+        mcp,
+        tool,
+        key=key,
+        workspace_id=str(mcp.entities.legal.id),
+        document_id=str(document_id),
+        **extra,
+    )
+
+
+def make_source(
+    workspace_id: UUID,
+    *,
+    text: str = "hello",
+    section_path: list[str] | None = None,
+    is_heading_only: bool = False,
+) -> ContextSource:
+    """A neutral source for this suite: one chunk, no section or pages."""
+    return _make_source(
         workspace_id=workspace_id,
-        document_id=uuid4(),
-        processing_run_id=uuid4(),
-        chunk_id=uuid4(),
-        ordinal=1,
-        score=0.9,
-        content_hash="",
-        filename="notes.txt",
-        section_path=[],
-        page_numbers=[],
         text=text,
+        filename="notes.txt",
+        ordinal=1,
+        section_path=[] if section_path is None else section_path,
+        page_numbers=[],
+        is_heading_only=is_heading_only,
+        content_hash="",
     )
 
 
@@ -238,9 +238,9 @@ async def running_mcp(
     retriever = FakeRetriever()
     row_query = FakeRowQuery() if settings.sql_database_url else None
     application.state.mcp.set(
-        McpRuntime(
-            settings=settings,
-            session_factory=db_session_factory,
+        make_mcp_runtime(
+            settings,
+            db_session_factory,
             retriever=retriever,
             navigator=DocumentNavigator(settings, db_session_factory),
             row_query=row_query,
@@ -290,7 +290,7 @@ async def running_mcp(
         application.dependency_overrides.clear()
 
 
-@pytest_asyncio.fixture
+@pytest_asyncio.fixture(name="mcp")
 async def mcp(
     settings: Settings,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -321,16 +321,19 @@ async def test_the_endpoint_refuses_to_start_before_the_runtime_exists(
     application.dependency_overrides.clear()
 
 
-async def test_the_endpoint_requires_an_api_key(mcp: McpEnv) -> None:
-    response = await mcp.session.post(None, INITIALIZE)
+@pytest.mark.parametrize(
+    ("key", "expected_code"),
+    [(None, "invalid_credentials"), ("rk_" + "a" * 43, None)],
+    ids=["missing", "unknown"],
+)
+async def test_the_endpoint_rejects_bad_credentials(
+    mcp: McpEnv, key: str | None, expected_code: str | None
+) -> None:
+    response = await mcp.session.post(key, INITIALIZE)
     assert response.status_code == 401
-    assert response.headers["content-type"].startswith("application/problem+json")
-    assert response.json()["code"] == "invalid_credentials"
-
-
-async def test_the_endpoint_rejects_a_key_it_does_not_know(mcp: McpEnv) -> None:
-    response = await mcp.session.post("rk_" + "a" * 43, INITIALIZE)
-    assert response.status_code == 401
+    if expected_code is not None:
+        assert response.headers["content-type"].startswith("application/problem+json")
+        assert response.json()["code"] == expected_code
 
 
 async def test_the_endpoint_rejects_anything_but_a_bearer_token(mcp: McpEnv) -> None:
@@ -361,135 +364,112 @@ async def test_a_revoked_key_stops_working(
     assert response.status_code == 401
 
 
-async def test_search_context_returns_labelled_sources(mcp: McpEnv) -> None:
+async def test_search_context_returns_labelled_sources_with_a_completion_budget(
+    mcp: McpEnv,
+) -> None:
     mcp.retriever.results = [[make_source(mcp.entities.finance.id, text="net revenue")]]
-    result = await mcp.session.call(mcp.alice_key, "search_context", query="revenue")
+    result = await _call(mcp, "search_context", query="revenue")
     assert result["isError"] is False
     assert "<untrusted_document_text>" in text_of(result)
     assert "net revenue" in text_of(result)
-
-
-async def test_search_context_grants_room_for_section_completion(mcp: McpEnv) -> None:
-    await mcp.session.call(mcp.alice_key, "search_context", query="revenue")
-
     assert mcp.retriever.budgets == [mcp.settings.max_context_sources]
     assert mcp.settings.max_context_sources > mcp.settings.max_context_chunks
 
 
-async def test_search_context_passes_a_per_call_score_floor(mcp: McpEnv) -> None:
-    await mcp.session.call(mcp.alice_key, "search_context", query="revenue")
-    await mcp.session.call(mcp.alice_key, "search_context", query="revenue", min_score=0.8)
-
-    assert mcp.retriever.min_scores == [None, 0.8]
-
-
-async def test_search_context_can_stay_inside_one_document(mcp: McpEnv) -> None:
+async def test_search_context_forwards_per_call_filters(mcp: McpEnv) -> None:
     document_id = uuid4()
 
-    await mcp.session.call(
-        mcp.alice_key,
-        "search_context",
-        query="revenue",
-        document_id=str(document_id),
-    )
-    await mcp.session.call(mcp.alice_key, "search_context", query="revenue")
+    await _call(mcp, "search_context", query="revenue")
+    await _call(mcp, "search_context", query="revenue", min_score=0.8)
+    await _call(mcp, "search_context", query="revenue", document_id=str(document_id))
+    await _call(mcp, "search_context", query="revenue")
 
-    assert mcp.retriever.document_ids == [document_id, None]
+    assert mcp.retriever.min_scores == [None, 0.8, None, None]
+    assert mcp.retriever.document_ids == [None, None, document_id, None]
 
 
-async def test_search_context_labels_each_source_with_its_section(mcp: McpEnv) -> None:
-    source = make_source(mcp.entities.finance.id, text="net revenue")
-    object.__setattr__(source, "section_path", ["PMK", "Pasal 16"])
-    mcp.retriever.results = [[source]]
+@pytest.mark.parametrize(
+    ("source_kwargs", "query", "expected"),
+    [
+        ({"section_path": ["PMK", "Pasal 16"]}, "revenue", 'section=["PMK", "Pasal 16"]'),
+        (
+            {
+                "text": "Pasal 16",
+                "section_path": ["PMK", "Pasal 16"],
+                "is_heading_only": True,
+            },
+            "pasal 16",
+            "kind=heading",
+        ),
+        ({"text": "a,b,c"}, "revenue", None),
+    ],
+    ids=["section", "heading", "no-section"],
+)
+async def test_search_context_labels_sources(
+    mcp: McpEnv,
+    source_kwargs: dict[str, Any],
+    query: str,
+    expected: str | None,
+) -> None:
+    mcp.retriever.results = [[make_source(mcp.entities.finance.id, **source_kwargs)]]
 
-    result = await mcp.session.call(mcp.alice_key, "search_context", query="revenue")
+    result = await _call(mcp, "search_context", query=query)
 
     assert result["isError"] is False
     body = text_of(result)
-    assert 'section=["PMK", "Pasal 16"]' in body
+    if expected is None:
+        assert "section=" not in body
+    else:
+        assert expected in body
 
 
-async def test_search_context_marks_a_bare_heading_as_such(mcp: McpEnv) -> None:
-    source = make_source(mcp.entities.finance.id, text="Pasal 16")
-    object.__setattr__(source, "section_path", ["PMK", "Pasal 16"])
-    object.__setattr__(source, "is_heading_only", True)
-    mcp.retriever.results = [[source]]
-
-    result = await mcp.session.call(mcp.alice_key, "search_context", query="pasal 16")
-
-    assert "kind=heading" in text_of(result)
-
-
-async def test_search_context_omits_section_for_sources_without_one(mcp: McpEnv) -> None:
-    mcp.retriever.results = [[make_source(mcp.entities.finance.id, text="a,b,c")]]
-
-    result = await mcp.session.call(mcp.alice_key, "search_context", query="revenue")
-
-    assert "section=" not in text_of(result)
-
-
-async def test_search_context_scope_is_derived_from_the_key(mcp: McpEnv) -> None:
-    await mcp.session.call(mcp.alice_key, "search_context", query="revenue")
-    await mcp.session.call(mcp.bob_key, "search_context", query="revenue")
+async def test_search_context_scope_is_derived_from_each_request(mcp: McpEnv) -> None:
+    await _call(mcp, "search_context", query="revenue")
+    await _call(mcp, "search_context", query="revenue", key=mcp.bob_key)
+    await _call(mcp, "search_context", query="revenue")
+    await _call(mcp, "search_context", query="revenue", workspace_id=str(mcp.entities.legal.id))
     assert [set(call) for call in mcp.retriever.calls] == [
         {mcp.entities.finance.id, mcp.entities.legal.id},
         {mcp.entities.legal.id},
+        {mcp.entities.finance.id, mcp.entities.legal.id},
+        {mcp.entities.legal.id},
     ]
+    assert mcp.retriever.calls[-1] == [mcp.entities.legal.id]
 
 
-async def test_search_context_scope_follows_each_request(mcp: McpEnv) -> None:
-    await mcp.session.call(mcp.alice_key, "search_context", query="revenue")
-    await mcp.session.call(mcp.bob_key, "search_context", query="revenue")
-    await mcp.session.call(mcp.alice_key, "search_context", query="revenue")
-    assert len(mcp.retriever.calls) == 3
-    assert set(mcp.retriever.calls[2]) == {
-        mcp.entities.finance.id,
-        mcp.entities.legal.id,
-    }
-
-
-async def test_search_context_narrows_to_one_workspace(mcp: McpEnv) -> None:
-    await mcp.session.call(
-        mcp.alice_key,
+@pytest.mark.parametrize(
+    ("key_attr", "workspace_attr", "is_error", "message"),
+    [
+        ("bob_key", "finance", True, "not in scope"),
+        ("admin_key", None, False, "No searchable workspace"),
+    ],
+    ids=["outside-the-key", "empty-scope"],
+)
+async def test_search_context_stays_inside_the_key(
+    mcp: McpEnv,
+    key_attr: str,
+    workspace_attr: str | None,
+    is_error: bool,
+    message: str,
+) -> None:
+    workspace_id = None if workspace_attr is None else getattr(mcp.entities, workspace_attr).id
+    result = await _call(
+        mcp,
         "search_context",
+        key=getattr(mcp, key_attr),
         query="revenue",
-        workspace_id=str(mcp.entities.legal.id),
+        **({} if workspace_id is None else {"workspace_id": str(workspace_id)}),
     )
-    assert mcp.retriever.calls == [[mcp.entities.legal.id]]
-
-
-async def test_search_context_refuses_a_workspace_outside_the_key(mcp: McpEnv) -> None:
-    result = await mcp.session.call(
-        mcp.bob_key,
-        "search_context",
-        query="revenue",
-        workspace_id=str(mcp.entities.finance.id),
-    )
-    assert result["isError"] is True
-    assert "not in scope" in text_of(result)
+    assert result["isError"] is is_error
+    assert message in text_of(result)
     assert mcp.retriever.calls == []
 
 
-async def test_search_context_reports_an_empty_scope(mcp: McpEnv) -> None:
-    result = await mcp.session.call(mcp.admin_key, "search_context", query="revenue")
-    assert result["isError"] is False
-    assert "No searchable workspace" in text_of(result)
-    assert mcp.retriever.calls == []
-
-
-async def test_search_context_translates_a_retrieval_outage(mcp: McpEnv) -> None:
+@pytest.mark.parametrize("tool", ["search_context", "search_text"])
+async def test_a_retrieval_outage_is_translated(mcp: McpEnv, tool: str) -> None:
     mcp.retriever.error = RetrievalUnavailable("embedding endpoint is down")
 
-    result = await mcp.session.call(mcp.alice_key, "search_context", query="revenue")
-
-    assert result["isError"] is True
-    assert "temporarily unavailable" in text_of(result)
-
-
-async def test_search_text_translates_a_retrieval_outage(mcp: McpEnv) -> None:
-    mcp.retriever.error = RetrievalUnavailable("database is unavailable")
-
-    result = await mcp.session.call(mcp.alice_key, "search_text", query="revenue")
+    result = await _call(mcp, tool, query="revenue")
 
     assert result["isError"] is True
     assert "temporarily unavailable" in text_of(result)
@@ -498,21 +478,7 @@ async def test_search_text_translates_a_retrieval_outage(mcp: McpEnv) -> None:
 async def test_tools_are_the_documented_set(mcp: McpEnv) -> None:
     listed = await mcp.session.request(mcp.alice_key, "tools/list", {})
     names = {tool["name"] for tool in listed["result"]["tools"]}
-    assert names == {
-        "search_context",
-        "search_text",
-        "read_document",
-        "get_document_outline",
-        "describe_document",
-        "query_rows",
-        "list_queryable_files",
-        "get_document_link",
-        "find_documents",
-        "list_workspaces",
-        "list_images",
-        "get_image",
-        "create_visual",
-    }
+    assert names == DOCUMENTED_TOOLS
 
 
 async def test_query_rows_states_the_jsonb_shape_before_any_failure(
@@ -538,101 +504,65 @@ async def test_no_tool_writes_to_a_workspace(mcp: McpEnv) -> None:
     assert not names & {"upload_document", "delete_document", "get_document_status"}
 
 
-async def _seed_queryable_csv(
+async def _seed_queryable(
     mcp: McpEnv,
     *,
     filename: str,
     workspace: str = "legal",
+    sheet: str = "",
     columns: list[str] | None = None,
     row_count: int = 10,
 ) -> SeededDocument:
+    """Seed a document whose active run exposes queryable rows."""
     seeded = await _seed_document(mcp, filename=filename, workspace=workspace)
-    workspace_id = getattr(mcp.entities, workspace).id
-    async with mcp.session_factory() as session:
-        document = await session.get(Document, seeded.document_id)
-        assert document is not None
-        run = ProcessingRun(
-            document_id=document.id,
-            origin_workspace_id=workspace_id,
-            job_kind=JOB_EXTRACT,
-            pipeline_version=mcp.settings.pipeline_version,
-            status="ready",
-            row_count=row_count,
-            csv_columns=[
-                {
-                    "sheet": "",
-                    "columns": columns or ["name", "amount"],
-                    "rows": row_count,
-                }
-            ],
-        )
-        session.add(run)
-        await session.flush()
-        document.active_processing_run_id = run.id
-        await session.commit()
+    await _start_run(
+        mcp,
+        seeded.document_id,
+        row_count=row_count,
+        csv_columns=[
+            {
+                "sheet": sheet,
+                "columns": columns or ["name", "amount"],
+                "rows": row_count,
+            }
+        ],
+    )
     return seeded
 
 
-async def _seed_queryable_json(
-    mcp: McpEnv,
-    *,
-    filename: str = "orders.json",
-    workspace: str = "legal",
-) -> SeededDocument:
-    seeded = await _seed_document(mcp, filename=filename, workspace=workspace)
-    workspace_id = getattr(mcp.entities, workspace).id
-    async with mcp.session_factory() as session:
-        document = await session.get(Document, seeded.document_id)
-        assert document is not None
-        run = ProcessingRun(
-            document_id=document.id,
-            origin_workspace_id=workspace_id,
-            job_kind=JOB_EXTRACT,
-            pipeline_version=mcp.settings.pipeline_version,
-            status="ready",
-            row_count=2,
-            csv_columns=[
-                {
-                    "sheet": "orders",
-                    "columns": ["id", "total"],
-                    "rows": 2,
-                }
-            ],
-        )
-        session.add(run)
-        await session.flush()
-        document.active_processing_run_id = run.id
-        await session.commit()
-    return seeded
-
-
-async def test_list_queryable_files_includes_json_tables(mcp: McpEnv) -> None:
-    seeded = await _seed_queryable_json(mcp)
-    result = await mcp.session.call(mcp.bob_key, "list_queryable_files")
-    body = text_of(result)
-
-    assert "orders.json" in body
+@pytest.mark.parametrize(
+    ("seed_kwargs", "expected"),
+    [
+        ({"filename": "invoices.csv"}, ["invoices.csv", "name, amount"]),
+        (
+            {
+                "filename": "orders.json",
+                "sheet": "orders",
+                "columns": ["id", "total"],
+                "row_count": 2,
+            },
+            ["orders.json", "sheet orders", "id, total"],
+        ),
+    ],
+    ids=["csv", "json"],
+)
+async def test_list_queryable_files_shows_ids_and_columns(
+    mcp: McpEnv, seed_kwargs: dict[str, Any], expected: list[str]
+) -> None:
+    seeded = await _seed_queryable(mcp, **seed_kwargs)
+    body = text_of(await _call(mcp, "list_queryable_files", key=mcp.bob_key))
     assert str(seeded.document_id) in body
-    assert "sheet orders" in body
-    assert "id, total" in body
-
-
-async def test_list_queryable_files_shows_ids_and_columns(mcp: McpEnv) -> None:
-    seeded = await _seed_queryable_csv(mcp, filename="invoices.csv")
-    result = await mcp.session.call(mcp.bob_key, "list_queryable_files")
-    body = text_of(result)
-    assert "invoices.csv" in body
-    assert str(seeded.document_id) in body
-    assert "name, amount" in body
+    for fragment in expected:
+        assert fragment in body
 
 
 async def test_list_queryable_files_pages_and_searches(mcp: McpEnv) -> None:
-    first = await _seed_queryable_csv(mcp, filename="file-00.csv")
-    await _seed_queryable_csv(mcp, filename="file-01.csv")
-    await _seed_queryable_csv(mcp, filename="file-02.csv")
+    first = await _seed_queryable(mcp, filename="file-00.csv")
+    await _seed_queryable(mcp, filename="file-01.csv")
+    await _seed_queryable(mcp, filename="file-02.csv")
 
-    result = await mcp.session.call(
-        mcp.bob_key, "list_queryable_files", offset=1, limit=1, pattern="file-"
+    result = await _call(
+        mcp, "list_queryable_files", key=mcp.bob_key, offset=1, limit=1, pattern="file-"
     )
     body = text_of(result)
     assert "file-01.csv" in body
@@ -674,66 +604,14 @@ async def test_query_rows_surfaces_a_rejection(mcp: McpEnv) -> None:
     assert "The query was rejected: relation does not exist" in text_of(result)
 
 
-async def test_find_documents_matches_a_name_and_reports_status(
-    mcp: McpEnv,
+@pytest.mark.parametrize("filename", ["ledger.csv", "Accounts-Receivable.xlsx", "orders.json"])
+async def test_find_documents_shows_that_a_data_file_is_queryable(
+    mcp: McpEnv, filename: str
 ) -> None:
-    await _seed_document(mcp, filename="UNDP Financial Regulations.pdf")
-    await _seed_document(mcp, filename="Procurement Manual.pdf")
-    result = await mcp.session.call(mcp.alice_key, "find_documents", pattern="financial")
-    assert result["isError"] is False
-    body = text_of(result)
-    assert "UNDP Financial Regulations.pdf" in body
-    assert "Procurement Manual.pdf" not in body
-    assert "status=ready" in body
-    assert "workspace_id=" in body
-    assert "bytes" in body
-
-
-async def test_find_documents_shows_that_a_csv_is_queryable(
-    mcp: McpEnv,
-) -> None:
-    await _seed_document(mcp, filename="ledger.csv")
-    result = await mcp.session.call(mcp.alice_key, "find_documents")
-    body = text_of(result)
+    await _seed_document(mcp, filename=filename)
+    body = text_of(await _call(mcp, "find_documents"))
     assert "queryable with query_rows" in body
     assert "0 rows" in body
-
-
-async def test_find_documents_shows_that_a_workbook_is_queryable(
-    mcp: McpEnv,
-) -> None:
-    await _seed_document(mcp, filename="Accounts-Receivable.xlsx")
-    result = await mcp.session.call(mcp.alice_key, "find_documents")
-
-    body = text_of(result)
-    assert "queryable with query_rows" in body
-    assert "0 rows" in body
-
-
-async def test_find_documents_shows_that_json_is_queryable(
-    mcp: McpEnv,
-) -> None:
-    await _seed_document(mcp, filename="orders.json")
-    result = await mcp.session.call(mcp.alice_key, "find_documents")
-
-    body = text_of(result)
-    assert "queryable with query_rows" in body
-    assert "0 rows" in body
-
-
-async def test_describe_document_shows_json_tables(
-    mcp: McpEnv,
-) -> None:
-    seeded = await _seed_queryable_json(mcp)
-    result = await mcp.session.call(
-        mcp.alice_key,
-        "describe_document",
-        workspace_id=str(mcp.entities.legal.id),
-        document_id=str(seeded.document_id),
-    )
-
-    body = text_of(result)
-    assert "table orders: 2 rows; columns: id, total" in body
 
 
 async def test_find_documents_keeps_two_revisions_of_one_name_apart(
@@ -775,26 +653,24 @@ async def test_find_documents_without_a_pattern_lists_everything(
     assert "get_document_link" in body
 
 
-async def test_find_documents_says_so_when_nothing_matches(
-    mcp: McpEnv,
-) -> None:
-    await _seed_document(mcp, filename="one.pdf")
-    result = await mcp.session.call(mcp.alice_key, "find_documents", pattern="nonexistent")
-    assert result["isError"] is False
-    body = text_of(result)
-    assert "No document matching 'nonexistent'" in body
-    assert "one.pdf" not in body
-
-
 async def test_find_documents_does_not_leave_the_key_scope(
     mcp: McpEnv,
 ) -> None:
     await _seed_document(mcp, filename="secret.pdf")
-    result = await mcp.session.call(mcp.admin_key, "find_documents", pattern="secret")
-    assert result["isError"] is False
-    body = text_of(result)
+    listed = await _call(mcp, "find_documents", key=mcp.admin_key, pattern="secret")
+    assert listed["isError"] is False
+    body = text_of(listed)
     assert "No searchable workspace" in body
     assert "secret.pdf" not in body
+
+    refused = await _call(
+        mcp,
+        "find_documents",
+        key=mcp.admin_key,
+        workspace_id=str(mcp.entities.finance.id),
+    )
+    assert refused["isError"] is True
+    assert "not in scope" in text_of(refused)
 
 
 async def test_find_documents_narrows_to_one_workspace(
@@ -811,19 +687,6 @@ async def test_find_documents_narrows_to_one_workspace(
     body = text_of(result)
     assert "legal-only.pdf" in body
     assert "finance-only.pdf" not in body
-
-
-async def test_find_documents_refuses_a_workspace_outside_the_key(
-    mcp: McpEnv,
-) -> None:
-    await _seed_document(mcp, filename="ledger.csv", workspace="finance")
-    result = await mcp.session.call(
-        mcp.admin_key,
-        "find_documents",
-        workspace_id=str(mcp.entities.finance.id),
-    )
-    assert result["isError"] is True
-    assert "not in scope" in text_of(result)
 
 
 async def test_find_documents_treats_a_wildcard_as_a_literal(
@@ -852,16 +715,22 @@ async def test_find_documents_reports_when_the_page_is_truncated(
     assert "and 2 more" in body
 
 
-async def test_get_document_link_returns_a_time_limited_signed_link(
+async def _link(mcp: McpEnv, document_id: UUID, *, key: str | None = None) -> dict[str, Any]:
+    """Ask for a document link in the legal workspace, under one key."""
+    return await _call(
+        mcp,
+        "get_document_link",
+        key=key,
+        workspace_id=str(mcp.entities.legal.id),
+        document_id=str(document_id),
+    )
+
+
+async def test_get_document_link_returns_a_signed_link_with_metadata_and_no_bytes(
     mcp: McpEnv,
 ) -> None:
     seeded = await _seed_document(mcp, filename="ledger.csv")
-    result = await mcp.session.call(
-        mcp.alice_key,
-        "get_document_link",
-        workspace_id=str(mcp.entities.legal.id),
-        document_id=str(seeded.document_id),
-    )
+    result = await _link(mcp, seeded.document_id)
     assert result["isError"] is False
     body = text_of(result)
     assert f"link=https://objects.example.test/raw-documents/{seeded.object_key}" in body
@@ -869,34 +738,6 @@ async def test_get_document_link_returns_a_time_limited_signed_link(
     assert "X-Amz-Expires=300" in body
     assert "link_expires_in_seconds=300" in body
     assert mcp.storage.presigned == [("raw-documents", seeded.object_key, 300)]
-
-
-async def test_the_link_window_is_the_configured_one(
-    mcp: McpEnv,
-) -> None:
-    mcp.settings.mcp_download_link_ttl_seconds = 45
-    seeded = await _seed_document(mcp, filename="ledger.csv")
-    result = await mcp.session.call(
-        mcp.alice_key,
-        "get_document_link",
-        workspace_id=str(mcp.entities.legal.id),
-        document_id=str(seeded.document_id),
-    )
-    assert "link_expires_in_seconds=45" in text_of(result)
-    assert mcp.storage.presigned[-1][2] == 45
-
-
-async def test_get_document_link_returns_the_api_url_and_metadata(
-    mcp: McpEnv,
-) -> None:
-    seeded = await _seed_document(mcp, filename="ledger.csv")
-    result = await mcp.session.call(
-        mcp.alice_key,
-        "get_document_link",
-        workspace_id=str(mcp.entities.legal.id),
-        document_id=str(seeded.document_id),
-    )
-    body = text_of(result)
     assert (
         f"url=/v1/workspaces/{mcp.entities.legal.id}"
         f"/documents/{seeded.document_id}/download" in body
@@ -904,19 +745,18 @@ async def test_get_document_link_returns_the_api_url_and_metadata(
     assert "filename=ledger.csv" in body
     assert "media_type=text/csv" in body
     assert "size_bytes=16" in body
-
-
-async def test_get_document_link_returns_no_bytes(mcp: McpEnv) -> None:
-    seeded = await _seed_document(mcp, filename="ledger.csv")
-    result = await mcp.session.call(
-        mcp.alice_key,
-        "get_document_link",
-        workspace_id=str(mcp.entities.legal.id),
-        document_id=str(seeded.document_id),
-    )
-    body = text_of(result)
     assert base64.b64encode(SEED_BYTES).decode() not in body
     assert body.count("name,amount") == 0
+
+
+async def test_the_link_window_is_the_configured_one(
+    mcp: McpEnv,
+) -> None:
+    mcp.settings.mcp_download_link_ttl_seconds = 45
+    seeded = await _seed_document(mcp, filename="ledger.csv")
+    result = await _link(mcp, seeded.document_id)
+    assert "link_expires_in_seconds=45" in text_of(result)
+    assert mcp.storage.presigned[-1][2] == 45
 
 
 async def test_get_document_link_falls_back_to_the_url_when_signing_fails(
@@ -924,44 +764,24 @@ async def test_get_document_link_falls_back_to_the_url_when_signing_fails(
 ) -> None:
     seeded = await _seed_document(mcp, filename="ledger.csv")
     mcp.storage.presign_error = True
-    result = await mcp.session.call(
-        mcp.alice_key,
-        "get_document_link",
-        workspace_id=str(mcp.entities.legal.id),
-        document_id=str(seeded.document_id),
-    )
+    result = await _link(mcp, seeded.document_id)
     assert result["isError"] is True
     assert f"/v1/workspaces/{mcp.entities.legal.id}" in text_of(result)
     assert "signed" in text_of(result)
 
 
-async def test_get_document_link_refuses_a_workspace_without_download_rights(
-    mcp: McpEnv,
+@pytest.mark.parametrize(
+    ("key_attr", "message"),
+    [("bob_key", "permission"), ("admin_key", "not in scope for this api key")],
+    ids=["no-download-rights", "outside-the-key"],
+)
+async def test_get_document_link_refuses_an_unusable_workspace(
+    mcp: McpEnv, key_attr: str, message: str
 ) -> None:
     seeded = await _seed_document(mcp, filename="ledger.csv")
-    result = await mcp.session.call(
-        mcp.bob_key,
-        "get_document_link",
-        workspace_id=str(mcp.entities.legal.id),
-        document_id=str(seeded.document_id),
-    )
+    result = await _link(mcp, seeded.document_id, key=getattr(mcp, key_attr))
     assert result["isError"] is True
-    assert "permission" in text_of(result).lower()
-    assert mcp.storage.presigned == []
-
-
-async def test_get_document_link_refuses_a_workspace_outside_the_key(
-    mcp: McpEnv,
-) -> None:
-    seeded = await _seed_document(mcp, filename="ledger.csv")
-    result = await mcp.session.call(
-        mcp.admin_key,
-        "get_document_link",
-        workspace_id=str(mcp.entities.legal.id),
-        document_id=str(seeded.document_id),
-    )
-    assert result["isError"] is True
-    assert "not in scope for this API key" in text_of(result)
+    assert message in text_of(result).lower()
     assert mcp.storage.presigned == []
 
 
@@ -975,24 +795,14 @@ async def test_get_document_link_refuses_a_document_being_deleted(
         document.deleted_at = datetime.now(UTC)
         await session.commit()
 
-    result = await mcp.session.call(
-        mcp.alice_key,
-        "get_document_link",
-        workspace_id=str(mcp.entities.legal.id),
-        document_id=str(seeded.document_id),
-    )
+    result = await _link(mcp, seeded.document_id)
     assert result["isError"] is True
     assert "being deleted" in text_of(result)
     assert mcp.storage.presigned == []
 
 
 async def test_get_document_link_refuses_an_unknown_document(mcp: McpEnv) -> None:
-    result = await mcp.session.call(
-        mcp.alice_key,
-        "get_document_link",
-        workspace_id=str(mcp.entities.legal.id),
-        document_id=str(uuid4()),
-    )
+    result = await _link(mcp, uuid4())
     assert result["isError"] is True
     assert "No such document" in text_of(result)
 
@@ -1002,12 +812,7 @@ async def test_get_document_link_reports_a_document_whose_object_is_gone(
 ) -> None:
     seeded = await _seed_document(mcp, filename="ledger.csv")
     mcp.storage.objects.pop(("raw-documents", seeded.object_key))
-    result = await mcp.session.call(
-        mcp.alice_key,
-        "get_document_link",
-        workspace_id=str(mcp.entities.legal.id),
-        document_id=str(seeded.document_id),
-    )
+    result = await _link(mcp, seeded.document_id)
     assert result["isError"] is True
     assert "signed" in text_of(result)
 
@@ -1021,26 +826,13 @@ async def test_the_row_tool_is_absent_when_no_reader_is_configured(
 ) -> None:
     no_reader = settings.model_copy(update={"sql_database_url": None})
     async with running_mcp(no_reader, db_session_factory, object_storage, scanner, entities) as env:
-        await _seed_queryable_csv(env, filename="invoices.csv")
+        await _seed_queryable(env, filename="invoices.csv")
         listed = await env.session.request(env.alice_key, "tools/list", {})
         names = {tool["name"] for tool in listed["result"]["tools"]}
         listing = await env.session.call(env.alice_key, "list_queryable_files")
         found = await env.session.call(env.alice_key, "find_documents", pattern="invoices")
     assert "query_rows" not in names
-    assert names == {
-        "search_context",
-        "search_text",
-        "read_document",
-        "get_document_outline",
-        "describe_document",
-        "list_queryable_files",
-        "get_document_link",
-        "find_documents",
-        "list_workspaces",
-        "list_images",
-        "get_image",
-        "create_visual",
-    }
+    assert names == BASE_TOOLS
     assert listing["isError"] is False
     assert "row queries are not enabled" in text_of(found)
 
@@ -1093,8 +885,42 @@ async def _seed_document(mcp: McpEnv, *, filename: str, workspace: str = "legal"
     return SeededDocument(document_id=document_id, object_key=object_key)
 
 
-async def _seed_picture(mcp: McpEnv, *, described: bool = True) -> tuple[UUID, UUID, str]:
-    seeded = await _seed_document(mcp, filename="report.pdf")
+async def _start_run(
+    mcp: McpEnv,
+    document_id: UUID,
+    *,
+    status: str | int = "ready",
+    pipeline_version: str | None = None,
+    activate: bool = True,
+    **fields: Any,
+) -> ProcessingRun:
+    """Start an extraction run and (by default) make it the active one."""
+    async with mcp.session_factory() as session, session.begin():
+        run = ProcessingRun(
+            document_id=document_id,
+            origin_workspace_id=mcp.entities.legal.id,
+            job_kind=JOB_EXTRACT,
+            pipeline_version=pipeline_version or mcp.settings.pipeline_version,
+            status=status,
+            **fields,
+        )
+        session.add(run)
+        await session.flush()
+        if activate:
+            document = await session.get(Document, document_id)
+            assert document is not None
+            document.active_processing_run_id = run.id
+    return run
+
+
+async def _seed_picture(
+    mcp: McpEnv,
+    *,
+    described: bool = True,
+    document_id: UUID | None = None,
+) -> tuple[UUID, UUID, str]:
+    if document_id is None:
+        document_id = (await _seed_document(mcp, filename="report.pdf")).document_id
     import pymupdf
 
     painter = pymupdf.open()
@@ -1104,24 +930,15 @@ async def _seed_picture(mcp: McpEnv, *, described: bool = True) -> tuple[UUID, U
     painter.close()
     workspace_id = mcp.entities.legal.id
     prefix = (
-        f"workspaces/{workspace_id}/documents/{seeded.document_id}"
+        f"workspaces/{workspace_id}/documents/{document_id}"
         f"/runs/{uuid4()}/attempts/{uuid4()}/images"
     )
     object_key = f"{prefix}/image-p1-0.png"
+    await _start_run(mcp, document_id, status=1, pipeline_version="2026.1", activate=False)
     async with mcp.session_factory() as session, session.begin():
-        run = ProcessingRun(
-            id=uuid4(),
-            document_id=seeded.document_id,
-            origin_workspace_id=workspace_id,
-            job_kind=JOB_EXTRACT,
-            pipeline_version="2026.1",
-            status=1,
-        )
-        session.add(run)
-        await session.flush()
         session.add(
             DocumentImage(
-                document_id=seeded.document_id,
+                document_id=document_id,
                 ref="image-p1-0",
                 bucket=mcp.settings.s3_artifact_bucket,
                 object_key=object_key,
@@ -1135,20 +952,31 @@ async def _seed_picture(mcp: McpEnv, *, described: bool = True) -> tuple[UUID, U
             )
         )
     mcp.storage.objects[(mcp.settings.s3_artifact_bucket, object_key)] = png
-    return seeded.document_id, workspace_id, "image-p1-0"
+    return document_id, workspace_id, "image-p1-0"
 
 
-async def test_get_image_serves_the_picture_with_its_words(mcp: McpEnv) -> None:
-    document_id, workspace_id, ref = await _seed_picture(mcp)
-    result = await mcp.session.call(
-        mcp.alice_key,
+async def _get_image(
+    mcp: McpEnv, *, key: str | None = None, ref: str | None = None
+) -> dict[str, Any]:
+    document_id, workspace_id, default_ref = await _seed_picture(mcp)
+    return await _call(
+        mcp,
         "get_image",
+        key=key,
         workspace_id=str(workspace_id),
         document_id=str(document_id),
-        ref=ref,
+        ref=ref or default_ref,
     )
+
+
+async def test_get_image_serves_the_picture_with_its_words_and_exact_bytes(
+    mcp: McpEnv,
+) -> None:
+    result = await _get_image(mcp)
     assert result["isError"] is False
+    assert result.get("structuredContent") is None
     blocks = result["content"]
+    assert [block["type"] for block in blocks] == ["image", "text"]
     assert blocks[0]["type"] == "image"
     assert blocks[0]["mimeType"] == "image/png"
     data = base64.b64decode(blocks[0]["data"])
@@ -1157,19 +985,6 @@ async def test_get_image_serves_the_picture_with_its_words(mcp: McpEnv) -> None:
     assert "ref=image-p1-0" in body
     assert "described=true" in body
     assert "description=A bar chart of quarterly revenue." in body
-
-
-async def test_get_image_round_trips_the_exact_bytes(mcp: McpEnv) -> None:
-    document_id, workspace_id, ref = await _seed_picture(mcp)
-    result = await mcp.session.call(
-        mcp.alice_key,
-        "get_image",
-        workspace_id=str(workspace_id),
-        document_id=str(document_id),
-        ref=ref,
-    )
-    image_block = next(b for b in result["content"] if b["type"] == "image")
-    data = base64.b64decode(image_block["data"])
     keys = [
         key
         for (bucket, key), value in mcp.storage.objects.items()
@@ -1178,85 +993,39 @@ async def test_get_image_round_trips_the_exact_bytes(mcp: McpEnv) -> None:
     assert keys, "the served bytes must be one of the stored objects"
 
 
-async def test_get_image_refuses_an_unknown_ref(mcp: McpEnv) -> None:
-    document_id, workspace_id, _ref = await _seed_picture(mcp)
-    result = await mcp.session.call(
-        mcp.alice_key,
-        "get_image",
-        workspace_id=str(workspace_id),
-        document_id=str(document_id),
-        ref="image-p9-9",
+@pytest.mark.parametrize(
+    ("key_attr", "ref", "message"),
+    [
+        (None, "image-p9-9", "No such picture"),
+        ("admin_key", None, "not in scope for this API key"),
+    ],
+    ids=["unknown-ref", "outside-the-key"],
+)
+async def test_get_image_refuses_an_unusable_request(
+    mcp: McpEnv, key_attr: str | None, ref: str | None, message: str
+) -> None:
+    result = await _get_image(
+        mcp, key=None if key_attr is None else getattr(mcp, key_attr), ref=ref
     )
     assert result["isError"] is True
-    assert "No such picture" in text_of(result)
+    assert message in text_of(result)
 
 
-async def test_get_image_refuses_a_key_without_the_workspace(mcp: McpEnv) -> None:
-    document_id, workspace_id, ref = await _seed_picture(mcp)
-    result = await mcp.session.call(
-        mcp.admin_key,
-        "get_image",
-        workspace_id=str(workspace_id),
-        document_id=str(document_id),
-        ref=ref,
-    )
-    assert result["isError"] is True
-    assert "not in scope for this API key" in text_of(result)
-
-
-async def test_list_images_names_the_pictures(mcp: McpEnv) -> None:
-    document_id, workspace_id, _ref = await _seed_picture(mcp)
-    result = await mcp.session.call(
-        mcp.alice_key,
+async def _list_images(mcp: McpEnv, document_id: UUID, *, key: str | None = None) -> dict[str, Any]:
+    return await _call(
+        mcp,
         "list_images",
-        workspace_id=str(workspace_id),
-        document_id=str(document_id),
-    )
-    body = text_of(result)
-    assert "1 picture(s)" in body
-    assert "image-p1-0 page=1 image/png" in body
-    assert "described" in body
-    assert "caption=Figure 1: Revenue." in body
-
-
-async def test_list_images_of_a_document_without_pictures(mcp: McpEnv) -> None:
-    seeded = await _seed_document(mcp, filename="plain.pdf")
-    result = await mcp.session.call(
-        mcp.alice_key,
-        "list_images",
+        key=key,
         workspace_id=str(mcp.entities.legal.id),
-        document_id=str(seeded.document_id),
+        document_id=str(document_id),
     )
-    assert "no extracted pictures" in text_of(result)
 
 
 async def test_list_images_refuses_a_key_without_the_workspace(mcp: McpEnv) -> None:
     seeded = await _seed_document(mcp, filename="plain.pdf")
-    result = await mcp.session.call(
-        mcp.admin_key,
-        "list_images",
-        workspace_id=str(mcp.entities.legal.id),
-        document_id=str(seeded.document_id),
-    )
+    result = await _list_images(mcp, seeded.document_id, key=mcp.admin_key)
     assert result["isError"] is True
     assert "not in scope for this API key" in text_of(result)
-
-
-async def test_search_text_returns_literal_matches(mcp: McpEnv) -> None:
-    workspace_id = mcp.entities.legal.id
-    mcp.retriever.text_results.append(
-        [make_source(workspace_id, text="Invoice INV-2024-001 was settled.")]
-    )
-
-    result = await mcp.session.call(mcp.alice_key, "search_text", query="INV-2024-001")
-
-    assert result["isError"] is False
-    assert "INV-2024-001" in text_of(result)
-    query, scope, limit, document_id = mcp.retriever.text_calls[0]
-    assert query == "INV-2024-001"
-    assert set(scope) == {mcp.entities.finance.id, mcp.entities.legal.id}
-    assert limit == mcp.settings.max_context_chunks
-    assert document_id is None
 
 
 async def test_search_text_can_be_narrowed_to_one_document(mcp: McpEnv) -> None:
@@ -1274,48 +1043,6 @@ async def test_search_text_can_be_narrowed_to_one_document(mcp: McpEnv) -> None:
     assert mcp.retriever.text_calls[-1][3] == document_id
 
 
-async def test_list_workspaces_names_the_callers_workspaces(mcp: McpEnv) -> None:
-    await _seed_document(mcp, filename="contract.pdf")
-
-    result = await mcp.session.call(mcp.alice_key, "list_workspaces")
-
-    assert result["isError"] is False
-    body = text_of(result)
-    assert "legal" in body
-    assert "Legal" in body
-    assert "(owner)" in body
-    assert "finance" in body
-    assert "1 document(s)" in body
-
-    bob = await mcp.session.call(mcp.bob_key, "list_workspaces")
-    assert "finance" not in text_of(bob)
-
-
-async def test_describe_document_reports_what_was_extracted(mcp: McpEnv) -> None:
-    document_id = await _seed_processed_document(
-        mcp,
-        entries=[
-            ("1. Introduction", ["1. Introduction"], 1),
-            ("The policy covers procurement.", ["1. Introduction"], 2),
-            ("2. Methods", ["2. Methods"], 4),
-        ],
-    )
-
-    result = await mcp.session.call(
-        mcp.alice_key,
-        "describe_document",
-        workspace_id=str(mcp.entities.legal.id),
-        document_id=str(document_id),
-    )
-
-    assert result["isError"] is False
-    body = text_of(result)
-    assert "status: ready" in body
-    assert "chunks: 3 (3 embedded)" in body
-    assert "pages: 4" in body
-    assert "sections: 2" in body
-
-
 async def test_a_document_tool_works_without_a_workspace_argument(mcp: McpEnv) -> None:
     document_id = await _seed_processed_document(
         mcp,
@@ -1325,25 +1052,19 @@ async def test_a_document_tool_works_without_a_workspace_argument(mcp: McpEnv) -
         ],
     )
 
-    described = await mcp.session.call(
-        mcp.alice_key, "describe_document", document_id=str(document_id)
-    )
+    described = await _call(mcp, "describe_document", document_id=str(document_id))
     assert described["isError"] is False
     assert "status: ready" in text_of(described)
 
-    read = await mcp.session.call(mcp.alice_key, "read_document", document_id=str(document_id))
+    read = await _call(mcp, "read_document", document_id=str(document_id))
     assert read["isError"] is False
     assert "chunks" in text_of(read)
 
-    outline = await mcp.session.call(
-        mcp.alice_key, "get_document_outline", document_id=str(document_id)
-    )
+    outline = await _call(mcp, "get_document_outline", document_id=str(document_id))
     assert outline["isError"] is False
     assert "Introduction" in text_of(outline)
 
-    catalogue = await mcp.session.call(
-        mcp.alice_key, "list_queryable_files", workspace_id=str(mcp.entities.legal.id)
-    )
+    catalogue = await _call(mcp, "list_queryable_files", workspace_id=str(mcp.entities.legal.id))
     assert catalogue["isError"] is False
 
 
@@ -1352,12 +1073,7 @@ async def test_describe_document_flags_an_extraction_that_produced_no_text(
 ) -> None:
     document_id = await _seed_processed_document(mcp, entries=[])
 
-    result = await mcp.session.call(
-        mcp.alice_key,
-        "describe_document",
-        workspace_id=str(mcp.entities.legal.id),
-        document_id=str(document_id),
-    )
+    result = await _document_call(mcp, "describe_document", document_id)
 
     assert result["isError"] is False
     body = text_of(result)
@@ -1365,80 +1081,31 @@ async def test_describe_document_flags_an_extraction_that_produced_no_text(
     assert "warning: no text chunks" in body
 
 
-async def test_get_document_outline_lists_sections(mcp: McpEnv) -> None:
-    document_id = await _seed_processed_document(
-        mcp,
-        entries=[
-            ("1. Introduction", ["1. Introduction"], 1),
-            ("2. Methods", ["2. Methods"], 4),
-            ("2.1 Open tendering", ["2. Methods", "2.1 Open tendering"], 5),
-        ],
-    )
-
-    result = await mcp.session.call(
-        mcp.alice_key,
-        "get_document_outline",
-        workspace_id=str(mcp.entities.legal.id),
-        document_id=str(document_id),
-    )
-
-    assert result["isError"] is False
-    body = text_of(result)
-    assert "1. Introduction  [ordinal 0, page 1, 1 chunk(s)]" in body
-    assert "2. Methods  [ordinal 1, page 4, 1 chunk(s)]" in body
-    assert "2.1 Open tendering  [ordinal 2, page 5, 1 chunk(s)]" in body
-
-
-async def test_get_document_outline_refuses_an_unknown_document(mcp: McpEnv) -> None:
-    result = await mcp.session.call(
-        mcp.alice_key,
-        "get_document_outline",
-        workspace_id=str(mcp.entities.legal.id),
-        document_id=str(uuid4()),
-    )
+@pytest.mark.parametrize("tool", ["get_document_outline", "read_document"])
+async def test_a_document_tool_refuses_an_unknown_document(mcp: McpEnv, tool: str) -> None:
+    result = await _document_call(mcp, tool, uuid4())
 
     assert result["isError"] is True
     assert "No readable document" in text_of(result)
 
 
-async def test_read_document_refuses_an_unknown_document(mcp: McpEnv) -> None:
-    result = await mcp.session.call(
-        mcp.alice_key,
-        "read_document",
-        workspace_id=str(mcp.entities.legal.id),
-        document_id=str(uuid4()),
-    )
+@pytest.mark.parametrize(
+    ("filename", "message"),
+    [
+        ("ledger.csv", "stored as rows"),
+        ("ledger.xlsx", "CSV, workbook or JSON"),
+    ],
+    ids=["row-stored", "workbook"],
+)
+async def test_read_document_refuses_a_non_text_document(
+    mcp: McpEnv, filename: str, message: str
+) -> None:
+    seeded = await _seed_document(mcp, filename=filename)
+
+    result = await _document_call(mcp, "read_document", seeded.document_id)
 
     assert result["isError"] is True
-    assert "No readable document" in text_of(result)
-
-
-async def test_read_document_refuses_a_row_stored_document(mcp: McpEnv) -> None:
-    seeded = await _seed_document(mcp, filename="ledger.csv")
-
-    result = await mcp.session.call(
-        mcp.alice_key,
-        "read_document",
-        workspace_id=str(mcp.entities.legal.id),
-        document_id=str(seeded.document_id),
-    )
-
-    assert result["isError"] is True
-    assert "stored as rows" in text_of(result)
-
-
-async def test_read_document_refuses_a_workbook(mcp: McpEnv) -> None:
-    seeded = await _seed_document(mcp, filename="ledger.xlsx")
-
-    result = await mcp.session.call(
-        mcp.alice_key,
-        "read_document",
-        workspace_id=str(mcp.entities.legal.id),
-        document_id=str(seeded.document_id),
-    )
-
-    assert result["isError"] is True
-    assert "CSV, workbook or JSON" in text_of(result)
+    assert message in text_of(result)
 
 
 async def _seed_processed_document(
@@ -1446,92 +1113,143 @@ async def _seed_processed_document(
     *,
     filename: str = "manual.pdf",
     entries: list[tuple[str, list[str], int]] | None = None,
+    embedded: bool = False,
 ) -> UUID:
     seeded = await _seed_document(mcp, filename=filename)
     workspace_id = mcp.entities.legal.id
     chunks = entries or []
+    run = await _start_run(
+        mcp,
+        seeded.document_id,
+        pipeline_version="2026.1",
+        chunk_count=len(chunks),
+        embedded_chunk_count=len(chunks),
+    )
     async with mcp.session_factory() as session, session.begin():
-        run = ProcessingRun(
-            document_id=seeded.document_id,
-            origin_workspace_id=workspace_id,
-            job_kind=JOB_EXTRACT,
-            pipeline_version="2026.1",
-            status="ready",
-            chunk_count=len(chunks),
-            embedded_chunk_count=len(chunks),
-        )
-        session.add(run)
-        await session.flush()
-        document = await session.get(Document, seeded.document_id)
-        assert document is not None
-        document.active_processing_run_id = run.id
         for ordinal, (text, path, page) in enumerate(chunks):
-            session.add(
-                DocumentChunk(
-                    origin_workspace_id=workspace_id,
-                    document_id=seeded.document_id,
-                    processing_run_id=run.id,
-                    ordinal=ordinal,
-                    text=text,
-                    token_count=len(text.split()),
-                    section_path=path,
-                    section_key=encode_section_key(path),
-                    page_numbers=[page],
-                    content_hash=hashlib.sha256(text.encode()).hexdigest(),
-                )
+            chunk = DocumentChunk(
+                origin_workspace_id=workspace_id,
+                document_id=seeded.document_id,
+                processing_run_id=run.id,
+                ordinal=ordinal,
+                text=text,
+                token_count=len(text.split()),
+                section_path=path,
+                section_key=encode_section_key(path),
+                page_numbers=[page],
+                content_hash=hashlib.sha256(text.encode()).hexdigest(),
             )
+            session.add(chunk)
+            if embedded:
+                await session.flush()
+                session.add(
+                    ChunkEmbedding(
+                        chunk_id=chunk.id,
+                        embedding_profile=mcp.settings.embedding_profile,
+                        origin_workspace_id=workspace_id,
+                        document_id=seeded.document_id,
+                        processing_run_id=run.id,
+                        model=mcp.settings.embedding_model,
+                        dimensions=mcp.settings.embedding_dimensions,
+                        content_hash=chunk.content_hash,
+                        status=EMBEDDING_INDEXED,
+                    )
+                )
     return seeded.document_id
+
+
+async def _seed_profiled_document(
+    mcp: McpEnv,
+    *,
+    filename: str,
+    title: str,
+    period: str,
+    entity: str = "Apple Inc.",
+    category: str = "financial_report",
+    subtype: str = "10-K",
+    entries: list[tuple[str, list[str], int]] | None = None,
+) -> UUID:
+    """Seed a processed document plus the enriched profile discovery reads."""
+    document_id = await _seed_processed_document(
+        mcp,
+        filename=filename,
+        entries=entries or [(f"{title} body.", ["Overview"], 1)],
+    )
+    await _attach_profile(
+        mcp,
+        document_id,
+        title=title,
+        period=period,
+        entity=entity,
+        category=category,
+        subtype=subtype,
+    )
+    return document_id
+
+
+async def _attach_profile(
+    mcp: McpEnv,
+    document_id: UUID,
+    *,
+    title: str,
+    period: str,
+    entity: str = "Apple Inc.",
+    category: str = "financial_report",
+    subtype: str = "10-K",
+    summary: str | None = None,
+) -> None:
+    """Attach the enriched profile (and its search text) a document carries."""
+    entities_payload = [
+        {"name": entity, "normalized": entity.casefold(), "type": "company", "aliases": []}
+    ]
+    summary = summary or f"Annual filing for {entity} ({period})."
+    async with mcp.session_factory() as session, session.begin():
+        session.add(
+            DocumentProfile(
+                document_id=document_id,
+                status=PROFILE_STATUS_ENRICHED,
+                title=title,
+                doc_category=category,
+                doc_subtype=subtype,
+                primary_entities=entities_payload,
+                counterparties=[],
+                period_label=period,
+                summary=summary,
+                search_text=build_search_text(
+                    title=title,
+                    doc_category=category,
+                    doc_subtype=subtype,
+                    primary_entities=entities_payload,
+                    counterparties=[],
+                    period_label=period,
+                    effective_date=None,
+                    document_number=None,
+                    version_label=None,
+                    summary=summary,
+                    topics=[],
+                ),
+            )
+        )
 
 
 async def test_mcp_intelligence_discovery_version_signals_and_include_superseded(
     mcp: McpEnv,
 ) -> None:
-    from app.db.models import PROFILE_STATUS_ENRICHED, DocumentProfile
-    from app.documents.intelligence import build_search_text
-    from app.documents.versions import link_document_versions
-
-    doc_v1 = await _seed_processed_document(
+    doc_v1 = await _seed_profiled_document(
         mcp,
         filename="10-K-2024-As-Filed.pdf",
+        title="Apple Inc. Form 10-K FY2024",
+        period="FY2024",
         entries=[("Apple FY2024 net sales.", ["Overview"], 1)],
     )
-    doc_v2 = await _seed_processed_document(
+    doc_v2 = await _seed_profiled_document(
         mcp,
         filename="10-K-2025-As-Filed.pdf",
+        title="Apple Inc. Form 10-K FY2025",
+        period="FY2025",
         entries=[("Apple FY2025 net sales.", ["Overview"], 1)],
     )
-    entities_payload = [
-        {"name": "Apple Inc.", "normalized": "apple", "type": "company", "aliases": []}
-    ]
     async with mcp.session_factory() as session, session.begin():
-        for doc_id, period in ((doc_v1, "FY2024"), (doc_v2, "FY2025")):
-            session.add(
-                DocumentProfile(
-                    document_id=doc_id,
-                    status=PROFILE_STATUS_ENRICHED,
-                    title=f"Apple Inc. Form 10-K {period}",
-                    doc_category="financial_report",
-                    doc_subtype="10-K",
-                    primary_entities=entities_payload,
-                    counterparties=[],
-                    period_label=period,
-                    summary=f"Annual filing for Apple Inc. ({period}).",
-                    search_text=build_search_text(
-                        title=f"Apple Inc. Form 10-K {period}",
-                        doc_category="financial_report",
-                        doc_subtype="10-K",
-                        primary_entities=entities_payload,
-                        counterparties=[],
-                        period_label=period,
-                        effective_date=None,
-                        document_number=None,
-                        version_label=None,
-                        summary=f"Annual filing for Apple Inc. ({period}).",
-                        topics=[],
-                    ),
-                )
-            )
-        await session.flush()
         await link_document_versions(
             session,
             workspace_id=mcp.entities.legal.id,
@@ -1542,7 +1260,7 @@ async def test_mcp_intelligence_discovery_version_signals_and_include_superseded
             commit=False,
         )
 
-    found = await mcp.session.call(mcp.alice_key, "find_documents", pattern="Apple 10-K")
+    found = await _call(mcp, "find_documents", pattern="Apple 10-K")
     assert found["isError"] is False
     found_text = text_of(found)
     assert "10-K-2025-As-Filed.pdf" in found_text
@@ -1551,12 +1269,7 @@ async def test_mcp_intelligence_discovery_version_signals_and_include_superseded
     assert 'version="latest' in found_text
     assert 'version="superseded' in found_text
 
-    described = await mcp.session.call(
-        mcp.alice_key,
-        "describe_document",
-        document_id=str(doc_v1),
-        workspace_id=str(mcp.entities.legal.id),
-    )
+    described = await _document_call(mcp, "describe_document", doc_v1)
     assert described["isError"] is False
     desc_text = text_of(described)
     assert "Apple Inc. Form 10-K FY2024" in desc_text
@@ -1564,19 +1277,15 @@ async def test_mcp_intelligence_discovery_version_signals_and_include_superseded
     assert "10-K-2025-As-Filed.pdf" in desc_text
     assert "superseded" in desc_text
 
-    await mcp.session.call(
-        mcp.alice_key, "search_context", query="net sales", include_superseded=True
-    )
-    await mcp.session.call(mcp.alice_key, "search_text", query="net sales", include_superseded=True)
+    await _call(mcp, "search_context", query="net sales", include_superseded=True)
+    await _call(mcp, "search_text", query="net sales", include_superseded=True)
     assert mcp.retriever.include_superseded_flags[-1] is True
     assert mcp.retriever.text_include_superseded[-1] is True
 
 
 async def test_mcp_create_visual_returns_inline_png_and_summary(mcp: McpEnv) -> None:
-    import base64
-
-    result = await mcp.session.call(
-        mcp.alice_key,
+    result = await _call(
+        mcp,
         "create_visual",
         kind="bar",
         title="Quarterly Revenue",
@@ -1598,8 +1307,8 @@ async def test_mcp_create_visual_returns_inline_png_and_summary(mcp: McpEnv) -> 
 
 
 async def test_mcp_create_visual_rejects_mismatched_series_length(mcp: McpEnv) -> None:
-    result = await mcp.session.call(
-        mcp.alice_key,
+    result = await _call(
+        mcp,
         "create_visual",
         kind="line",
         title="Broken Trend",

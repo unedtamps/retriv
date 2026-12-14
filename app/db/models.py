@@ -688,12 +688,6 @@ AGENT_RUN_RUNNING = "running"
 AGENT_RUN_COMPLETED = "completed"
 AGENT_RUN_FAILED = "failed"
 AGENT_RUN_CANCELLED = "cancelled"
-AGENT_RUN_STATUSES: tuple[str, ...] = (
-    AGENT_RUN_RUNNING,
-    AGENT_RUN_COMPLETED,
-    AGENT_RUN_FAILED,
-    AGENT_RUN_CANCELLED,
-)
 
 
 class AgentSession(Base):

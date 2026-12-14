@@ -33,6 +33,7 @@ from app.retrieval.navigation import (
     OutlineSection,
 )
 from app.sections import encode_section_key
+from tests.conftest import SeededEntities
 
 PENDING = "pending"
 
@@ -406,6 +407,53 @@ async def test_an_outline_outside_the_scope_is_not_readable() -> None:
             workspace_ids=[uuid4()],
         )
     await env.engine.dispose()
+
+
+async def test_navigation_outline_succeeds_for_document_shared_across_two_workspaces(
+    settings: Settings,
+    entities: SeededEntities,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    async with db_session_factory() as db:
+        doc = Document(
+            origin_workspace_id=entities.finance.id,
+            original_filename="shared.pdf",
+            detected_media_type="application/pdf",
+            size_bytes=123,
+            sha256="a" * 64,
+            bucket="raw",
+            object_key="workspaces/x/objects/a/1",
+            created_by_user_id=entities.user.id,
+            active_processing_run_id=uuid4(),
+        )
+        db.add(doc)
+        await db.flush()
+        db.add_all(
+            [
+                DocumentWorkspace(
+                    document_id=doc.id,
+                    workspace_id=entities.finance.id,
+                    filename="shared-fin.pdf",
+                    created_by_user_id=entities.user.id,
+                ),
+                DocumentWorkspace(
+                    document_id=doc.id,
+                    workspace_id=entities.legal.id,
+                    filename="shared-leg.pdf",
+                    created_by_user_id=entities.user.id,
+                ),
+            ]
+        )
+        await db.commit()
+        doc_id = doc.id
+
+    navigator = DocumentNavigator(settings, db_session_factory)
+    outline = await navigator.outline(
+        document_id=doc_id,
+        workspace_ids=[entities.finance.id, entities.legal.id],
+    )
+    assert outline.document_id == doc_id
+    assert outline.filename in {"shared-fin.pdf", "shared-leg.pdf"}
 
 
 def test_the_outline_formatter_indents_nested_sections_and_says_what_is_hidden() -> None:

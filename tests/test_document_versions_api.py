@@ -18,15 +18,7 @@ from app.documents.intelligence import build_search_text
 from app.documents.versions import detect_version_suggestions_for_document
 from tests.conftest import SeededEntities
 from tests.document_samples import pdf_bytes
-
-
-async def _login(client: httpx.AsyncClient, username: str, password: str) -> dict[str, str]:
-    response = await client.post(
-        "/v1/auth/token",
-        data={"username": username, "password": password},
-    )
-    assert response.status_code == 200, response.text
-    return {"Authorization": f"Bearer {response.json()['access_token']}"}
+from tests.helpers import login_headers
 
 
 async def _upload_pdf(
@@ -239,7 +231,7 @@ async def test_viewer_cannot_mutate_versions_or_enrich(
     assert len(suggestions) == 1
     suggestion_id = suggestions[0].id
 
-    viewer_headers = await _login(client, "bob", "another-correct-password")
+    viewer_headers = await login_headers(client, "bob", "another-correct-password")
 
     assert (
         await client.get(

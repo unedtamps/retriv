@@ -1,0 +1,210 @@
+/* Design tokens: theme variables, light/dark palettes, base element styles. */
+
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-condensed: "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "Fira Code", ui-monospace, monospace;
+  --font-display: "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
+
+  --color-paper: #ffffff;
+  --color-paper-glow: #ffffff;
+  --color-surface: #ffffff;
+  --color-sunken: #f9f9f9;
+
+  --color-line: #e8e8e8;
+  --color-line-strong: #cdcdcd;
+  --color-rail: #d9d9d9;
+
+  --color-ink: #0d0d0d;
+  --color-ink-muted: #5d5d5d;
+  --color-ink-faint: #8e8e8e;
+
+  --color-accent: #0285ff;
+  --color-accent-soft: #eef6ff;
+  --color-accent-ink: #0169cc;
+  --color-code-ink: #2b2b2b;
+  --color-panel-dark: #171717;
+
+  --color-nav-active: rgb(0 0 0 / 0.06);
+  --color-nav-hover: rgb(0 0 0 / 0.04);
+
+  --color-scrim: rgb(0 0 0 / 0.36);
+  --color-on-dark: #ececec;
+  --color-on-dark-muted: #b4b4b4;
+  --color-on-dark-faint: #848484;
+  --color-on-dark-accent: #66b3ff;
+  --color-on-dark-line: #2f2f2f;
+
+  --color-blue: #0285ff;
+  --color-blue-soft: #eef6ff;
+  --color-teal: #0d9488;
+  --color-teal-soft: #f0fdfa;
+  --color-violet: #52525b;
+  --color-violet-soft: #f4f4f5;
+  --color-coral: #e11d48;
+  --color-coral-soft: #fff1f2;
+  --color-amber: #d97706;
+  --color-amber-soft: #fef3c7;
+
+  --color-danger: #dc2626;
+  --color-danger-soft: #fef2f2;
+  --color-success: #059669;
+  --color-success-soft: #ecfdf5;
+
+  --color-chat-paper: #ffffff;
+  --color-chat-surface: #ffffff;
+  --color-chat-soft: #f4f4f4;
+  --color-chat-line: #e8e8e8;
+  --color-chat-line-strong: #d4d4d4;
+  --color-chat-ink: #0d0d0d;
+  --color-chat-muted: #5d5d5d;
+  --color-chat-faint: #8e8e8e;
+  --color-chat-inverse: #0d0d0d;
+  --color-chat-inverse-ink: #ffffff;
+  --color-chat-over: #fef2f2;
+  --color-chat-over-ink: #dc2626;
+  --color-chat-success: #059669;
+  --color-chat-success-soft: #ecfdf5;
+  --color-warn: #d97706;
+  --color-warn-soft: #fef3c7;
+
+  --text-eyebrow: 0.75rem;
+  --text-eyebrow--line-height: 1rem;
+  --tracking-eyebrow: 0em;
+  --text-meta: 0.75rem;
+  --text-meta--line-height: 1.15rem;
+
+  --radius-stamp: 9999px;
+  --radius-control: 0.625rem;
+  --radius-card: 1rem;
+  --shadow-card: 0 1px 2px rgb(0 0 0 / 0.03);
+  --shadow-raised: 0 12px 32px -8px rgb(0 0 0 / 0.14), 0 2px 6px -1px rgb(0 0 0 / 0.06);
+  --shadow-composer: 0 2px 12px rgb(0 0 0 / 0.06), 0 1px 2px rgb(0 0 0 / 0.04);
+}
+
+:root {
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --color-paper: #212121;
+  --color-paper-glow: #212121;
+  --color-surface: #2a2a2a;
+  --color-sunken: #171717;
+
+  --color-line: #303030;
+  --color-line-strong: #444444;
+  --color-rail: #3a3a3a;
+
+  --color-ink: #ececec;
+  --color-ink-muted: #b4b4b4;
+  --color-ink-faint: #848484;
+
+  --color-accent: #3b9eff;
+  --color-accent-soft: #132840;
+  --color-accent-ink: #66b3ff;
+  --color-code-ink: #d4d4d4;
+
+  --color-nav-active: rgb(255 255 255 / 0.09);
+  --color-nav-hover: rgb(255 255 255 / 0.05);
+
+  --color-blue: #3b9eff;
+  --color-blue-soft: #132840;
+  --color-teal: #2dd4bf;
+  --color-teal-soft: #0f2926;
+  --color-violet: #a1a1aa;
+  --color-violet-soft: #27272a;
+  --color-coral: #fb7185;
+  --color-coral-soft: #2f141c;
+  --color-amber: #fbbf24;
+  --color-amber-soft: #2b210a;
+
+  --color-danger: #f87171;
+  --color-danger-soft: #2e1515;
+  --color-success: #34d399;
+  --color-success-soft: #0d2a21;
+  --color-warn: #fbbf24;
+  --color-warn-soft: #2b210a;
+
+  --color-chat-paper: #212121;
+  --color-chat-surface: #2a2a2a;
+  --color-chat-soft: #2f2f2f;
+  --color-chat-line: #303030;
+  --color-chat-line-strong: #444444;
+  --color-chat-ink: #ececec;
+  --color-chat-muted: #b4b4b4;
+  --color-chat-faint: #848484;
+  --color-chat-inverse: #ececec;
+  --color-chat-inverse-ink: #171717;
+  --color-chat-over: #2e1515;
+  --color-chat-over-ink: #f87171;
+  --color-chat-success: #34d399;
+  --color-chat-success-soft: #0d2a21;
+
+  --color-scrim: rgb(0 0 0 / 0.65);
+
+  --shadow-card: 0 1px 2px rgb(0 0 0 / 0.22);
+  --shadow-raised: 0 20px 44px -10px rgb(0 0 0 / 0.62);
+  --shadow-composer: 0 4px 18px rgb(0 0 0 / 0.3);
+}
+
+@layer base {
+  * {
+    box-sizing: border-box;
+  }
+
+  html {
+    scroll-behavior: smooth;
+  }
+
+  body {
+    margin: 0;
+    min-width: 320px;
+    min-height: 100svh;
+    overflow-x: hidden;
+    background: var(--color-paper);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    font-feature-settings: "tnum" 1;
+    font-synthesis: none;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  button,
+  input,
+  select,
+  textarea {
+    font: inherit;
+  }
+
+  button,
+  select {
+    cursor: pointer;
+  }
+
+  button:disabled,
+  select:disabled {
+    cursor: not-allowed;
+  }
+
+  ::selection {
+    background: var(--color-accent);
+    color: #ffffff;
+  }
+}
+
+/* Respect the user motion preference for every surface. */
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

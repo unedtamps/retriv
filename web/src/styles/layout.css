@@ -1,0 +1,325 @@
+/* Layout and shared primitives: shell controls, dialogs, drawers, overlays. */
+
+@layer components {
+  .btn,
+  .btn-primary,
+  .btn-secondary,
+  .btn-quiet,
+  .btn-danger,
+  .btn-icon {
+    @apply inline-flex cursor-pointer items-center justify-center gap-2 rounded-full border border-line text-sm font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .btn {
+    @apply px-4 py-2;
+  }
+
+  .btn-sm {
+    @apply px-3 py-1.5 text-[0.8125rem];
+  }
+
+  .btn-primary {
+    @apply border-transparent bg-ink text-[0.8125rem] font-medium tracking-[-0.01em] text-paper hover:opacity-88;
+  }
+
+  .btn-secondary {
+    @apply border-line bg-surface text-ink hover:border-line-strong hover:bg-sunken;
+  }
+
+  .btn-quiet {
+    @apply border-transparent bg-transparent px-2 text-ink-muted hover:bg-[var(--color-nav-hover)] hover:text-ink;
+  }
+
+  .btn-danger {
+    @apply border-danger/50 bg-transparent text-danger hover:bg-danger-soft;
+  }
+
+  .btn-icon {
+    @apply h-8 w-8 rounded-lg border-transparent bg-transparent text-ink-muted hover:bg-[var(--color-nav-hover)] hover:text-ink;
+  }
+
+  .label {
+    @apply mb-1.5 block text-xs font-medium text-ink-muted;
+  }
+
+  .field {
+    @apply block w-full rounded-control border border-line bg-surface px-3.5 py-2.5 text-sm text-ink outline-none transition-colors placeholder:text-ink-faint hover:border-line-strong focus:border-accent focus:bg-surface disabled:cursor-not-allowed disabled:bg-sunken disabled:text-ink-faint;
+  }
+
+  .panel {
+    @apply rounded-card border border-line bg-surface shadow-card;
+  }
+
+  .chip {
+    @apply inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-line bg-surface px-3 py-1 text-xs font-medium text-ink-muted transition-colors hover:border-line-strong hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent;
+  }
+
+  .chip-active {
+    @apply inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-transparent bg-ink px-3 py-1 text-xs font-medium text-paper transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent;
+  }
+
+  .table {
+    @apply w-full border-collapse text-left;
+  }
+
+  .table th {
+    @apply border-b border-line px-5 py-3 text-xs font-medium text-ink-muted;
+  }
+
+  .table td {
+    @apply border-b border-line px-5 py-3 text-sm align-middle text-ink last:border-b-0;
+  }
+
+  .table tbody tr {
+    @apply transition-colors hover:bg-[var(--color-nav-hover)];
+  }
+
+  .eyebrow {
+    @apply text-xs font-medium text-ink-muted;
+  }
+
+  .stamp {
+    @apply inline-flex items-center gap-1 rounded-stamp border border-line bg-sunken px-2 py-0.5 font-mono text-[0.6875rem] font-medium leading-4 text-ink-muted;
+  }
+
+  .nav-link {
+    @apply flex cursor-pointer items-center gap-2.5 rounded-lg border border-transparent px-2.5 py-2 text-[0.875rem] font-normal text-ink-muted transition-colors hover:bg-[var(--color-nav-hover)] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent;
+  }
+
+  .nav-link-active {
+    @apply bg-[var(--color-nav-active)] font-medium text-ink hover:bg-[var(--color-nav-active)] hover:text-ink;
+  }
+
+  .choice {
+    @apply grid cursor-pointer gap-1 rounded-card border border-line bg-surface p-3.5 transition-colors hover:border-line-strong;
+  }
+
+  .choice-active {
+    border-color: var(--color-accent);
+    background: var(--color-accent-soft);
+  }
+
+  .badge {
+    @apply inline-flex items-center rounded-stamp border border-line bg-sunken px-2 py-0.5 font-mono text-[0.6875rem] font-medium leading-4 text-ink-muted;
+  }
+
+  .error-note {
+    @apply flex items-start gap-2 rounded-card border border-danger/35 bg-danger-soft px-4 py-3 text-sm leading-6 text-danger;
+  }
+
+  .empty {
+    @apply rounded-card border border-dashed border-line-strong px-5 py-10 text-center text-sm leading-6 text-ink-muted;
+  }
+
+  .toast {
+    @apply fixed bottom-4 right-4 z-[70] flex max-w-md items-center gap-3 rounded-card border border-line bg-surface px-4 py-3 text-sm text-ink shadow-raised;
+  }
+
+  .toast-error {
+    @apply border-danger/45 text-danger;
+  }
+
+  .skip-link {
+    @apply fixed left-3 top-3 z-[100] -translate-y-20 rounded-full bg-accent px-4 py-2 text-sm font-medium text-white transition-transform focus:translate-y-0;
+  }
+
+  .scrollbar-none {
+    scrollbar-width: none;
+  }
+
+  .scrollbar-none::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+.app-dialog {
+  width: min(calc(100% - 2rem), 34rem);
+  max-height: min(90svh, 54rem);
+  margin: auto;
+  padding: 0;
+  overflow: visible;
+  border: 0;
+  background: transparent;
+  color: inherit;
+}
+
+.app-dialog::backdrop {
+  background: var(--color-scrim);
+  backdrop-filter: blur(2px);
+}
+
+.dialog-surface {
+  max-height: inherit;
+  overflow-y: auto;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-raised);
+}
+
+.app-drawer {
+  width: min(100%, 44rem);
+  height: 100svh;
+  max-height: 100svh;
+  margin: 0 0 0 auto;
+}
+
+.app-drawer-narrow {
+  width: min(100%, 35rem);
+}
+
+@keyframes wide-enter {
+  from {
+    opacity: 0;
+    transform: scale(0.97) translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+.app-dialog-wide {
+  width: min(calc(100% - 3rem), 74rem);
+  height: min(90svh, 62rem);
+  max-height: min(90svh, 62rem);
+}
+
+.app-dialog-wide .dialog-surface {
+  display: flex;
+  height: 100%;
+  max-height: 100%;
+  flex-direction: column;
+  animation: wide-enter 220ms cubic-bezier(0.32, 0.72, 0, 1) both;
+}
+
+/*
+ * Full screen. The UA stylesheet sizes a modal <dialog> in the top layer, so
+ * rather than fight its max-width/max-height we take the whole window with
+ * explicit fixed positioning; inset:0 plus width/height:100% is what actually
+ * reaches the edges here.
+ */
+.app-dialog-wide.app-dialog-full {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.app-dialog-full .dialog-surface {
+  width: 100%;
+  max-width: 100%;
+  height: 100%;
+  max-height: 100%;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+@keyframes drawer-enter {
+  from {
+    transform: translateX(100%);
+  }
+  to {
+    transform: translateX(0);
+  }
+}
+
+@keyframes backdrop-enter {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.app-drawer .dialog-surface {
+  display: flex;
+  height: 100%;
+  max-height: 100%;
+  flex-direction: column;
+  border-block: 0;
+  border-right: 0;
+  animation: drawer-enter 260ms cubic-bezier(0.32, 0.72, 0, 1) both;
+}
+
+.app-drawer::backdrop {
+  animation: backdrop-enter 200ms ease-out both;
+}
+
+.drawer-scroll {
+  min-height: 0;
+  flex: 1;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.app-drawer .dialog-surface > header,
+.app-drawer .dialog-surface > footer,
+.app-drawer .dialog-surface > [data-drawer-footer] {
+  flex-shrink: 0;
+}
+
+.app-drawer .dialog-surface > header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--color-surface);
+}
+
+@media (max-width: 640px) {
+  .app-dialog {
+    width: min(calc(100% - 1rem), 34rem);
+  }
+
+  .app-drawer,
+  .app-drawer-narrow {
+    width: 100%;
+  }
+
+  .app-drawer .dialog-surface {
+    border-left: 0;
+  }
+
+  .toast {
+    right: 0.75rem;
+    bottom: 0.75rem;
+    left: 0.75rem;
+  }
+}
+
+@keyframes popover-enter {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.popover-enter {
+  animation: popover-enter 200ms ease-out both;
+}
+
+@keyframes roster-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.roster-enter {
+  animation: roster-enter 180ms ease-out both;
+}

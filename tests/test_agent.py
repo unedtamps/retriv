@@ -1,57 +1,45 @@
-import hashlib
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.agents.chat import ChatTurn
-from app.agents.harness import MAX_SEARCH_LIMIT, _execute_tool, _tool_specs
+from app.agents.chat import ChatTurn, OpenAICompatibleChatProvider, ToolCall
+from app.agents.harness import (
+    MAX_SEARCH_LIMIT,
+    ToolRejection,
+    _bool_argument,
+    _execute_tool,
+    _grounding_failure,
+    _tool_specs,
+)
 from app.core.config import Settings, get_settings
 from app.db.models import (
     JOB_EXTRACT,
-    AgentModelSetting,
     Document,
     DocumentWorkspace,
     ProcessingRun,
 )
-from app.mcp.runtime import McpRuntime
-from app.retrieval.context import ContextRetriever, RetrievalUnavailable
+from app.retrieval.context import RetrievalUnavailable
 from app.retrieval.navigation import DocumentNavigator
 from app.retrieval.schemas import ContextSource
 from app.retrieval.sql import CatalogueReader
 from tests.conftest import InMemoryObjectStorage
+from tests.helpers import (
+    FakeRetriever,
+    login_headers,
+    make_mcp_runtime,
+    make_served_source,
+    make_source,
+    seed_model_config,
+)
 
 OWNER_PASSWORD = "correct-horse-battery-staple"
 OUTSIDER_PASSWORD = "another-correct-password"
-
-
-class FakeRetriever(ContextRetriever):
-    def __init__(self) -> None:
-        self.scopes: list[list[Any]] = []
-        self.results: list[list[ContextSource]] = []
-        self.error: Exception | None = None
-
-    async def retrieve(
-        self,
-        query: str,
-        workspace_ids: list[Any],
-        limit: int,
-        *,
-        budget: int | None = None,
-        min_score: float | None = None,
-        document_id: Any = None,
-        include_superseded: bool = False,
-    ) -> list[ContextSource]:
-        del query, limit, budget, min_score, document_id, include_superseded
-        self.scopes.append(list(workspace_ids))
-        if self.error is not None:
-            raise self.error
-        return self.results.pop(0) if self.results else []
 
 
 class FakeChatProvider:
@@ -78,30 +66,13 @@ class FakeChatProvider:
 
 
 def a_source(workspace_id: Any) -> ContextSource:
-    document_id = uuid4()
-    return ContextSource(
+    return make_source(
         workspace_id=workspace_id,
-        document_id=document_id,
-        processing_run_id=uuid4(),
-        chunk_id=uuid4(),
+        text="Net revenue rose by a tenth.",
         ordinal=3,
-        score=0.9,
-        content_hash=hashlib.sha256(b"source").hexdigest(),
-        filename="report.pdf",
         section_path=["Revenue"],
         page_numbers=[2],
-        text="Net revenue rose by a tenth.",
     )
-
-
-async def login(client: httpx.AsyncClient, username: str, password: str) -> dict[str, str]:
-    response = await client.post(
-        "/v1/auth/token",
-        data={"username": username, "password": password},
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-    )
-    assert response.status_code == 200, response.text
-    return {"Authorization": f"Bearer {response.json()['access_token']}"}
 
 
 def sse_events(body: str) -> list[dict[str, Any]]:
@@ -113,6 +84,70 @@ def sse_events(body: str) -> list[dict[str, Any]]:
     return events
 
 
+def _tool_turn(*calls: tuple[str, str, dict[str, Any]]) -> ChatTurn:
+    return ChatTurn(
+        content=None,
+        tool_calls=[
+            ToolCall(id=call_id, name=name, arguments=arguments)
+            for call_id, name, arguments in calls
+        ],
+    )
+
+
+def _search_turn(call_id: str = "call-1", query: str = "revenue") -> ChatTurn:
+    return _tool_turn((call_id, "search_context", {"query": query}))
+
+
+def _mock_provider(
+    handler: Callable[[httpx.Request], httpx.Response],
+    *,
+    model: str = "test-model",
+) -> OpenAICompatibleChatProvider:
+    return OpenAICompatibleChatProvider(
+        base_url="https://gateway.test/v1",
+        api_key="k",
+        model=model,
+        transport=httpx.MockTransport(handler),
+    )
+
+
+async def _chat(
+    client: httpx.AsyncClient,
+    headers: dict[str, str],
+    message: str,
+    **payload: Any,
+) -> list[dict[str, Any]]:
+    response = await client.post(
+        "/v1/agent/chat",
+        json={"message": message, **payload},
+        headers=headers,
+    )
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"].startswith("text/event-stream")
+    return sse_events(response.text)
+
+
+async def _run_chat(
+    client: httpx.AsyncClient,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    runtime_env: FakeRetriever,
+    scripted_model: FakeChatProvider,
+    *,
+    turns: list[ChatTurn],
+    message: str,
+    workspace_id: Any = None,
+    username: str = "alice",
+    password: str = OWNER_PASSWORD,
+    **payload: Any,
+) -> list[dict[str, Any]]:
+    await seed_model_config(db_session_factory)
+    if workspace_id is not None:
+        await seed_retrieval_result(runtime_env, workspace_id)
+    scripted_model.turns = turns
+    headers = await login_headers(client, username, password)
+    return await _chat(client, headers, message, **payload)
+
+
 @pytest_asyncio.fixture
 async def runtime_env(
     app: Any,
@@ -121,12 +156,11 @@ async def runtime_env(
 ) -> AsyncIterator[FakeRetriever]:
     retriever = FakeRetriever()
     app.state.mcp.set(
-        McpRuntime(
-            settings=settings,
-            session_factory=db_session_factory,
+        make_mcp_runtime(
+            settings,
+            db_session_factory,
             retriever=retriever,
             navigator=DocumentNavigator(settings, db_session_factory),
-            row_query=None,
             catalogue_reader=CatalogueReader(db_session_factory),
             storage=InMemoryObjectStorage(),
             artifact_storage=InMemoryObjectStorage(),
@@ -141,18 +175,6 @@ def scripted_model(monkeypatch: pytest.MonkeyPatch) -> FakeChatProvider:
     provider = FakeChatProvider([])
     monkeypatch.setattr("app.routes.agent.provider_for", lambda config, session_id=None: provider)
     return provider
-
-
-async def seed_model_config(db_session_factory: async_sessionmaker[AsyncSession]) -> None:
-    async with db_session_factory() as session, session.begin():
-        session.add(
-            AgentModelSetting(
-                id=1,
-                base_url="https://gateway.test/v1",
-                api_key="test-model-key",
-                model="test-model",
-            )
-        )
 
 
 async def seed_retrieval_result(runtime_env: FakeRetriever, workspace_id: Any) -> None:
@@ -203,7 +225,8 @@ async def test_chat_without_a_configured_model_is_refused(
     entities: Any,
     runtime_env: FakeRetriever,
 ) -> None:
-    headers = await login(client, "alice", OWNER_PASSWORD)
+    del entities
+    headers = await login_headers(client, "alice", OWNER_PASSWORD)
     response = await client.post(
         "/v1/agent/chat",
         json={"message": "What is in these documents?"},
@@ -221,7 +244,7 @@ async def test_chat_refuses_a_user_with_no_memberships(
 ) -> None:
     del entities
     await seed_model_config(db_session_factory)
-    headers = await login(client, "admin", "admin-correct-password")
+    headers = await login_headers(client, "admin", "admin-correct-password")
     response = await client.post(
         "/v1/agent/chat",
         json={"message": "What is in these documents?"},
@@ -238,30 +261,19 @@ async def test_chat_streams_tool_calls_to_an_answer(
     db_session_factory: async_sessionmaker[AsyncSession],
     scripted_model: FakeChatProvider,
 ) -> None:
-    from app.agents.chat import ToolCall
-
-    await seed_model_config(db_session_factory)
-    await seed_retrieval_result(runtime_env, entities.finance.id)
-    scripted_model.turns = [
-        ChatTurn(
-            content=None,
-            tool_calls=[
-                ToolCall(id="call-1", name="search_context", arguments={"query": "revenue"})
-            ],
-        ),
-        ChatTurn(content="Net revenue rose by a tenth [1], per report.pdf.", tool_calls=[]),
-    ]
-
-    headers = await login(client, "alice", OWNER_PASSWORD)
-    response = await client.post(
-        "/v1/agent/chat",
-        json={"message": "How did revenue move?"},
-        headers=headers,
+    events = await _run_chat(
+        client,
+        db_session_factory,
+        runtime_env,
+        scripted_model,
+        turns=[
+            _search_turn(),
+            ChatTurn(content="Net revenue rose by a tenth [1], per report.pdf.", tool_calls=[]),
+        ],
+        message="How did revenue move?",
+        workspace_id=entities.finance.id,
     )
-    assert response.status_code == 200, response.text
-    assert response.headers["content-type"].startswith("text/event-stream")
 
-    events = sse_events(response.text)
     kinds = [event["type"] for event in events]
     assert kinds == ["turn_start", "tool_call", "tool_result", "final"]
     assert events[0]["turns_allowed"] == 50
@@ -292,30 +304,16 @@ async def test_a_stopped_run_carries_tool_results_into_the_next_turn(
     db_session_factory: async_sessionmaker[AsyncSession],
     scripted_model: FakeChatProvider,
 ) -> None:
-    from app.agents.chat import ToolCall
-
     await seed_model_config(db_session_factory)
     await seed_retrieval_result(runtime_env, entities.finance.id)
     app.dependency_overrides[get_settings] = lambda: settings.model_copy(
         update={"agent_max_turns": 1}
     )
-    scripted_model.turns = [
-        ChatTurn(
-            content=None,
-            tool_calls=[
-                ToolCall(id="call-1", name="search_context", arguments={"query": "revenue"})
-            ],
-        ),
-    ]
+    scripted_model.turns = [_search_turn()]
 
-    headers = await login(client, "alice", OWNER_PASSWORD)
-    stopped = await client.post(
-        "/v1/agent/chat",
-        json={"message": "How did revenue move?"},
-        headers=headers,
-    )
-    events = sse_events(stopped.text)
-    error = events[-1]
+    headers = await login_headers(client, "alice", OWNER_PASSWORD)
+    stopped = await _chat(client, headers, "How did revenue move?")
+    error = stopped[-1]
     assert error["type"] == "error"
     context = error["resume_context"]
     assert "search_context" in context
@@ -340,36 +338,17 @@ async def test_a_repeated_chunk_keeps_one_citation_label(
     db_session_factory: async_sessionmaker[AsyncSession],
     scripted_model: FakeChatProvider,
 ) -> None:
-    from app.agents.chat import ToolCall
-
     await seed_model_config(db_session_factory)
     source = a_source(entities.finance.id)
-    runtime_env.results.append([source])
-    runtime_env.results.append([source])
+    runtime_env.results.extend([[source], [source]])
     scripted_model.turns = [
-        ChatTurn(
-            content=None,
-            tool_calls=[
-                ToolCall(id="call-1", name="search_context", arguments={"query": "revenue"})
-            ],
-        ),
-        ChatTurn(
-            content=None,
-            tool_calls=[
-                ToolCall(id="call-2", name="search_context", arguments={"query": "revenue again"})
-            ],
-        ),
+        _search_turn(),
+        _search_turn("call-2", "revenue again"),
         ChatTurn(content="Net revenue rose by a tenth [1].", tool_calls=[]),
     ]
 
-    headers = await login(client, "alice", OWNER_PASSWORD)
-    response = await client.post(
-        "/v1/agent/chat",
-        json={"message": "How did revenue move?"},
-        headers=headers,
-    )
-    assert response.status_code == 200, response.text
-    events = sse_events(response.text)
+    headers = await login_headers(client, "alice", OWNER_PASSWORD)
+    events = await _chat(client, headers, "How did revenue move?")
     previews = [event["preview"] for event in events if event["type"] == "tool_result"]
     assert all("[1] filename=" in preview for preview in previews)
     assert [source["index"] for source in events[-1]["sources"]] == [1]
@@ -382,32 +361,19 @@ async def test_chat_can_list_queryable_files_without_a_row_reader(
     db_session_factory: async_sessionmaker[AsyncSession],
     scripted_model: FakeChatProvider,
 ) -> None:
-    from app.agents.chat import ToolCall
-
-    await seed_model_config(db_session_factory)
     await seed_queryable_csv(db_session_factory, entities.finance.id)
-    scripted_model.turns = [
-        ChatTurn(
-            content=None,
-            tool_calls=[
-                ToolCall(
-                    id="call-1",
-                    name="list_queryable_files",
-                    arguments={"pattern": "invoices"},
-                )
-            ],
-        ),
-        ChatTurn(content="Finance has invoices.csv.", tool_calls=[]),
-    ]
-
-    headers = await login(client, "alice", OWNER_PASSWORD)
-    response = await client.post(
-        "/v1/agent/chat",
-        json={"message": "Which invoice files can I query?"},
-        headers=headers,
+    events = await _run_chat(
+        client,
+        db_session_factory,
+        runtime_env,
+        scripted_model,
+        turns=[
+            _tool_turn(("call-1", "list_queryable_files", {"pattern": "invoices"})),
+            ChatTurn(content="Finance has invoices.csv.", tool_calls=[]),
+        ],
+        message="Which invoice files can I query?",
     )
-    assert response.status_code == 200, response.text
-    events = sse_events(response.text)
+
     assert [event["type"] for event in events] == [
         "turn_start",
         "tool_call",
@@ -427,25 +393,19 @@ async def test_a_tool_rejection_is_fed_back_to_the_model(
     db_session_factory: async_sessionmaker[AsyncSession],
     scripted_model: FakeChatProvider,
 ) -> None:
-    from app.agents.chat import ToolCall
-
-    await seed_model_config(db_session_factory)
-    scripted_model.turns = [
-        ChatTurn(
-            content=None,
-            tool_calls=[ToolCall(id="call-1", name="explode", arguments={})],
-        ),
-        ChatTurn(content="Understood; I cannot do that.", tool_calls=[]),
-    ]
-
-    headers = await login(client, "alice", OWNER_PASSWORD)
-    response = await client.post(
-        "/v1/agent/chat",
-        json={"message": "explode the database"},
-        headers=headers,
+    del entities
+    events = await _run_chat(
+        client,
+        db_session_factory,
+        runtime_env,
+        scripted_model,
+        turns=[
+            _tool_turn(("call-1", "explode", {})),
+            ChatTurn(content="Understood; I cannot do that.", tool_calls=[]),
+        ],
+        message="explode the database",
     )
-    assert response.status_code == 200, response.text
-    events = sse_events(response.text)
+
     tool_message = next(
         message for message in scripted_model.prompts[1] if message.get("role") == "tool"
     )
@@ -460,26 +420,20 @@ async def test_chat_scope_is_the_caller_memberships(
     db_session_factory: async_sessionmaker[AsyncSession],
     scripted_model: FakeChatProvider,
 ) -> None:
-    from app.agents.chat import ToolCall
-
-    await seed_model_config(db_session_factory)
-    await seed_retrieval_result(runtime_env, entities.legal.id)
-    scripted_model.turns = [
-        ChatTurn(
-            content=None,
-            tool_calls=[
-                ToolCall(id="call-1", name="search_context", arguments={"query": "holdings"})
-            ],
-        ),
-        ChatTurn(content="Here is what Legal holds [1].", tool_calls=[]),
-    ]
-    headers = await login(client, "bob", OUTSIDER_PASSWORD)
-    response = await client.post(
-        "/v1/agent/chat",
-        json={"message": "What do we have?"},
-        headers=headers,
+    await _run_chat(
+        client,
+        db_session_factory,
+        runtime_env,
+        scripted_model,
+        turns=[
+            _search_turn("call-1", "holdings"),
+            ChatTurn(content="Here is what Legal holds [1].", tool_calls=[]),
+        ],
+        message="What do we have?",
+        workspace_id=entities.legal.id,
+        username="bob",
+        password=OUTSIDER_PASSWORD,
     )
-    assert response.status_code == 200, response.text
     assert runtime_env.scopes == [[entities.legal.id]]
 
 
@@ -490,34 +444,29 @@ async def test_a_document_tool_outside_the_scope_is_rejected(
     db_session_factory: async_sessionmaker[AsyncSession],
     scripted_model: FakeChatProvider,
 ) -> None:
-    from app.agents.chat import ToolCall
-
-    await seed_model_config(db_session_factory)
-    scripted_model.turns = [
-        ChatTurn(
-            content=None,
-            tool_calls=[
-                ToolCall(
-                    id="call-1",
-                    name="read_document",
-                    arguments={
+    events = await _run_chat(
+        client,
+        db_session_factory,
+        runtime_env,
+        scripted_model,
+        turns=[
+            _tool_turn(
+                (
+                    "call-1",
+                    "read_document",
+                    {
                         "document_id": str(uuid4()),
                         "workspace_id": str(entities.finance.id),
                     },
                 )
-            ],
-        ),
-        ChatTurn(content="I cannot read that workspace's documents.", tool_calls=[]),
-    ]
-
-    headers = await login(client, "bob", OUTSIDER_PASSWORD)
-    response = await client.post(
-        "/v1/agent/chat",
-        json={"message": "Read the finance report."},
-        headers=headers,
+            ),
+            ChatTurn(content="I cannot read that workspace's documents.", tool_calls=[]),
+        ],
+        message="Read the finance report.",
+        username="bob",
+        password=OUTSIDER_PASSWORD,
     )
-    assert response.status_code == 200, response.text
-    events = sse_events(response.text)
+
     tool_message = next(
         message for message in scripted_model.prompts[1] if message.get("role") == "tool"
     )
@@ -562,35 +511,30 @@ async def test_download_refuses_a_role_without_the_permission(
     db_session_factory: async_sessionmaker[AsyncSession],
     scripted_model: FakeChatProvider,
 ) -> None:
-    from app.agents.chat import ToolCall
-
-    await seed_model_config(db_session_factory)
     document_id = await seed_document(db_session_factory, entities.legal.id, entities.user.id)
-    scripted_model.turns = [
-        ChatTurn(
-            content=None,
-            tool_calls=[
-                ToolCall(
-                    id="call-1",
-                    name="get_document_link",
-                    arguments={
+    events = await _run_chat(
+        client,
+        db_session_factory,
+        runtime_env,
+        scripted_model,
+        turns=[
+            _tool_turn(
+                (
+                    "call-1",
+                    "get_document_link",
+                    {
                         "document_id": str(document_id),
                         "workspace_id": str(entities.legal.id),
                     },
                 )
-            ],
-        ),
-        ChatTurn(content="I cannot download that file for you.", tool_calls=[]),
-    ]
-
-    headers = await login(client, "bob", OUTSIDER_PASSWORD)
-    response = await client.post(
-        "/v1/agent/chat",
-        json={"message": "Download the legal deck."},
-        headers=headers,
+            ),
+            ChatTurn(content="I cannot download that file for you.", tool_calls=[]),
+        ],
+        message="Download the legal deck.",
+        username="bob",
+        password=OUTSIDER_PASSWORD,
     )
-    assert response.status_code == 200, response.text
-    events = sse_events(response.text)
+
     tool_message = next(
         message for message in scripted_model.prompts[1] if message.get("role") == "tool"
     )
@@ -606,28 +550,20 @@ async def test_a_retrieval_outage_is_reported_not_fatal(
     db_session_factory: async_sessionmaker[AsyncSession],
     scripted_model: FakeChatProvider,
 ) -> None:
-    from app.agents.chat import ToolCall
-
+    del entities
     runtime_env.error = RetrievalUnavailable("Scoped context retrieval failed validation")
-    await seed_model_config(db_session_factory)
-    scripted_model.turns = [
-        ChatTurn(
-            content=None,
-            tool_calls=[
-                ToolCall(id="call-1", name="search_context", arguments={"query": "revenue"})
-            ],
-        ),
-        ChatTurn(content="I cannot reach the documents right now.", tool_calls=[]),
-    ]
-
-    headers = await login(client, "alice", OWNER_PASSWORD)
-    response = await client.post(
-        "/v1/agent/chat",
-        json={"message": "How did revenue move?"},
-        headers=headers,
+    events = await _run_chat(
+        client,
+        db_session_factory,
+        runtime_env,
+        scripted_model,
+        turns=[
+            _search_turn(),
+            ChatTurn(content="I cannot reach the documents right now.", tool_calls=[]),
+        ],
+        message="How did revenue move?",
     )
-    assert response.status_code == 200, response.text
-    events = sse_events(response.text)
+
     tool_message = next(
         message for message in scripted_model.prompts[1] if message.get("role") == "tool"
     )
@@ -661,25 +597,9 @@ async def test_a_streaming_answer_forwards_deltas_then_final(
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from app.agents.chat import ToolCall
-
     provider = FakeStreamingProvider(
         [
-            [
-                {
-                    "kind": "turn",
-                    "turn": ChatTurn(
-                        content=None,
-                        tool_calls=[
-                            ToolCall(
-                                id="call-1",
-                                name="search_context",
-                                arguments={"query": "revenue"},
-                            )
-                        ],
-                    ),
-                }
-            ],
+            [{"kind": "turn", "turn": _search_turn()}],
             [
                 {"kind": "delta", "text": "Net "},
                 {"kind": "delta", "text": "revenue rose "},
@@ -692,14 +612,8 @@ async def test_a_streaming_answer_forwards_deltas_then_final(
     await seed_model_config(db_session_factory)
     await seed_retrieval_result(runtime_env, entities.finance.id)
 
-    headers = await login(client, "alice", OWNER_PASSWORD)
-    response = await client.post(
-        "/v1/agent/chat",
-        json={"message": "How did revenue move?"},
-        headers=headers,
-    )
-    assert response.status_code == 200, response.text
-    events = sse_events(response.text)
+    headers = await login_headers(client, "alice", OWNER_PASSWORD)
+    events = await _chat(client, headers, "How did revenue move?")
     kinds = [event["type"] for event in events]
     assert kinds == [
         "turn_start",
@@ -717,10 +631,6 @@ async def test_a_streaming_answer_forwards_deltas_then_final(
 
 
 async def test_stream_turn_assembles_fragmented_tool_calls() -> None:
-    import httpx as httpx_module
-
-    from app.agents.chat import OpenAICompatibleChatProvider
-
     sse_body = (
         'data: {"model":"test-model","choices":[{"index":0,"delta":'
         '{"role":"assistant","content":"Let me look. "}}]}\n\n'
@@ -734,19 +644,15 @@ async def test_stream_turn_assembles_fragmented_tool_calls() -> None:
         "data: [DONE]\n\n"
     )
 
-    def handler(request: httpx_module.Request) -> httpx_module.Response:
-        return httpx_module.Response(
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
             200,
             headers={"content-type": "text/event-stream"},
             content=sse_body,
         )
 
-    provider = OpenAICompatibleChatProvider(
-        base_url="https://gateway.test/v1",
-        api_key="k",
-        model="test-model",
-        transport=httpx_module.MockTransport(handler),
-    )
+    provider = _mock_provider(handler)
     deltas: list[str] = []
     turn = None
     async for piece in provider.stream_turn(
@@ -767,15 +673,11 @@ async def test_stream_turn_assembles_fragmented_tool_calls() -> None:
 
 
 async def test_complete_sends_temperature_only_when_asked() -> None:
-    import httpx as httpx_module
-
-    from app.agents.chat import OpenAICompatibleChatProvider
-
     bodies: list[dict[str, Any]] = []
 
-    def handler(request: httpx_module.Request) -> httpx_module.Response:
+    def handler(request: httpx.Request) -> httpx.Response:
         bodies.append(json.loads(request.content))
-        return httpx_module.Response(
+        return httpx.Response(
             200,
             json={
                 "model": "test-model",
@@ -783,12 +685,7 @@ async def test_complete_sends_temperature_only_when_asked() -> None:
             },
         )
 
-    provider = OpenAICompatibleChatProvider(
-        base_url="https://gateway.test/v1",
-        api_key="k",
-        model="test-model",
-        transport=httpx_module.MockTransport(handler),
-    )
+    provider = _mock_provider(handler)
     try:
         await provider.complete(
             messages=[{"role": "user", "content": "hi"}], tools=[], temperature=0.0
@@ -813,7 +710,7 @@ class FakeAdminProvider:
 
 
 async def _admin_headers(client: httpx.AsyncClient) -> dict[str, str]:
-    return await login(client, "admin", "admin-correct-password")
+    return await login_headers(client, "admin", "admin-correct-password")
 
 
 async def test_a_preset_provider_fills_the_url_and_default_model(
@@ -824,6 +721,7 @@ async def test_a_preset_provider_fills_the_url_and_default_model(
 ) -> None:
     from app.db.models import AgentModelSetting as Row
 
+    del entities
     monkeypatch.setattr("app.routes.admin.OpenAICompatibleChatProvider", FakeAdminProvider)
     headers = await _admin_headers(client)
     response = await client.put(
@@ -854,6 +752,7 @@ async def test_a_custom_provider_without_a_base_url_is_refused(
     entities: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    del entities
     monkeypatch.setattr("app.routes.admin.OpenAICompatibleChatProvider", FakeAdminProvider)
     headers = await _admin_headers(client)
     response = await client.put(
@@ -905,8 +804,7 @@ async def test_the_client_session_id_reaches_the_provider(
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from uuid import UUID
-
+    del entities, runtime_env
     await seed_model_config(db_session_factory)
     captured: dict[str, Any] = {}
     provider = FakeChatProvider(
@@ -914,11 +812,12 @@ async def test_the_client_session_id_reaches_the_provider(
     )
 
     def capturing_provider_for(config: Any, session_id: str | None = None) -> Any:
+        del config
         captured["session_id"] = session_id
         return provider
 
     monkeypatch.setattr("app.routes.agent.provider_for", capturing_provider_for)
-    headers = await login(client, "alice", OWNER_PASSWORD)
+    headers = await login_headers(client, "alice", OWNER_PASSWORD)
     response = await client.post(
         "/v1/agent/chat",
         json={"message": "hello", "session_id": "my-conversation-0001"},
@@ -1090,41 +989,54 @@ async def test_an_outline_without_a_workspace_uses_the_whole_scope() -> None:
     assert outcome.text == "ok"
 
 
-async def test_an_answer_without_a_citation_is_replaced(
+@pytest.mark.parametrize(
+    ("first", "retry", "reason", "hidden"),
+    [
+        (
+            "Net revenue rose by a tenth.",
+            "Net revenue still rose by a tenth.",
+            "no_citation",
+            "Net revenue",
+        ),
+        (
+            "Net revenue rose by a tenth [9].",
+            "Net revenue rose by a tenth [9].",
+            "invalid_citation",
+            None,
+        ),
+    ],
+)
+async def test_an_ungrounded_answer_is_replaced(
     client: httpx.AsyncClient,
     entities: Any,
     runtime_env: FakeRetriever,
     db_session_factory: async_sessionmaker[AsyncSession],
     scripted_model: FakeChatProvider,
+    first: str,
+    retry: str,
+    reason: str,
+    hidden: str | None,
 ) -> None:
-    from app.agents.chat import ToolCall
-
-    await seed_model_config(db_session_factory)
-    await seed_retrieval_result(runtime_env, entities.finance.id)
-    scripted_model.turns = [
-        ChatTurn(
-            content=None,
-            tool_calls=[
-                ToolCall(id="call-1", name="search_context", arguments={"query": "revenue"})
-            ],
-        ),
-        ChatTurn(content="Net revenue rose by a tenth.", tool_calls=[]),
-        ChatTurn(content="Net revenue still rose by a tenth.", tool_calls=[]),
-    ]
-
-    headers = await login(client, "alice", OWNER_PASSWORD)
-    response = await client.post(
-        "/v1/agent/chat",
-        json={"message": "How did revenue move?"},
-        headers=headers,
+    events = await _run_chat(
+        client,
+        db_session_factory,
+        runtime_env,
+        scripted_model,
+        turns=[
+            _search_turn(),
+            ChatTurn(content=first, tool_calls=[]),
+            ChatTurn(content=retry, tool_calls=[]),
+        ],
+        message="How did revenue move?",
+        workspace_id=entities.finance.id,
     )
-    events = sse_events(response.text)
     final = events[-1]
     assert final["type"] == "final"
     assert final["replaced"] is True
-    assert final["reason"] == "no_citation"
-    assert "Net revenue" not in final["content"]
-    assert "could not verify" in final["content"]
+    assert final["reason"] == reason
+    if hidden is not None:
+        assert hidden not in final["content"]
+        assert "could not verify" in final["content"]
 
 
 async def test_an_answer_without_any_tool_is_replaced(
@@ -1134,18 +1046,15 @@ async def test_an_answer_without_any_tool_is_replaced(
     db_session_factory: async_sessionmaker[AsyncSession],
     scripted_model: FakeChatProvider,
 ) -> None:
-    await seed_model_config(db_session_factory)
-    scripted_model.turns = [
-        ChatTurn(content="Paris is the capital of France.", tool_calls=[]),
-    ]
-
-    headers = await login(client, "alice", OWNER_PASSWORD)
-    response = await client.post(
-        "/v1/agent/chat",
-        json={"message": "What is the capital of France?"},
-        headers=headers,
+    del entities
+    events = await _run_chat(
+        client,
+        db_session_factory,
+        runtime_env,
+        scripted_model,
+        turns=[ChatTurn(content="Paris is the capital of France.", tool_calls=[])],
+        message="What is the capital of France?",
     )
-    events = sse_events(response.text)
     final = events[-1]
     assert final["type"] == "final"
     assert final["replaced"] is True
@@ -1153,114 +1062,50 @@ async def test_an_answer_without_any_tool_is_replaced(
     assert "Paris" not in final["content"]
 
 
-async def test_a_citation_to_an_unserved_source_is_replaced(
+@pytest.mark.parametrize(
+    ("first", "second", "message"),
+    [
+        (
+            "Net revenue rose by a tenth.",
+            "Net revenue rose by a tenth [1].",
+            "How did revenue move?",
+        ),
+        (
+            "The 2026 edition revises simplicity (see reference [42]) [1].",
+            "The 2026 edition revises simplicity (reference 42) [1].",
+            "What changed in the new edition?",
+        ),
+    ],
+)
+async def test_a_retried_answer_recovers(
     client: httpx.AsyncClient,
     entities: Any,
     runtime_env: FakeRetriever,
     db_session_factory: async_sessionmaker[AsyncSession],
     scripted_model: FakeChatProvider,
+    first: str,
+    second: str,
+    message: str,
 ) -> None:
-    from app.agents.chat import ToolCall
-
-    await seed_model_config(db_session_factory)
-    await seed_retrieval_result(runtime_env, entities.finance.id)
-    scripted_model.turns = [
-        ChatTurn(
-            content=None,
-            tool_calls=[
-                ToolCall(id="call-1", name="search_context", arguments={"query": "revenue"})
-            ],
-        ),
-        ChatTurn(content="Net revenue rose by a tenth [9].", tool_calls=[]),
-        ChatTurn(content="Net revenue rose by a tenth [9].", tool_calls=[]),
-    ]
-
-    headers = await login(client, "alice", OWNER_PASSWORD)
-    response = await client.post(
-        "/v1/agent/chat",
-        json={"message": "How did revenue move?"},
-        headers=headers,
+    events = await _run_chat(
+        client,
+        db_session_factory,
+        runtime_env,
+        scripted_model,
+        turns=[
+            _search_turn(),
+            ChatTurn(content=first, tool_calls=[]),
+            ChatTurn(content=second, tool_calls=[]),
+        ],
+        message=message,
+        workspace_id=entities.finance.id,
     )
-    final = sse_events(response.text)[-1]
-    assert final["replaced"] is True
-    assert final["reason"] == "invalid_citation"
-
-
-async def test_no_citation_recovers_on_retry(
-    client: httpx.AsyncClient,
-    entities: Any,
-    runtime_env: FakeRetriever,
-    db_session_factory: async_sessionmaker[AsyncSession],
-    scripted_model: FakeChatProvider,
-) -> None:
-    from app.agents.chat import ToolCall
-
-    await seed_model_config(db_session_factory)
-    await seed_retrieval_result(runtime_env, entities.finance.id)
-    scripted_model.turns = [
-        ChatTurn(
-            content=None,
-            tool_calls=[
-                ToolCall(id="call-1", name="search_context", arguments={"query": "revenue"})
-            ],
-        ),
-        ChatTurn(content="Net revenue rose by a tenth.", tool_calls=[]),
-        ChatTurn(content="Net revenue rose by a tenth [1].", tool_calls=[]),
-    ]
-
-    headers = await login(client, "alice", OWNER_PASSWORD)
-    response = await client.post(
-        "/v1/agent/chat",
-        json={"message": "How did revenue move?"},
-        headers=headers,
-    )
-    final = sse_events(response.text)[-1]
+    final = events[-1]
     assert final["type"] == "final"
     assert "replaced" not in final
-    assert final["content"] == "Net revenue rose by a tenth [1]."
+    assert final["content"] == second
     assert len(final["sources"]) == 1
     assert final["sources"][0]["index"] == 1
-
-
-async def test_invalid_citation_recovers_on_retry(
-    client: httpx.AsyncClient,
-    entities: Any,
-    runtime_env: FakeRetriever,
-    db_session_factory: async_sessionmaker[AsyncSession],
-    scripted_model: FakeChatProvider,
-) -> None:
-    from app.agents.chat import ToolCall
-
-    await seed_model_config(db_session_factory)
-    await seed_retrieval_result(runtime_env, entities.finance.id)
-    scripted_model.turns = [
-        ChatTurn(
-            content=None,
-            tool_calls=[
-                ToolCall(id="call-1", name="search_context", arguments={"query": "simplicity"})
-            ],
-        ),
-        ChatTurn(
-            content="The 2026 edition revises simplicity (see reference [42]) [1].",
-            tool_calls=[],
-        ),
-        ChatTurn(
-            content="The 2026 edition revises simplicity (reference 42) [1].",
-            tool_calls=[],
-        ),
-    ]
-
-    headers = await login(client, "alice", OWNER_PASSWORD)
-    response = await client.post(
-        "/v1/agent/chat",
-        json={"message": "What changed in the new edition?"},
-        headers=headers,
-    )
-    final = sse_events(response.text)[-1]
-    assert final["type"] == "final"
-    assert "replaced" not in final
-    assert final["content"] == "The 2026 edition revises simplicity (reference 42) [1]."
-    assert len(final["sources"]) == 1
 
 
 async def test_bracketed_numbers_in_code_spans_do_not_trigger_invalid_citation(
@@ -1270,33 +1115,25 @@ async def test_bracketed_numbers_in_code_spans_do_not_trigger_invalid_citation(
     db_session_factory: async_sessionmaker[AsyncSession],
     scripted_model: FakeChatProvider,
 ) -> None:
-    from app.agents.chat import ToolCall
-
-    await seed_model_config(db_session_factory)
-    await seed_retrieval_result(runtime_env, entities.finance.id)
-    scripted_model.turns = [
-        ChatTurn(
-            content=None,
-            tool_calls=[
-                ToolCall(id="call-1", name="search_context", arguments={"query": "revenue"})
-            ],
-        ),
-        ChatTurn(
-            content=(
-                "The report indexes `items[0]` and `rows[42]` as shown [1]:\n"
-                "```python\nvalue = rows[99]\n```"
+    events = await _run_chat(
+        client,
+        db_session_factory,
+        runtime_env,
+        scripted_model,
+        turns=[
+            _search_turn(),
+            ChatTurn(
+                content=(
+                    "The report indexes `items[0]` and `rows[42]` as shown [1]:\n"
+                    "```python\nvalue = rows[99]\n```"
+                ),
+                tool_calls=[],
             ),
-            tool_calls=[],
-        ),
-    ]
-
-    headers = await login(client, "alice", OWNER_PASSWORD)
-    response = await client.post(
-        "/v1/agent/chat",
-        json={"message": "How is revenue indexed?"},
-        headers=headers,
+        ],
+        message="How is revenue indexed?",
+        workspace_id=entities.finance.id,
     )
-    final = sse_events(response.text)[-1]
+    final = events[-1]
     assert final["type"] == "final"
     assert "replaced" not in final
     assert len(final["sources"]) == 1
@@ -1309,27 +1146,19 @@ async def test_a_not_found_answer_after_a_search_is_allowed(
     db_session_factory: async_sessionmaker[AsyncSession],
     scripted_model: FakeChatProvider,
 ) -> None:
-    from app.agents.chat import ToolCall
-
-    await seed_model_config(db_session_factory)
-    await seed_retrieval_result(runtime_env, entities.finance.id)
-    scripted_model.turns = [
-        ChatTurn(
-            content=None,
-            tool_calls=[
-                ToolCall(id="call-1", name="search_context", arguments={"query": "revenue"})
-            ],
-        ),
-        ChatTurn(content="The documents do not mention that.", tool_calls=[]),
-    ]
-
-    headers = await login(client, "alice", OWNER_PASSWORD)
-    response = await client.post(
-        "/v1/agent/chat",
-        json={"message": "What about revenue?"},
-        headers=headers,
+    events = await _run_chat(
+        client,
+        db_session_factory,
+        runtime_env,
+        scripted_model,
+        turns=[
+            _search_turn(),
+            ChatTurn(content="The documents do not mention that.", tool_calls=[]),
+        ],
+        message="What about revenue?",
+        workspace_id=entities.finance.id,
     )
-    final = sse_events(response.text)[-1]
+    final = events[-1]
     assert final["type"] == "final"
     assert "replaced" not in final
     assert final["content"] == "The documents do not mention that."
@@ -1342,24 +1171,22 @@ async def test_a_meta_message_is_answered_without_a_tool(
     db_session_factory: async_sessionmaker[AsyncSession],
     scripted_model: FakeChatProvider,
 ) -> None:
-    await seed_model_config(db_session_factory)
-    scripted_model.turns = [
-        ChatTurn(content="Halo! Saya bisa mencari di dokumen workspace.", tool_calls=[]),
-    ]
-
-    headers = await login(client, "alice", OWNER_PASSWORD)
-    response = await client.post(
-        "/v1/agent/chat",
-        json={"message": "Halo"},
-        headers=headers,
+    del entities
+    events = await _run_chat(
+        client,
+        db_session_factory,
+        runtime_env,
+        scripted_model,
+        turns=[ChatTurn(content="Halo! Saya bisa mencari di dokumen workspace.", tool_calls=[])],
+        message="Halo",
     )
-    final = sse_events(response.text)[-1]
+    final = events[-1]
     assert final["type"] == "final"
     assert "replaced" not in final
     assert final["content"].startswith("Halo!")
 
 
-async def test_retrieval_settings_default_off_and_save_tests_laya(
+async def test_retrieval_settings_roundtrip(
     client: httpx.AsyncClient,
     entities: Any,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -1368,9 +1195,12 @@ async def test_retrieval_settings_default_off_and_save_tests_laya(
     from app.api.schemas import RetrievalTestResult
     from app.db.models import RetrievalSetting as Row
 
+    del entities
+    tested: list[tuple[str, str]] = []
+
     async def fake_test(settings: Any, provider: str, model: str) -> RetrievalTestResult:
         del settings
-        assert provider == "laya"
+        tested.append((provider, model))
         return RetrievalTestResult(ok=True, model=model, latency_ms=7, score=1.5)
 
     monkeypatch.setattr("app.routes.admin._test_rerank", fake_test)
@@ -1414,26 +1244,6 @@ async def test_retrieval_settings_default_off_and_save_tests_laya(
     assert row.rerank_blend == 1.0
     assert row.rerank_concurrency == 8
 
-
-async def test_retrieval_settings_save_bge_provider(
-    client: httpx.AsyncClient,
-    entities: Any,
-    db_session_factory: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from app.api.schemas import RetrievalTestResult
-    from app.db.models import RetrievalSetting as Row
-
-    seen: dict[str, str] = {}
-
-    async def fake_test(settings: Any, provider: str, model: str) -> RetrievalTestResult:
-        del settings
-        seen.update(provider=provider, model=model)
-        return RetrievalTestResult(ok=True, model=model, latency_ms=3, score=8.0)
-
-    monkeypatch.setattr("app.routes.admin._test_rerank", fake_test)
-    headers = await _admin_headers(client)
-
     response = await client.put(
         "/v1/admin/retrieval",
         json={
@@ -1452,7 +1262,7 @@ async def test_retrieval_settings_save_bge_provider(
     body = response.json()
     assert body["rerank_provider"] == "bge"
     assert body["rerank_blend"] == 0.3
-    assert seen == {"provider": "bge", "model": "bge-reranker-v2-m3"}
+    assert tested == [("laya", "laya"), ("bge", "bge-reranker-v2-m3")]
 
     async with db_session_factory() as session:
         row = await session.get(Row, 1)
@@ -1470,3 +1280,48 @@ async def test_include_superseded_dispatches_to_search_tools() -> None:
 
     assert kit.include_superseded_calls == [False, True]
     assert kit.text_include_superseded == [False, True]
+
+
+# --- agent-domain regressions folded from tests/test_bughunt_regressions.py ---
+
+
+def test_bool_argument_parses_strings_strictly() -> None:
+    assert _bool_argument({}, "include_superseded", False) is False
+    assert _bool_argument({"include_superseded": "false"}, "include_superseded") is False
+    assert _bool_argument({"include_superseded": "FALSE"}, "include_superseded") is False
+    assert _bool_argument({"include_superseded": "0"}, "include_superseded") is False
+    assert _bool_argument({"include_superseded": "true"}, "include_superseded") is True
+    assert _bool_argument({"include_superseded": True}, "include_superseded") is True
+    with pytest.raises(ToolRejection):
+        _bool_argument({"include_superseded": "maybe"}, "include_superseded")
+
+
+def test_grounding_failure_visual_citations_and_dangling_empty_served() -> None:
+    served = [
+        make_served_source(
+            index=1,
+            filename="report.pdf",
+            ordinal=0,
+            section_path=["Summary"],
+            page_numbers=[1],
+        )
+    ]
+    assert (
+        _grounding_failure(
+            "See the chart above.",
+            served,
+            ["search_context", "create_visual"],
+            "Show me revenue",
+            visuals=[{"id": "vis-1", "citations": [1]}],
+        )
+        is None
+    )
+    assert (
+        _grounding_failure(
+            "There are 12 documents [5].",
+            [],
+            ["find_documents"],
+            "How many documents?",
+        )
+        == "invalid_citation"
+    )

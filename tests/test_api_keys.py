@@ -19,6 +19,7 @@ from app.security.api_keys import (
     mint_api_key,
 )
 from tests.conftest import SeededEntities
+from tests.helpers import login_headers
 
 
 def test_generated_keys_are_well_formed_and_distinct() -> None:
@@ -414,3 +415,38 @@ async def test_get_bearer_user_rejects_a_token_the_wrong_way_round(
         with pytest.raises(AppError) as excinfo:
             await get_bearer_user(f"Bearer {forged}", session=session, settings=settings)
     assert excinfo.value.status_code == 401
+
+
+async def test_password_reset_revokes_active_api_keys(
+    client: httpx.AsyncClient,
+    entities: SeededEntities,
+    auth_headers: dict[str, str],
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    created = await client.post(
+        "/v1/api-keys",
+        headers=auth_headers,
+        json={"name": "cli-token"},
+    )
+    assert created.status_code == 201, created.text
+    raw_key = created.json()["key"]
+
+    async with db_session_factory() as db:
+        before = await authenticate_api_key(db, raw_key)
+        assert before is not None
+        assert before.id == entities.user.id
+
+    admin_headers = await login_headers(client, "admin", "admin-correct-password")
+    reset = await client.post(
+        f"/v1/admin/users/{entities.user.id}/password",
+        headers=admin_headers,
+    )
+    assert reset.status_code == 200, reset.text
+
+    async with db_session_factory() as db:
+        assert await authenticate_api_key(db, raw_key) is None
+        keys = list(
+            (await db.scalars(select(ApiKey).where(ApiKey.user_id == entities.user.id))).all()
+        )
+        assert keys
+        assert all(key.revoked_at is not None for key in keys)

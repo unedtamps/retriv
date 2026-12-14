@@ -10,10 +10,7 @@ __pycache__/
 htmlcov/
 data
 .zcode/
+.impeccable/
 
 # local model/tessdata caches used by offline diagnostics
 .cache/
-
-# Laya reranker experiment artifacts (large checkpoints; passages derived from the corpus)
-docs/reranker/checkpoints/
-docs/reranker/training/*.jsonl

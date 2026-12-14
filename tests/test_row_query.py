@@ -262,3 +262,39 @@ async def test_row_query_run_sets_truncated_when_rows_exceed_limit() -> None:
     exact = await rq_exact.run("SELECT value FROM document_rows", workspace_ids=(uuid4(),))
     assert exact.truncated is False
     assert exact.values == [{"value": 1}, {"value": 2}]
+
+
+def test_row_query_blocks_quoted_table_allowlist_bypass_and_duplicate_columns() -> None:
+    rq = runner()
+    for bad_sql in (
+        'select * from "processing_runs"',
+        'select * from public."pg_settings"',
+        'select * from "public"."workspaces"',
+        'select * from /* comment */ "pg_authid"',
+        'select * from only "workspaces"',
+        'select * from document_rows join "users" on true',
+    ):
+        with pytest.raises(RowQueryError):
+            rq._validate(bad_sql)
+
+    rq._validate('select * from "public"."document_rows"')
+
+    doc_id = uuid4()
+    row_id = uuid4()
+    ws_id = uuid4()
+    run_id = uuid4()
+    dup_keys = (
+        "id",
+        "origin_workspace_id",
+        "document_id",
+        "processing_run_id",
+        "row_number",
+        "sheet",
+        "data",
+        "id",
+    )
+    with pytest.raises(RowQueryError, match="Duplicate column names"):
+        rq._to_results(
+            [(row_id, ws_id, doc_id, run_id, 1, "", {"a": "1"}, doc_id)],
+            dup_keys,
+        )

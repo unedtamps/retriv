@@ -6,8 +6,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.models import WorkspaceMembership
 from app.security.authorization import ROLE_PERMISSIONS
 
-MAX_SCOPE_WORKSPACES = 1000
-
 
 async def searchable_workspace_ids(session: AsyncSession, user_id: UUID) -> list[UUID]:
     roles = [

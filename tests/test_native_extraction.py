@@ -1,3 +1,4 @@
+import asyncio
 import re
 from io import BytesIO
 from pathlib import Path
@@ -19,7 +20,7 @@ from app.extraction.markdown_ir import (
     promote_landmarks,
 )
 from app.extraction.native import EXTRACTOR_VERSION, NativeMarkdownExtractor
-from app.extraction.tables import markdown_table_cells, row_wise_table_text
+from app.extraction.tables import is_separator_row, markdown_table_cells, row_wise_table_text
 from tests.document_samples import (
     borderless_table_cells,
     borderless_table_pdf_bytes,
@@ -40,6 +41,25 @@ def write_sample(tmp_path: Path, data: bytes, name: str) -> Path:
     path = tmp_path / name
     path.write_bytes(data)
     return path
+
+
+def extract_sample(
+    tmp_path: Path,
+    data: bytes,
+    name: str,
+    *,
+    media_type: str = PDF_MEDIA_TYPE,
+    **overrides: Any,
+) -> ExtractionResult:
+    return an_extractor(**overrides).extract(
+        write_sample(tmp_path, data, name), media_type=media_type
+    )
+
+
+def save_docx(document: Any, tmp_path: Path, name: str) -> Path:
+    buffer = BytesIO()
+    document.save(buffer)
+    return write_sample(tmp_path, buffer.getvalue(), name)
 
 
 def an_extractor(**overrides: Any) -> NativeMarkdownExtractor:
@@ -105,6 +125,18 @@ def test_a_dead_column_is_dropped_from_a_markdown_table() -> None:
     cells = markdown_table_cells("|Name||Age|\n|---|---|---|\n|Ada||36|\n|Alan||41|\n")
 
     assert cells == (["Name", "Age"], [["Ada", "36"], ["Alan", "41"]])
+
+
+def test_markdown_table_drops_separator_for_single_and_multi_column_tables() -> None:
+    assert is_separator_row("| --- |") is True
+    assert is_separator_row("| --- | :---: | ---: |") is True
+    assert is_separator_row("| Alice | 100 |") is False
+
+    single = markdown_table_cells("| Item |\n| --- |\n| Widget |")
+    assert single == (["Item"], [["Widget"]])
+
+    multi = markdown_table_cells("| Name | Score |\n| --- | ---: |\n| Alice | 95 |")
+    assert multi == (["Name", "Score"], [["Alice", "95"]])
 
 
 def test_the_row_wise_table_repeats_the_row_label_per_cell() -> None:
@@ -354,8 +386,7 @@ def test_a_single_line_longer_than_the_budget_is_cut_at_tokens() -> None:
 def test_extracted_pdf_chunks_keep_reading_order_sections_and_pages(
     tmp_path: Path,
 ) -> None:
-    path = write_sample(tmp_path, landmark_pdf_bytes(), "landmark.pdf")
-    result = an_extractor().extract(path, media_type=PDF_MEDIA_TYPE)
+    result = extract_sample(tmp_path, landmark_pdf_bytes(), "landmark.pdf")
 
     assert result.extractor_version == EXTRACTOR_VERSION
     assert result.ocr_enabled is True
@@ -372,8 +403,7 @@ def test_extracted_pdf_chunks_keep_reading_order_sections_and_pages(
 
 
 def test_extracted_pdf_table_reaches_the_chunks_row_wise(tmp_path: Path) -> None:
-    path = write_sample(tmp_path, table_pdf_bytes(), "table.pdf")
-    result = an_extractor().extract(path, media_type=PDF_MEDIA_TYPE)
+    result = extract_sample(tmp_path, table_pdf_bytes(), "table.pdf")
 
     joined = "\n".join(c.text for c in result.chunks)
     assert "Year | Revenue | Laba" in joined
@@ -495,8 +525,7 @@ def test_a_label_only_row_survives_serialization() -> None:
 def test_the_document_artifact_is_the_markdown_itself(tmp_path: Path) -> None:
     import json
 
-    path = write_sample(tmp_path, landmark_pdf_bytes(), "landmark.pdf")
-    result = an_extractor().extract(path, media_type=PDF_MEDIA_TYPE)
+    result = extract_sample(tmp_path, landmark_pdf_bytes(), "landmark.pdf")
 
     payload = json.loads(result.document_json)
     assert payload["format"] == "retriv-markdown-1"
@@ -506,8 +535,7 @@ def test_the_document_artifact_is_the_markdown_itself(tmp_path: Path) -> None:
 
 
 def test_an_embedded_picture_is_lifted_and_marked(tmp_path: Path) -> None:
-    path = write_sample(tmp_path, image_pdf_bytes(), "image.pdf")
-    result = an_extractor(picture_images_enabled=True).extract(path, media_type=PDF_MEDIA_TYPE)
+    result = extract_sample(tmp_path, image_pdf_bytes(), "image.pdf", picture_images_enabled=True)
 
     assert len(result.images) == 1
     image = result.images[0]
@@ -540,8 +568,9 @@ def test_the_image_caps_bound_what_is_collected(tmp_path: Path) -> None:
 
 
 def test_a_vector_chart_is_rendered_and_marked(tmp_path: Path) -> None:
-    path = write_sample(tmp_path, vector_chart_pdf_bytes(), "chart.pdf")
-    result = an_extractor(picture_images_enabled=True).extract(path, media_type=PDF_MEDIA_TYPE)
+    result = extract_sample(
+        tmp_path, vector_chart_pdf_bytes(), "chart.pdf", picture_images_enabled=True
+    )
 
     assert len(result.images) == 1
     image = result.images[0]
@@ -554,31 +583,33 @@ def test_a_vector_chart_is_rendered_and_marked(tmp_path: Path) -> None:
 
 
 def test_a_ruled_table_is_not_mistaken_for_a_chart(tmp_path: Path) -> None:
-    path = write_sample(tmp_path, vector_table_pdf_bytes(), "table.pdf")
-    result = an_extractor(picture_images_enabled=True).extract(path, media_type=PDF_MEDIA_TYPE)
+    result = extract_sample(
+        tmp_path, vector_table_pdf_bytes(), "table.pdf", picture_images_enabled=True
+    )
 
     assert [image for image in result.images if image.ref.startswith("chart-")] == []
     assert not any(picture_refs(c.text) for c in result.chunks)
 
 
 def test_vector_chart_detection_is_off_with_image_processing(tmp_path: Path) -> None:
-    path = write_sample(tmp_path, vector_chart_pdf_bytes(), "chart.pdf")
-    result = an_extractor(picture_images_enabled=False).extract(path, media_type=PDF_MEDIA_TYPE)
+    result = extract_sample(
+        tmp_path, vector_chart_pdf_bytes(), "chart.pdf", picture_images_enabled=False
+    )
 
     assert result.images == []
 
 
 def test_a_page_with_a_lifted_picture_is_not_searched_for_charts(tmp_path: Path) -> None:
-    path = write_sample(tmp_path, image_pdf_bytes(), "image.pdf")
-    result = an_extractor(picture_images_enabled=True).extract(path, media_type=PDF_MEDIA_TYPE)
+    result = extract_sample(tmp_path, image_pdf_bytes(), "image.pdf", picture_images_enabled=True)
 
     assert len(result.images) == 1
     assert result.images[0].describe_hint == "picture"
 
 
 def test_a_bar_chart_is_found_without_a_single_diagonal(tmp_path: Path) -> None:
-    path = write_sample(tmp_path, vector_bar_chart_pdf_bytes(), "bars.pdf")
-    result = an_extractor(picture_images_enabled=True).extract(path, media_type=PDF_MEDIA_TYPE)
+    result = extract_sample(
+        tmp_path, vector_bar_chart_pdf_bytes(), "bars.pdf", picture_images_enabled=True
+    )
 
     charts = [image for image in result.images if image.ref.startswith("chart-")]
     assert len(charts) == 1
@@ -586,8 +617,9 @@ def test_a_bar_chart_is_found_without_a_single_diagonal(tmp_path: Path) -> None:
 
 
 def test_zebra_striping_alone_does_not_make_a_chart(tmp_path: Path) -> None:
-    path = write_sample(tmp_path, vector_zebra_table_pdf_bytes(), "zebra.pdf")
-    result = an_extractor(picture_images_enabled=True).extract(path, media_type=PDF_MEDIA_TYPE)
+    result = extract_sample(
+        tmp_path, vector_zebra_table_pdf_bytes(), "zebra.pdf", picture_images_enabled=True
+    )
 
     assert [image for image in result.images if image.ref.startswith("chart-")] == []
 
@@ -618,8 +650,9 @@ def build_docx_sample() -> bytes:
 
 
 def test_the_docx_walk_yields_headings_tables_and_no_pages(tmp_path: Path) -> None:
-    path = write_sample(tmp_path, build_docx_sample(), "sample.docx")
-    result = an_extractor().extract(path, media_type=DOCX_MEDIA_TYPE)
+    result = extract_sample(
+        tmp_path, build_docx_sample(), "sample.docx", media_type=DOCX_MEDIA_TYPE
+    )
 
     assert result.ocr_enabled is False
     assert result.page_count == 0
@@ -645,10 +678,7 @@ def test_the_docx_walk_lifts_inline_pictures(tmp_path: Path) -> None:
     document.add_heading("Grafik", level=1)
     document.add_paragraph("Berikut grafiknya.")
     document.add_picture(BytesIO(png))
-    buffer = BytesIO()
-    document.save(buffer)
-
-    path = write_sample(tmp_path, buffer.getvalue(), "picture.docx")
+    path = save_docx(document, tmp_path, "picture.docx")
     result = an_extractor(picture_images_enabled=True).extract(path, media_type=DOCX_MEDIA_TYPE)
 
     assert len(result.images) == 1
@@ -679,10 +709,7 @@ def test_a_picture_inside_a_table_cell_is_lifted_after_the_table(tmp_path: Path)
     run = table.cell(1, 1).paragraphs[0].add_run()
     run.add_picture(BytesIO(a_small_png()))
     document.add_paragraph("Catatan di bawah tabel.")
-    buffer = BytesIO()
-    document.save(buffer)
-
-    path = write_sample(tmp_path, buffer.getvalue(), "table-picture.docx")
+    path = save_docx(document, tmp_path, "table-picture.docx")
     result = an_extractor(picture_images_enabled=True).extract(path, media_type=DOCX_MEDIA_TYPE)
 
     assert len(result.images) == 1
@@ -704,10 +731,7 @@ def test_a_picture_only_table_still_lifts_its_picture(tmp_path: Path) -> None:
     table = document.add_table(rows=1, cols=1)
     run = table.cell(0, 0).paragraphs[0].add_run()
     run.add_picture(BytesIO(a_small_png()))
-    buffer = BytesIO()
-    document.save(buffer)
-
-    path = write_sample(tmp_path, buffer.getvalue(), "picture-table.docx")
+    path = save_docx(document, tmp_path, "picture-table.docx")
     result = an_extractor(picture_images_enabled=True).extract(path, media_type=DOCX_MEDIA_TYPE)
 
     assert len(result.images) == 1
@@ -720,9 +744,7 @@ def test_docx_blocks_carry_order_anchors_into_chunks(tmp_path: Path) -> None:
     document = docx.Document()
     document.add_paragraph("First paragraph.")
     document.add_paragraph("Second paragraph.")
-    buffer = BytesIO()
-    document.save(buffer)
-    path = write_sample(tmp_path, buffer.getvalue(), "anchors.docx")
+    path = save_docx(document, tmp_path, "anchors.docx")
 
     blocks, _images = build_docx_blocks(path, image_render_scale=2.0)
     assert [block.regions[0].anchor for block in blocks] == [
@@ -761,10 +783,7 @@ def test_docx_heading_styles_map_to_their_own_level(tmp_path: Path) -> None:
     for level in range(1, 7):
         document.add_heading(f"Bab level {level}", level=level)
     document.add_paragraph("Isi di bawah heading terdalam.")
-    buffer = BytesIO()
-    document.save(buffer)
-
-    path = write_sample(tmp_path, buffer.getvalue(), "levels.docx")
+    path = save_docx(document, tmp_path, "levels.docx")
     blocks, _images = build_docx_blocks(path, image_render_scale=2.0)
     levels = [(b.text, b.level) for b in blocks if b.kind == "heading"]
     assert levels == [
@@ -801,10 +820,7 @@ def test_docx_keeps_the_written_paragraph_table_paragraph_order(tmp_path: Path) 
     table.cell(1, 0).text = "A1"
     table.cell(1, 1).text = "77"
     document.add_paragraph("Paragraf penutup setelah tabel.")
-    buffer = BytesIO()
-    document.save(buffer)
-
-    path = write_sample(tmp_path, buffer.getvalue(), "interleaved.docx")
+    path = save_docx(document, tmp_path, "interleaved.docx")
     result = an_extractor().extract(path, media_type=DOCX_MEDIA_TYPE)
 
     blob = "\n".join(c.text for c in result.chunks)
@@ -822,10 +838,7 @@ def test_a_long_docx_table_splits_at_rows_repeating_the_header(tmp_path: Path) -
     for row in range(1, 21):
         table.cell(row, 0).text = f"R{row:02d}"
         table.cell(row, 1).text = str(row * 10)
-    buffer = BytesIO()
-    document.save(buffer)
-
-    path = write_sample(tmp_path, buffer.getvalue(), "long-table.docx")
+    path = save_docx(document, tmp_path, "long-table.docx")
     result = an_extractor(chunk_max_tokens=120).extract(path, media_type=DOCX_MEDIA_TYPE)
 
     blob = "\n".join(c.text for c in result.chunks)
@@ -848,10 +861,7 @@ def test_docx_merged_cells_keep_every_value(tmp_path: Path) -> None:
     merged.text = "Sel gabungan lebar"
     table.cell(2, 0).text = "C2"
     table.cell(2, 1).text = "31"
-    buffer = BytesIO()
-    document.save(buffer)
-
-    path = write_sample(tmp_path, buffer.getvalue(), "merged.docx")
+    path = save_docx(document, tmp_path, "merged.docx")
     result = an_extractor().extract(path, media_type=DOCX_MEDIA_TYPE)
 
     blob = "\n".join(c.text for c in result.chunks)
@@ -867,10 +877,7 @@ def test_an_unknown_docx_style_stays_a_text_block(tmp_path: Path) -> None:
     style = document.styles.add_style("Kustom Kita", WD_STYLE_TYPE.PARAGRAPH)
     document.add_paragraph("Ini Heading palsu", style=style)
     document.add_paragraph("Isi biasa.")
-    buffer = BytesIO()
-    document.save(buffer)
-
-    path = write_sample(tmp_path, buffer.getvalue(), "custom-style.docx")
+    path = save_docx(document, tmp_path, "custom-style.docx")
     result = an_extractor().extract(path, media_type=DOCX_MEDIA_TYPE)
 
     assert all(c.section_path == [] or not c.is_heading_only for c in result.chunks)
@@ -885,10 +892,7 @@ def test_the_docx_image_caps_bound_what_is_collected(tmp_path: Path) -> None:
     document = docx.Document()
     document.add_paragraph("Ada gambar di bawah.")
     document.add_picture(BytesIO(a_small_png()))
-    buffer = BytesIO()
-    document.save(buffer)
-
-    path = write_sample(tmp_path, buffer.getvalue(), "capped.docx")
+    path = save_docx(document, tmp_path, "capped.docx")
     result = an_extractor(picture_images_enabled=True, max_image_bytes=10).extract(
         path, media_type=DOCX_MEDIA_TYPE
     )
@@ -905,10 +909,7 @@ def test_a_picture_in_a_nested_table_is_still_lifted(tmp_path: Path) -> None:
     inner = outer.cell(0, 0).add_table(rows=1, cols=1)
     run = inner.cell(0, 0).paragraphs[0].add_run()
     run.add_picture(BytesIO(a_small_png()))
-    buffer = BytesIO()
-    document.save(buffer)
-
-    path = write_sample(tmp_path, buffer.getvalue(), "nested.docx")
+    path = save_docx(document, tmp_path, "nested.docx")
     result = an_extractor(picture_images_enabled=True).extract(path, media_type=DOCX_MEDIA_TYPE)
 
     assert len(result.images) == 1
@@ -916,8 +917,7 @@ def test_a_picture_in_a_nested_table_is_still_lifted(tmp_path: Path) -> None:
 
 
 def test_a_two_column_pdf_reads_each_column_whole(tmp_path: Path) -> None:
-    path = write_sample(tmp_path, two_column_pdf_bytes(), "twocol.pdf")
-    result = an_extractor().extract(path, media_type=PDF_MEDIA_TYPE)
+    result = extract_sample(tmp_path, two_column_pdf_bytes(), "twocol.pdf")
 
     blob = "\n".join(c.text for c in result.chunks)
     lefts = [blob.index(f"L{index:02d}") for index in range(16)]
@@ -946,10 +946,7 @@ def test_a_docx_text_box_is_read_after_its_anchor(tmp_path: Path) -> None:
     )
     anchor.add_run()._r.append(pict)
     document.add_paragraph("Sesudah sidebar.")
-    buffer = BytesIO()
-    document.save(buffer)
-
-    path = write_sample(tmp_path, buffer.getvalue(), "sidebar.docx")
+    path = save_docx(document, tmp_path, "sidebar.docx")
     result = an_extractor().extract(path, media_type=DOCX_MEDIA_TYPE)
 
     blob = "\n".join(c.text for c in result.chunks)
@@ -960,8 +957,7 @@ def test_a_docx_text_box_is_read_after_its_anchor(tmp_path: Path) -> None:
 
 @pytest.mark.integration
 def test_a_scanned_page_is_read_by_ocr(tmp_path: Path) -> None:
-    path = write_sample(tmp_path, scanned_pdf_bytes(), "scan.pdf")
-    result = an_extractor().extract(path, media_type=PDF_MEDIA_TYPE)
+    result = extract_sample(tmp_path, scanned_pdf_bytes(), "scan.pdf")
 
     assert result.page_count == 1
     assert result.source_text_chars == 0
@@ -1023,6 +1019,58 @@ def test_the_sandbox_runs_the_native_runner(tmp_path: Path) -> None:
     assert body and "Microsoft develops and licenses software." in body[0].text
 
 
+async def test_sandbox_extract_async_kills_child_process_on_cancel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import sys
+
+    from app.extraction.sandbox import SandboxedExtractor
+
+    pid_file = tmp_path / "child.pid"
+    sample = tmp_path / "dummy.pdf"
+    sample.write_bytes(b"%PDF-1.4\n")
+
+    extractor = SandboxedExtractor(
+        chunk_max_tokens=200,
+        tokenizer_name="cl100k_base",
+        scan_text_threshold=50,
+        scan_page_describe=False,
+        timeout_seconds=30,
+        memory_limit_bytes=1024 * 1024 * 512,
+        max_processes=16,
+        max_artifact_bytes=1024 * 1024,
+        max_chunk_payload_bytes=1024 * 1024,
+        max_extracted_text_bytes=1024 * 1024,
+        max_chunks=100,
+    )
+
+    script = (
+        f"import os, time; open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(30)"
+    )
+    monkeypatch.setattr(
+        extractor,
+        "_build_command",
+        lambda _path, *, media_type, output_dir: [sys.executable, "-c", script],
+    )
+
+    task = asyncio.create_task(extractor.extract_async(sample, media_type="application/pdf"))
+    for _ in range(50):
+        if pid_file.exists() and pid_file.read_text().strip():
+            break
+        await asyncio.sleep(0.05)
+    assert pid_file.exists()
+    child_pid = int(pid_file.read_text().strip())
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
+
+
 def a_large_jpeg_photo(width: int = 3000, height: int = 2000) -> bytes:
     import numpy as np
     import pymupdf
@@ -1043,9 +1091,7 @@ def test_an_oversized_docx_picture_is_shrunk_not_dropped(tmp_path: Path) -> None
     document = docx.Document()
     document.add_paragraph("Foto tim.")
     document.add_picture(BytesIO(photo))
-    buffer = BytesIO()
-    document.save(buffer)
-    path = write_sample(tmp_path, buffer.getvalue(), "big-photo.docx")
+    path = save_docx(document, tmp_path, "big-photo.docx")
 
     result = an_extractor(
         picture_images_enabled=True,

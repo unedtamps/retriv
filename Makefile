@@ -17,7 +17,7 @@ UV_RUN := uv run --env-file $(ENV_FILE) --
 COMPOSE := docker compose --env-file $(ENV_FILE)
 COMPOSE_WORKER := $(COMPOSE) up -d --scale worker=$(RETRIV_WORKER_REPLICAS) worker
 
-.PHONY: help install infra worker run-worker run-build migrate bootstrap api run web status logs down test test-postgres check check-env sql-role
+.PHONY: help install infra worker run-worker run-build migrate bootstrap api run web status logs down test test-postgres test-e2e check check-env sql-role
 
 help:
 	@printf '%s\n' \
@@ -170,6 +170,19 @@ test-postgres: check-env
 	RETRIV_DATABASE_URL="$$scratch_url" uv run alembic upgrade head >/dev/null; \
 	printf 'Postgres tests against retriv_test (the dev database is not touched)\n'; \
 	TEST_POSTGRES_URL="$$scratch_url" uv run pytest tests/test_postgres_integration.py -q
+
+# Real-request E2E suite: provisions a scratch retriv_e2e database (never touching
+# retriv dev DB or Cloudflare R2) and calls the real embedding endpoint from .env.
+test-e2e: check-env
+	@set -a; . ./$(ENV_FILE); set +a; \
+	scratch_url="postgresql+asyncpg://$$POSTGRES_USER:$$POSTGRES_PASSWORD@127.0.0.1:7432/retriv_e2e"; \
+	PGPASSWORD="$$POSTGRES_PASSWORD" psql -h 127.0.0.1 -p 7432 -U "$$POSTGRES_USER" -d postgres \
+		-tAc "SELECT 1 FROM pg_database WHERE datname='retriv_e2e'" 2>/dev/null | grep -q 1 \
+		|| PGPASSWORD="$$POSTGRES_PASSWORD" psql -h 127.0.0.1 -p 7432 -U "$$POSTGRES_USER" -d postgres \
+			-c "CREATE DATABASE retriv_e2e" >/dev/null; \
+	RETRIV_DATABASE_URL="$$scratch_url" uv run alembic upgrade head >/dev/null; \
+	printf 'Real-request E2E against retriv_e2e + real embeddings (%s)\n' "$$RETRIV_EMBEDDING_BASE_URL"; \
+	E2E_POSTGRES_URL="$$scratch_url" uv run pytest tests/e2e -v
 
 check:
 	uv run pytest -q

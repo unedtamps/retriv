@@ -21,6 +21,7 @@ from app.documents.validation import (
     StagedUpload,
     validate_document,
 )
+from app.extraction.xlsx_charts import ChartData, ChartSeries, render_chart
 from tests.conftest import SeededEntities
 from tests.document_samples import (
     xlsx_complex_bytes,
@@ -212,6 +213,32 @@ async def test_xlsx_visuals_are_described_and_stored(
     chart = next(image for image in images if image.ref == "chart-1")
     assert chart.caption == "Revenue by Month"
     assert stored_run.status == RUN_READY
+
+
+def test_xlsx_chart_handles_uneven_series_lengths() -> None:
+    for kind, horizontal, stacked in (
+        ("barChart", False, True),
+        ("barChart", True, True),
+        ("lineChart", False, False),
+        ("areaChart", False, False),
+    ):
+        chart = ChartData(
+            title="Uneven",
+            kind=kind,
+            series=[
+                ChartSeries(name="S1", categories=["Q1", "Q2", "Q3"], values=[10.0, 20.0, 30.0]),
+                ChartSeries(name="S2", categories=["Q1", "Q2"], values=[5.0, 15.0]),
+                ChartSeries(
+                    name="S3",
+                    categories=["Q1", "Q2", "Q3", "Q4"],
+                    values=[1.0, 2.0, 3.0, 4.0],
+                ),
+            ],
+            stacked=stacked,
+            horizontal=horizontal,
+        )
+        png = render_chart(chart)
+        assert png.startswith(b"\x89PNG")
 
 
 async def test_xlsx_row_cap_fails_the_run(

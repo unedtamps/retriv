@@ -66,7 +66,7 @@ from app.infrastructure.storage import (
 from app.processing.worker import ProcessingWorker, utcnow
 from app.sections import encode_section_key
 from app.vision.base import VisionProviderError
-from tests.conftest import SeededEntities
+from tests.conftest import InMemoryObjectStorage, SeededEntities
 from tests.document_samples import (
     csv_bytes,
     csv_semicolon_bytes,
@@ -305,6 +305,106 @@ async def seed_document(
     return document, run
 
 
+async def seed_pdf_runs(
+    session_factory: async_sessionmaker[AsyncSession],
+    workspace_id: UUID,
+    count: int,
+    *,
+    storage: FakeStorage | None = None,
+) -> list[ProcessingRun]:
+    runs: list[ProcessingRun] = []
+    for index in range(count):
+        _, run = await seed_document(
+            session_factory,
+            workspace_id,
+            storage=storage,
+            content=f"document number {index}".encode(),
+            filename=f"report-{index}.pdf",
+        )
+        runs.append(run)
+    return runs
+
+
+async def queue_run(
+    session_factory: async_sessionmaker[AsyncSession],
+    document: Document,
+    *,
+    job_kind: str = JOB_EXTRACT,
+) -> ProcessingRun:
+    run = ProcessingRun(
+        id=uuid4(),
+        document_id=document.id,
+        origin_workspace_id=document.origin_workspace_id,
+        job_kind=job_kind,
+        pipeline_version="2026.1",
+        status=RUN_QUEUED,
+    )
+    async with session_factory() as session, session.begin():
+        session.add(run)
+    return run
+
+
+async def stored_run(
+    session_factory: async_sessionmaker[AsyncSession], run_id: UUID
+) -> ProcessingRun:
+    async with session_factory() as session:
+        run = await session.get(ProcessingRun, run_id)
+    assert run is not None
+    return run
+
+
+async def chunks_of(
+    session_factory: async_sessionmaker[AsyncSession], document_id: UUID
+) -> list[DocumentChunk]:
+    async with session_factory() as session:
+        return list(
+            (
+                await session.scalars(
+                    select(DocumentChunk).where(DocumentChunk.document_id == document_id)
+                )
+            ).all()
+        )
+
+
+async def embeddings_of(
+    session_factory: async_sessionmaker[AsyncSession], document_id: UUID
+) -> list[ChunkEmbedding]:
+    async with session_factory() as session:
+        return list(
+            (
+                await session.scalars(
+                    select(ChunkEmbedding).where(ChunkEmbedding.document_id == document_id)
+                )
+            ).all()
+        )
+
+
+async def rows_of(
+    session_factory: async_sessionmaker[AsyncSession], document_id: UUID
+) -> list[DocumentRow]:
+    async with session_factory() as session:
+        return list(
+            (
+                await session.scalars(
+                    select(DocumentRow).where(DocumentRow.document_id == document_id)
+                )
+            ).all()
+        )
+
+
+async def images_of(
+    session_factory: async_sessionmaker[AsyncSession], document_id: UUID
+) -> list[DocumentImage]:
+    async with session_factory() as session:
+        return list(
+            (
+                await session.scalars(
+                    select(DocumentImage).where(DocumentImage.document_id == document_id)
+                )
+            ).all()
+        )
+
+
 async def test_worker_indexes_a_document_end_to_end(
     db_session_factory: async_sessionmaker[AsyncSession],
     settings: Settings,
@@ -317,20 +417,10 @@ async def test_worker_indexes_a_document_end_to_end(
 
     assert await worker.run_once() is True
 
-    async with db_session_factory() as session:
-        finished = await session.get(ProcessingRun, run.id)
-        chunks = (
-            await session.scalars(
-                select(DocumentChunk).where(DocumentChunk.document_id == document.id)
-            )
-        ).all()
-        embeddings = (
-            await session.scalars(
-                select(ChunkEmbedding).where(ChunkEmbedding.document_id == document.id)
-            )
-        ).all()
+    finished = await stored_run(db_session_factory, run.id)
+    chunks = await chunks_of(db_session_factory, document.id)
+    embeddings = await embeddings_of(db_session_factory, document.id)
 
-    assert finished is not None
     assert finished.status == RUN_READY
     assert finished.chunk_count == 1
     assert finished.embedded_chunk_count == 1
@@ -356,9 +446,7 @@ async def test_a_completed_run_records_its_progress_and_its_attempt(
 
     assert await worker.run_once() is True
 
-    async with db_session_factory() as session:
-        finished = await session.get(ProcessingRun, run.id)
-    assert finished is not None
+    finished = await stored_run(db_session_factory, run.id)
     assert finished.status == RUN_READY
     assert finished.started_at is not None
     assert finished.completed_at is not None
@@ -388,17 +476,7 @@ async def test_a_queued_delete_is_claimed_ahead_of_queued_extracts(
     await seed_document(
         db_session_factory, entities.finance.id, storage=storage, content=b"the second document"
     )
-    async with db_session_factory() as session, session.begin():
-        session.add(
-            ProcessingRun(
-                id=uuid4(),
-                document_id=first_document.id,
-                origin_workspace_id=first_document.origin_workspace_id,
-                job_kind=JOB_DELETE,
-                pipeline_version="2026.1",
-                status=RUN_QUEUED,
-            )
-        )
+    await queue_run(db_session_factory, first_document, job_kind=JOB_DELETE)
 
     worker = build_worker(db_session_factory, settings, storage=storage)
     assert await worker._claim_one() is not None
@@ -429,9 +507,7 @@ async def test_an_expired_lease_is_reclaimed_and_retried(
     worker = build_worker(db_session_factory, settings, storage=storage)
     assert await worker.run_once() is True
 
-    async with db_session_factory() as session:
-        finished = await session.get(ProcessingRun, run.id)
-    assert finished is not None
+    finished = await stored_run(db_session_factory, run.id)
     assert finished.status == RUN_READY
     assert finished.lease_token is None
     assert finished.lease_until is None
@@ -454,9 +530,7 @@ async def test_a_run_exhausting_its_attempts_is_failed(
     worker = build_worker(db_session_factory, settings, storage=storage)
     assert await worker.run_once() is False, "the run is dead-lettered, not processed"
 
-    async with db_session_factory() as session:
-        failed = await session.get(ProcessingRun, run.id)
-    assert failed is not None
+    failed = await stored_run(db_session_factory, run.id)
     assert failed.status == RUN_FAILED
     assert (
         "expired" in (failed.last_error or "").lower()
@@ -527,9 +601,7 @@ async def test_a_lossy_extraction_fails_instead_of_indexing_a_partial_document(
     with caplog.at_level(logging.ERROR, logger="app.processing.worker"):
         assert await worker.run_once() is True, "the run advances, then fails validation"
 
-    async with db_session_factory() as session:
-        failed = await session.get(ProcessingRun, run.id)
-    assert failed is not None
+    failed = await stored_run(db_session_factory, run.id)
     assert failed.status == RUN_FAILED
     assert "of the text in this document" in (failed.last_error or "")
     assert vectors.vectors == {}, "no vectors may be written for a lossy extraction"
@@ -561,9 +633,7 @@ async def test_extraction_running_out_of_memory_names_the_limit_to_raise(
     with caplog.at_level(logging.ERROR, logger="app.processing.worker"):
         assert await worker.run_once() is True, "the run advances, then fails"
 
-    async with db_session_factory() as session:
-        failed = await session.get(ProcessingRun, run.id)
-    assert failed is not None
+    failed = await stored_run(db_session_factory, run.id)
     assert failed.status == RUN_FAILED, "a fixed limit must not burn retries"
     assert failed.attempts == 1
     message = failed.last_error or ""
@@ -590,9 +660,7 @@ async def test_extraction_coverage_is_not_enforced_without_a_text_layer(
     worker = build_worker(db_session_factory, settings, storage=storage, extractor=extractor)
     assert await worker.run_once() is True
 
-    async with db_session_factory() as session:
-        finished = await session.get(ProcessingRun, run.id)
-    assert finished is not None
+    finished = await stored_run(db_session_factory, run.id)
     assert finished.status == RUN_READY
 
 
@@ -643,7 +711,6 @@ async def test_delete_removes_the_document_and_everything_that_cascades(
     async with db_session_factory() as session, session.begin():
         stored = await session.get(Document, document.id)
         assert stored is not None
-        assert stored is not None
         await enqueue_delete(session, stored, settings)
 
     async with db_session_factory() as session:
@@ -664,16 +731,8 @@ async def test_delete_removes_the_document_and_everything_that_cascades(
 
     async with db_session_factory() as session:
         assert await session.get(Document, document.id) is None
-        chunks = (
-            await session.scalars(
-                select(DocumentChunk).where(DocumentChunk.document_id == document.id)
-            )
-        ).all()
-        embeddings = (
-            await session.scalars(
-                select(ChunkEmbedding).where(ChunkEmbedding.document_id == document.id)
-            )
-        ).all()
+    chunks = await chunks_of(db_session_factory, document.id)
+    embeddings = await embeddings_of(db_session_factory, document.id)
     assert chunks == []
     assert embeddings == [], "the ledger, vectors included, went with the document"
 
@@ -694,15 +753,13 @@ async def test_delete_cancels_an_extraction_still_in_flight(
     async with db_session_factory() as session, session.begin():
         stored = await session.get(Document, document.id)
         assert stored is not None
-        assert stored is not None
         await enqueue_delete(session, stored, settings)
 
+    cancelled = await stored_run(db_session_factory, extract_run.id)
     async with db_session_factory() as session:
-        cancelled = await session.get(ProcessingRun, extract_run.id)
         delete_run = await session.scalar(
             select(ProcessingRun).where(ProcessingRun.job_kind == JOB_DELETE)
         )
-    assert cancelled is not None
     assert cancelled.status == RUN_CANCELLED
     assert delete_run is not None
     assert delete_run.status == RUN_QUEUED
@@ -724,7 +781,6 @@ async def test_a_delete_run_is_never_cancelled_by_its_own_enqueue(
     for _ in range(2):
         async with db_session_factory() as session, session.begin():
             stored = await session.get(Document, document.id)
-            assert stored is not None
             assert stored is not None
             await enqueue_delete(session, stored, settings)
 
@@ -752,7 +808,6 @@ async def test_a_tombstone_sweep_removes_leaked_artifacts(
     async with db_session_factory() as session, session.begin():
         stored = await session.get(Document, document.id)
         assert stored is not None
-        assert stored is not None
         stored.deleted_at = datetime.now(UTC)
 
     worker = build_worker(db_session_factory, settings, storage=storage)
@@ -769,6 +824,53 @@ async def test_a_tombstone_sweep_removes_leaked_artifacts(
     assert ("raw-documents", document.object_key) not in storage.objects, (
         "the sweep reaches the raw upload too"
     )
+
+
+async def test_reconcile_deleted_artifacts_removes_zombie_tombstoned_document(
+    settings: Settings,
+    entities: SeededEntities,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    object_storage: InMemoryObjectStorage,
+) -> None:
+    async with db_session_factory() as db:
+        doc = Document(
+            origin_workspace_id=entities.finance.id,
+            original_filename="dead.pdf",
+            detected_media_type="application/pdf",
+            size_bytes=100,
+            sha256="b" * 64,
+            bucket=settings.s3_raw_bucket,
+            object_key=f"workspaces/{entities.finance.id}/objects/{'b' * 64}/dead",
+            created_by_user_id=entities.user.id,
+            deleted_at=datetime.now(UTC),
+        )
+        db.add(doc)
+        await db.flush()
+        db.add(
+            ProcessingRun(
+                document_id=doc.id,
+                origin_workspace_id=entities.finance.id,
+                job_kind=JOB_DELETE,
+                pipeline_version="1",
+                status=RUN_FAILED,
+                attempts=5,
+            )
+        )
+        await db.commit()
+        doc_id = doc.id
+
+    worker = ProcessingWorker(
+        session_factory=db_session_factory,
+        storage=object_storage,
+        extractor=FakeExtractor(),
+        settings=settings,
+        embedding_provider=FakeEmbeddingProvider(),
+    )
+    worker._next_artifact_reconciliation = datetime.now(UTC)
+    await worker._reconcile_deleted_artifacts()
+
+    async with db_session_factory() as db:
+        assert await db.get(Document, doc_id) is None
 
 
 async def test_embedding_backfill_requeues_a_run_left_half_indexed(
@@ -798,12 +900,7 @@ async def test_embedding_backfill_requeues_a_run_left_half_indexed(
     assert await backfill.run_once() is True
 
     assert len(vectors.vectors) == 1
-    async with db_session_factory() as session:
-        embeddings = (
-            await session.scalars(
-                select(ChunkEmbedding).where(ChunkEmbedding.document_id == document.id)
-            )
-        ).all()
+    embeddings = await embeddings_of(db_session_factory, document.id)
     assert [embedding.status for embedding in embeddings] == [EMBEDDING_INDEXED]
 
 
@@ -869,12 +966,7 @@ async def test_embedding_backfill_finds_a_run_behind_finished_ones(
     assert await backfill.run_once() is True
 
     assert len(vectors.vectors) == 1
-    async with db_session_factory() as session:
-        embeddings = (
-            await session.scalars(
-                select(ChunkEmbedding).where(ChunkEmbedding.document_id == document.id)
-            )
-        ).all()
+    embeddings = await embeddings_of(db_session_factory, document.id)
     assert [embedding.status for embedding in embeddings] == [EMBEDDING_INDEXED]
 
 
@@ -904,18 +996,8 @@ async def test_worker_stores_csv_rows_and_never_embeds_them(
 
     assert await worker.run_once() is True
 
-    async with db_session_factory() as session:
-        stored = await session.get(ProcessingRun, run.id)
-        assert stored is not None
-        rows = (
-            (
-                await session.execute(
-                    select(DocumentRow).where(DocumentRow.document_id == document.id)
-                )
-            )
-            .scalars()
-            .all()
-        )
+    stored = await stored_run(db_session_factory, run.id)
+    rows = await rows_of(db_session_factory, document.id)
 
     assert stored.status == RUN_READY
     assert stored.row_count == 3
@@ -986,19 +1068,9 @@ async def test_worker_stores_json_rows_and_never_embeds_them(
 
     assert await worker.run_once() is True
 
-    async with db_session_factory() as session:
-        stored = await session.get(ProcessingRun, run.id)
-        rows = (
-            (
-                await session.execute(
-                    select(DocumentRow).where(DocumentRow.document_id == document.id)
-                )
-            )
-            .scalars()
-            .all()
-        )
+    stored = await stored_run(db_session_factory, run.id)
+    rows = await rows_of(db_session_factory, document.id)
 
-    assert stored is not None
     assert stored.status == RUN_READY
     assert stored.row_count == 2
     assert stored.chunk_count == 0
@@ -1043,9 +1115,7 @@ async def test_worker_rejects_a_json_payload_that_does_not_follow_the_protocol(
 
     assert await worker.run_once() is True
 
-    async with db_session_factory() as session:
-        failed = await session.get(ProcessingRun, run.id)
-    assert failed is not None
+    failed = await stored_run(db_session_factory, run.id)
     assert failed.status == RUN_FAILED
     assert "retriv-json v1 protocol" in (failed.last_error or "")
 
@@ -1093,29 +1163,11 @@ async def test_a_reingest_removes_the_superseded_rows(
     worker = build_worker(db_session_factory, settings, storage=storage)
     assert await worker.run_once() is True
 
-    second = ProcessingRun(
-        id=uuid4(),
-        document_id=document.id,
-        origin_workspace_id=document.origin_workspace_id,
-        job_kind=JOB_EXTRACT,
-        pipeline_version="2026.1",
-        status=RUN_QUEUED,
-    )
-    async with db_session_factory() as session, session.begin():
-        session.add(second)
+    second = await queue_run(db_session_factory, document)
 
     assert await worker.run_once() is True
 
-    async with db_session_factory() as session:
-        rows = (
-            (
-                await session.execute(
-                    select(DocumentRow).where(DocumentRow.document_id == document.id)
-                )
-            )
-            .scalars()
-            .all()
-        )
+    rows = await rows_of(db_session_factory, document.id)
 
     assert [row.processing_run_id for row in rows] == [second.id] * 3
 
@@ -1225,9 +1277,7 @@ async def test_a_utf8_bom_does_not_become_the_first_column_name(
 
     assert await worker.run_once() is True
 
-    async with db_session_factory() as session:
-        stored = await session.get(ProcessingRun, run.id)
-        assert stored is not None
+    stored = await stored_run(db_session_factory, run.id)
     assert stored.csv_columns == [
         {"sheet": "", "columns": ["id", "status", "amount", "currency"], "rows": 3}
     ]
@@ -1254,30 +1304,11 @@ async def test_deleting_a_csv_document_removes_its_rows(
         stored = await session.get(Document, document.id)
         assert stored is not None
         stored.deleted_at = utcnow()
-    async with db_session_factory() as session, session.begin():
-        session.add(
-            ProcessingRun(
-                id=uuid4(),
-                document_id=document.id,
-                origin_workspace_id=document.origin_workspace_id,
-                job_kind=JOB_DELETE,
-                pipeline_version="2026.1",
-                status=RUN_QUEUED,
-            )
-        )
+    await queue_run(db_session_factory, document, job_kind=JOB_DELETE)
 
     assert await worker.run_once() is True
 
-    async with db_session_factory() as session:
-        remaining = (
-            (
-                await session.execute(
-                    select(DocumentRow).where(DocumentRow.document_id == document.id)
-                )
-            )
-            .scalars()
-            .all()
-        )
+    remaining = await rows_of(db_session_factory, document.id)
     assert remaining == []
 
 
@@ -1319,15 +1350,8 @@ async def test_a_picture_description_is_folded_into_the_chunk_that_held_it(
 
     assert await worker.run_once() is True
 
-    async with db_session_factory() as session:
-        chunks = (
-            await session.scalars(
-                select(DocumentChunk).where(DocumentChunk.document_id == document.id)
-            )
-        ).all()
-        finished = await session.get(ProcessingRun, run.id)
-
-    assert finished is not None
+    chunks = await chunks_of(db_session_factory, document.id)
+    finished = await stored_run(db_session_factory, run.id)
     assert finished.status == RUN_READY
     assert len(chunks) == 1
     assert "A description of #/pictures/0." in chunks[0].text
@@ -1360,15 +1384,8 @@ async def test_a_failing_model_leaves_the_document_unindexed(
 
     assert await worker.run_once() is True
 
-    async with db_session_factory() as session:
-        chunks = (
-            await session.scalars(
-                select(DocumentChunk).where(DocumentChunk.document_id == document.id)
-            )
-        ).all()
-        finished = await session.get(ProcessingRun, run.id)
-
-    assert finished is not None
+    chunks = await chunks_of(db_session_factory, document.id)
+    finished = await stored_run(db_session_factory, run.id)
     assert finished.status == RUN_RETRY_WAIT
     assert chunks == []
     assert embeddings.embedded == []
@@ -1395,10 +1412,8 @@ async def test_a_rejected_model_key_fails_the_run_outright(
 
     assert await worker.run_once() is True
 
-    async with db_session_factory() as session:
-        finished = await session.get(ProcessingRun, run.id)
+    finished = await stored_run(db_session_factory, run.id)
 
-    assert finished is not None
     assert finished.status == RUN_FAILED
     assert "the key was refused" in (finished.last_error or "")
 
@@ -1426,15 +1441,8 @@ async def test_the_picture_stage_is_skipped_when_it_is_switched_off(
 
     assert await worker.run_once() is True
 
-    async with db_session_factory() as session:
-        finished = await session.get(ProcessingRun, run.id)
-        chunks = (
-            await session.scalars(
-                select(DocumentChunk).where(DocumentChunk.document_id == document.id)
-            )
-        ).all()
-
-    assert finished is not None
+    finished = await stored_run(db_session_factory, run.id)
+    chunks = await chunks_of(db_session_factory, document.id)
     assert finished.status == RUN_READY
     assert vision.described == []
     assert "PICTURE" not in chunks[0].text
@@ -1502,15 +1510,8 @@ async def test_zero_max_images_means_no_cap(
 
     assert await worker.run_once() is True
 
-    async with db_session_factory() as session:
-        finished = await session.get(ProcessingRun, run.id)
-        chunks = (
-            await session.scalars(
-                select(DocumentChunk).where(DocumentChunk.document_id == document.id)
-            )
-        ).all()
-
-    assert finished is not None
+    finished = await stored_run(db_session_factory, run.id)
+    chunks = await chunks_of(db_session_factory, document.id)
     assert finished.status == RUN_READY
     assert vision.described == ["#/pictures/0", "#/pictures/1"]
     assert "A description of #/pictures/0." in chunks[0].text
@@ -1707,6 +1708,12 @@ async def seed_workspace(
     return workspace.id
 
 
+async def concurrent_setup(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> tuple[async_sessionmaker[AsyncSession], UUID, FakeStorage]:
+    return session_factory, await seed_workspace(session_factory), FakeStorage()
+
+
 async def run_status(session_factory: async_sessionmaker[AsyncSession], run_id: UUID) -> str:
     async with session_factory() as session:
         run = await session.get(ProcessingRun, run_id)
@@ -1735,9 +1742,7 @@ async def test_a_second_document_starts_parsing_while_the_first_is_still_indexin
     concurrent_session_factory: async_sessionmaker[AsyncSession],
     settings: Settings,
 ) -> None:
-    session_factory = concurrent_session_factory
-    workspace_id = await seed_workspace(session_factory)
-    storage = FakeStorage()
+    session_factory, workspace_id, storage = await concurrent_setup(concurrent_session_factory)
     _, first_run = await seed_document(
         session_factory, workspace_id, storage=storage, content=b"the first document"
     )
@@ -1811,19 +1816,8 @@ async def test_the_pipeline_cap_leaves_a_third_document_queued(
     concurrent_session_factory: async_sessionmaker[AsyncSession],
     settings: Settings,
 ) -> None:
-    session_factory = concurrent_session_factory
-    workspace_id = await seed_workspace(session_factory)
-    storage = FakeStorage()
-    runs = []
-    for index in range(3):
-        _, run = await seed_document(
-            session_factory,
-            workspace_id,
-            storage=storage,
-            content=f"document number {index}".encode(),
-            filename=f"report-{index}.pdf",
-        )
-        runs.append(run)
+    session_factory, workspace_id, storage = await concurrent_setup(concurrent_session_factory)
+    runs = await seed_pdf_runs(session_factory, workspace_id, 3, storage=storage)
     extractor = GatedExtractor()
     worker = build_worker(
         session_factory,
@@ -1865,19 +1859,8 @@ async def test_one_extraction_slot_never_parses_two_documents_at_once(
     concurrent_session_factory: async_sessionmaker[AsyncSession],
     settings: Settings,
 ) -> None:
-    session_factory = concurrent_session_factory
-    workspace_id = await seed_workspace(session_factory)
-    storage = FakeStorage()
-    runs = []
-    for index in range(3):
-        _, run = await seed_document(
-            session_factory,
-            workspace_id,
-            storage=storage,
-            content=f"document number {index}".encode(),
-            filename=f"report-{index}.pdf",
-        )
-        runs.append(run)
+    session_factory, workspace_id, storage = await concurrent_setup(concurrent_session_factory)
+    runs = await seed_pdf_runs(session_factory, workspace_id, 3, storage=storage)
     extractor = GatedExtractor()
     worker = build_worker(
         session_factory,
@@ -1912,17 +1895,8 @@ async def test_two_extraction_slots_parse_in_parallel(
     concurrent_session_factory: async_sessionmaker[AsyncSession],
     settings: Settings,
 ) -> None:
-    session_factory = concurrent_session_factory
-    workspace_id = await seed_workspace(session_factory)
-    storage = FakeStorage()
-    for index in range(2):
-        await seed_document(
-            session_factory,
-            workspace_id,
-            storage=storage,
-            content=f"document number {index}".encode(),
-            filename=f"report-{index}.pdf",
-        )
+    session_factory, workspace_id, storage = await concurrent_setup(concurrent_session_factory)
+    await seed_pdf_runs(session_factory, workspace_id, 2, storage=storage)
     extractor = GatedExtractor()
     worker = build_worker(
         session_factory,
@@ -1978,9 +1952,7 @@ async def test_a_csv_run_holds_the_parser_slot(
     concurrent_session_factory: async_sessionmaker[AsyncSession],
     settings: Settings,
 ) -> None:
-    session_factory = concurrent_session_factory
-    workspace_id = await seed_workspace(session_factory)
-    storage = FakeStorage()
+    session_factory, workspace_id, storage = await concurrent_setup(concurrent_session_factory)
     runs = []
     for index in range(2):
         _, run = await seed_document(
@@ -2025,17 +1997,8 @@ async def test_describing_runs_share_one_vlm_budget(
     concurrent_session_factory: async_sessionmaker[AsyncSession],
     settings: Settings,
 ) -> None:
-    session_factory = concurrent_session_factory
-    workspace_id = await seed_workspace(session_factory)
-    storage = FakeStorage()
-    for index in range(2):
-        await seed_document(
-            session_factory,
-            workspace_id,
-            storage=storage,
-            content=f"document number {index}".encode(),
-            filename=f"report-{index}.pdf",
-        )
+    session_factory, workspace_id, storage = await concurrent_setup(concurrent_session_factory)
+    await seed_pdf_runs(session_factory, workspace_id, 2, storage=storage)
     images = [
         an_extracted_image(f"doc-{document}-picture-{picture}")
         for document in range(2)
@@ -2075,9 +2038,7 @@ async def test_stopping_drains_the_runs_in_flight(
     concurrent_session_factory: async_sessionmaker[AsyncSession],
     settings: Settings,
 ) -> None:
-    session_factory = concurrent_session_factory
-    workspace_id = await seed_workspace(session_factory)
-    storage = FakeStorage()
+    session_factory, workspace_id, storage = await concurrent_setup(concurrent_session_factory)
     _, run = await seed_document(session_factory, workspace_id, storage=storage)
     extractor = GatedExtractor()
     worker = build_worker(
@@ -2142,16 +2103,7 @@ async def test_extracted_pictures_are_persisted_and_mapped(
 
     assert await worker.run_once() is True
 
-    async with db_session_factory() as session:
-        rows = (
-            (
-                await session.execute(
-                    select(DocumentImage).where(DocumentImage.document_id == document.id)
-                )
-            )
-            .scalars()
-            .all()
-        )
+    rows = await images_of(db_session_factory, document.id)
 
     assert len(rows) == 1
     row = rows[0]
@@ -2193,29 +2145,11 @@ async def test_a_reingest_replaces_the_picture_rows(
     )
     assert await worker.run_once() is True
 
-    second = ProcessingRun(
-        id=uuid4(),
-        document_id=document.id,
-        origin_workspace_id=document.origin_workspace_id,
-        job_kind=JOB_EXTRACT,
-        pipeline_version="2026.1",
-        status=RUN_QUEUED,
-    )
-    async with db_session_factory() as session, session.begin():
-        session.add(second)
+    second = await queue_run(db_session_factory, document)
 
     assert await worker.run_once() is True
 
-    async with db_session_factory() as session:
-        rows = (
-            (
-                await session.execute(
-                    select(DocumentImage).where(DocumentImage.document_id == document.id)
-                )
-            )
-            .scalars()
-            .all()
-        )
+    rows = await images_of(db_session_factory, document.id)
 
     assert rows and all(f"runs/{second.id}/" in row.object_key for row in rows), (
         "the surviving rows are the second run's attempt-scoped objects"
@@ -2239,16 +2173,7 @@ async def test_a_csv_run_stores_no_picture_rows(
     worker = build_worker(db_session_factory, settings, storage=storage)
     assert await worker.run_once() is True
 
-    async with db_session_factory() as session:
-        rows = (
-            (
-                await session.execute(
-                    select(DocumentImage).where(DocumentImage.document_id == document.id)
-                )
-            )
-            .scalars()
-            .all()
-        )
+    rows = await images_of(db_session_factory, document.id)
 
     assert rows == []
 
@@ -2275,16 +2200,7 @@ async def test_activation_sweeps_superseded_run_artifacts(
         superseded.artifact_key = f"{prefix}/document.json.gz"
         superseded.manifest_key = f"{prefix}/manifest.json"
 
-    second = ProcessingRun(
-        id=uuid4(),
-        document_id=document.id,
-        origin_workspace_id=document.origin_workspace_id,
-        job_kind=JOB_EXTRACT,
-        pipeline_version="2026.1",
-        status=RUN_QUEUED,
-    )
-    async with db_session_factory() as session, session.begin():
-        session.add(second)
+    await queue_run(db_session_factory, document)
 
     worker = build_worker(db_session_factory, settings, storage=storage)
     assert await worker.run_once() is True
@@ -2318,16 +2234,7 @@ async def test_superseded_run_rows_stay_as_history_but_lose_the_active_slot(
     first_batches = [list(batch) for batch in vectors.batches]
     assert first_batches, "the first run must have written vectors"
 
-    second = ProcessingRun(
-        id=uuid4(),
-        document_id=document.id,
-        origin_workspace_id=document.origin_workspace_id,
-        job_kind=JOB_EXTRACT,
-        pipeline_version="2026.1",
-        status=RUN_QUEUED,
-    )
-    async with db_session_factory() as session, session.begin():
-        session.add(second)
+    second = await queue_run(db_session_factory, document)
 
     assert await worker.run_once() is True
 
@@ -2514,14 +2421,13 @@ async def test_multi_batch_pipelined_embedding_indexes_all_chunks(
     assert await worker.run_once() is True
 
     async with db_session_factory() as session:
-        finished = await session.get(ProcessingRun, run.id)
         ledger = (
             await session.scalars(
                 select(ChunkEmbedding).where(ChunkEmbedding.processing_run_id == run.id)
             )
         ).all()
+    finished = await stored_run(db_session_factory, run.id)
 
-    assert finished is not None
     assert finished.status == RUN_READY
     assert finished.chunk_count == 5
     assert finished.embedded_chunk_count == 5

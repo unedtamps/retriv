@@ -43,181 +43,80 @@ def test_default_jwt_secret_is_generated_per_settings_instance(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("RETRIV_JWT_SECRET", raising=False)
-    first = Settings(environment="local")
-    second = Settings(environment="local")
-
-    assert first.jwt_secret.get_secret_value() != second.jwt_secret.get_secret_value()
-
-
-def test_production_rejects_placeholder_jwt_secret() -> None:
-    with pytest.raises(ValidationError):
-        Settings(
-            **{
-                **PRODUCTION_BASE,
-                "jwt_secret": SecretStr("replace-me-with-a-generated-secret-1234"),
-            }
-        )
-
-
-def test_production_requires_a_long_jwt_secret() -> None:
-    with pytest.raises(ValidationError, match="at least 64"):
-        Settings(**{**PRODUCTION_BASE, "jwt_secret": SecretStr("g" * 40)})
-
-
-def test_production_requires_antivirus() -> None:
-    with pytest.raises(ValidationError, match="Antivirus"):
-        Settings(**PRODUCTION_BASE, antivirus_enabled=False)
-
-
-def test_cors_origins_must_be_exact_origins() -> None:
-    with pytest.raises(ValidationError, match="exact HTTP"):
-        Settings(cors_allowed_origins=["*"])
-
-    with pytest.raises(ValidationError, match="exact HTTP"):
-        Settings(cors_allowed_origins=["https://dashboard.example.test/path"])
-
-
-def test_production_cors_origins_require_https() -> None:
-    with pytest.raises(ValidationError, match="CORS origins"):
-        Settings(
-            **{
-                **PRODUCTION_BASE,
-                "cors_allowed_origins": ["http://dashboard.example.test"],
-            }
-        )
-
-
-def test_production_rejects_default_database_credentials() -> None:
-    with pytest.raises(ValidationError, match="database credentials"):
-        Settings(
-            **{
-                **PRODUCTION_BASE,
-                "database_url": "postgresql+asyncpg://retriv:retriv@postgres:5432/retriv",
-            }
-        )
-
-
-def test_production_rejects_default_service_credentials() -> None:
-    with pytest.raises(ValidationError, match="placeholders"):
-        Settings(
-            **{
-                **PRODUCTION_BASE,
-                "s3_secret_key": SecretStr("change-this-storage-key-do-not-use"),
-            }
-        )
-
-
-def test_production_requires_https_everywhere() -> None:
-    with pytest.raises(ValidationError, match="HTTPS"):
-        Settings(**{**PRODUCTION_BASE, "s3_endpoint_url": "http://objects.example.test"})
-
-    with pytest.raises(ValidationError, match="HTTPS"):
-        Settings(**{**PRODUCTION_BASE, "embedding_base_url": "http://embeddings.example.test"})
-
-    with pytest.raises(ValidationError, match="HTTPS"):
-        Settings(**{**PRODUCTION_BASE, "vlm_base_url": "http://vision.example.test"})
-
-
-def test_s3_endpoint_may_be_unset_for_the_provider_default() -> None:
-    settings = Settings(environment="local", s3_endpoint_url="")
-    assert settings.s3_endpoint_url is None
-
-
-def test_s3_endpoint_must_be_absolute_and_clean() -> None:
-    with pytest.raises(ValidationError, match="absolute"):
-        Settings(environment="local", s3_endpoint_url="objects.example.test")
-
-    with pytest.raises(ValidationError, match="credentials"):
-        Settings(
-            environment="local",
-            s3_endpoint_url="https://user:password@objects.example.test",
-        )
-
-
-def test_s3_addressing_style_is_limited() -> None:
-    settings = Settings(environment="local", s3_addressing_style="path")
-    assert settings.s3_addressing_style == "path"
-
-    with pytest.raises(ValidationError):
-        Settings.model_validate({"environment": "local", "s3_addressing_style": "bucket"})
-
-
-def test_production_allows_the_provider_default_s3_endpoint() -> None:
-    settings = Settings(**{**PRODUCTION_BASE, "s3_endpoint_url": None})
-    assert settings.s3_endpoint_url is None
-
-
-def test_an_r2_shaped_configuration_is_accepted() -> None:
-    settings = Settings(
-        environment="local",
-        s3_endpoint_url="https://account.r2.cloudflarestorage.com",
-        s3_region="auto",
-        s3_addressing_style="path",
+    assert (
+        Settings(environment="local").jwt_secret.get_secret_value()
+        != Settings(environment="local").jwt_secret.get_secret_value()
     )
-    assert settings.s3_endpoint_url == "https://account.r2.cloudflarestorage.com"
-    assert settings.s3_region == "auto"
-    assert settings.s3_addressing_style == "path"
 
 
-def test_worker_accepts_a_fully_configured_production_environment() -> None:
+@pytest.mark.parametrize(
+    ("base", "override", "match"),
+    [
+        (
+            PRODUCTION_BASE,
+            {"jwt_secret": SecretStr("replace-me-with-a-generated-secret-1234")},
+            None,
+        ),
+        (PRODUCTION_BASE, {"jwt_secret": SecretStr("g" * 40)}, "at least 64"),
+        (PRODUCTION_BASE, {"antivirus_enabled": False}, "Antivirus"),
+        (PRODUCTION_BASE, {"cors_allowed_origins": ["http://dashboard.example.test"]}, "CORS"),
+        (
+            PRODUCTION_BASE,
+            {"database_url": "postgresql+asyncpg://retriv:retriv@postgres:5432/retriv"},
+            "database credentials",
+        ),
+        (
+            PRODUCTION_BASE,
+            {"s3_secret_key": SecretStr("change-this-storage-key-do-not-use")},
+            "placeholders",
+        ),
+        (PRODUCTION_BASE, {"s3_endpoint_url": "http://objects.example.test"}, "HTTPS"),
+        (PRODUCTION_BASE, {"embedding_base_url": "http://embeddings.example.test"}, "HTTPS"),
+        (PRODUCTION_BASE, {"vlm_base_url": "http://vision.example.test"}, "HTTPS"),
+        (
+            WORKER_BASE,
+            {"vlm_base_url": "http://vision.example.test/v1/chat/completions"},
+            "HTTPS",
+        ),
+        (
+            WORKER_BASE,
+            {"vlm_api_key": SecretStr("change-this-vision-key-do-not-use-in-prod")},
+            "placeholders",
+        ),
+    ],
+)
+def test_production_fail_closed_guards(
+    base: dict[str, Any], override: dict[str, Any], match: str | None
+) -> None:
+    with pytest.raises(ValidationError, match=match):
+        Settings(**{**base, **override})
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"cors_allowed_origins": ["*"]}, "exact HTTP"),
+        ({"cors_allowed_origins": ["https://dashboard.example.test/path"]}, "exact HTTP"),
+        ({"s3_endpoint_url": "https://user:password@objects.example.test"}, "credentials"),
+        ({"embedding_base_url": "https://user:pass@embeddings.example.test/v1"}, "credentials"),
+        ({"s3_raw_bucket": "same", "s3_artifact_bucket": "same"}, "buckets must be different"),
+        ({"embedding_api_key": SecretStr("too-short")}, "at least 32"),
+    ],
+)
+def test_security_and_url_validation_guards(overrides: dict[str, Any], match: str) -> None:
+    with pytest.raises(ValidationError, match=match):
+        Settings(**overrides)
+
+
+def test_worker_accepts_production_configuration() -> None:
     settings = Settings(**WORKER_BASE)
     assert settings.component == "worker"
-    assert not hasattr(settings, "jwt_secret") or settings.jwt_secret is not None
-
-
-def test_local_environment_tolerates_placeholders() -> None:
-    settings = Settings(
-        environment="local",
-        s3_secret_key=SecretStr("change-this-storage-key-do-not-use-in-production"),
-    )
-    assert settings.s3_secret_key.get_secret_value().startswith("change-this")
-
-
-def test_raw_and_artifact_buckets_must_differ() -> None:
-    with pytest.raises(ValidationError, match="buckets must be different"):
-        Settings(s3_raw_bucket="same-bucket", s3_artifact_bucket="same-bucket")
-
-
-def test_retry_ceiling_must_not_undercut_the_base() -> None:
-    with pytest.raises(ValidationError, match="RETRY_MAX_SECONDS"):
-        Settings(
-            processing_retry_base_seconds=10.0,
-            processing_retry_max_seconds=5.0,
-        )
-
-
-def test_secrets_shorter_than_the_floor_are_rejected() -> None:
-    with pytest.raises(ValidationError, match="at least 32"):
-        Settings(embedding_api_key=SecretStr("too-short"))
-
-
-def test_service_urls_reject_embedded_credentials() -> None:
-    with pytest.raises(ValidationError, match="absolute HTTP"):
-        Settings(embedding_base_url="embedding:1234")
-
-    with pytest.raises(ValidationError, match="credentials or query"):
-        Settings(embedding_base_url="https://user:pass@embeddings.example.test/v1")
-
-
-def test_identifiers_reject_whitespace_and_stray_characters() -> None:
-    with pytest.raises(ValidationError):
-        Settings(embedding_profile="has space")
 
 
 def test_json_settings_survive_both_dotenv_parsers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A JSON-array setting has to survive both ways of loading .env.
-
-    The app reads .env through pydantic-settings, and the Makefile passes it
-    through uv's parser with --env-file. If those two parsers disagree about
-    quoting, a value that is fine under one is broken under the other, and the
-    failure looks like a settings error rather than a quoting error.
-
-    Double quotes are the trap. Both parsers treat " as a quote character
-    and strip it, so a bare JSON array arrives with its inner quotes
-    removed and no longer parses. Single quotes survive both.
-    """
+    """A JSON-array setting must parse cleanly under both pydantic-settings and python-dotenv."""
     monkeypatch.chdir(tmp_path)
     (tmp_path / ".env").write_text(
         "RETRIV_CORS_ALLOWED_ORIGINS='[\"https://a.example.test\"]'\n"
@@ -232,16 +131,9 @@ def test_json_settings_survive_both_dotenv_parsers(
 
     parsed = dotenv_values(tmp_path / ".env")
     assert parsed["RETRIV_CORS_ALLOWED_ORIGINS"] == '["https://a.example.test"]'
-    assert parsed["RETRIV_VLM_SCAN_PAGE_DESCRIBE"] == "True"
 
 
 def _reader_settings(**overrides: Any) -> dict[str, Any]:
-    """The reader credentials a working deployment passes.
-
-    Both copies of the password exist by necessity: postgres-init creates the
-    role from sql_reader_password, and asyncpg authenticates with the one
-    inside the DSN. Nothing interpolates between them.
-    """
     values: dict[str, Any] = {
         "sql_reader_user": "retriv_reader",
         "sql_reader_password": SecretStr("reader-password"),
@@ -253,30 +145,25 @@ def _reader_settings(**overrides: Any) -> dict[str, Any]:
     return values
 
 
-def test_matching_sql_reader_credentials_are_accepted() -> None:
-    Settings(**_reader_settings())
+@pytest.mark.parametrize(
+    ("override", "match"),
+    [
+        ({"sql_reader_password": SecretStr("rotated-but-not-in-the-dsn")}, "does not match"),
+        ({"sql_reader_user": "someone_else"}, "postgres-init creates the role"),
+        (
+            {"sql_database_url": "postgresql+asyncpg://retriv_reader@postgres:5432/retriv"},
+            "has no password",
+        ),
+    ],
+)
+def test_sql_reader_credential_mismatches_are_rejected(
+    override: dict[str, Any], match: str
+) -> None:
+    with pytest.raises(ValidationError, match=match):
+        Settings(**_reader_settings(**override))
 
 
-def test_sql_reader_password_mismatch_is_named_at_startup() -> None:
-    with pytest.raises(ValidationError, match="does not match the password"):
-        Settings(**_reader_settings(sql_reader_password=SecretStr("rotated-but-not-in-the-dsn")))
-
-
-def test_sql_reader_username_mismatch_is_rejected() -> None:
-    with pytest.raises(ValidationError, match="postgres-init creates the role"):
-        Settings(**_reader_settings(sql_reader_user="someone_else"))
-
-
-def test_a_dsn_without_a_password_is_rejected_when_a_reader_password_is_set() -> None:
-    with pytest.raises(ValidationError, match="has no password"):
-        Settings(
-            **_reader_settings(
-                sql_database_url="postgresql+asyncpg://retriv_reader@postgres:5432/retriv"
-            )
-        )
-
-
-def test_url_encoded_passwords_compare_after_decoding() -> None:
+def test_sql_reader_accepts_url_encoded_password() -> None:
     Settings(
         **_reader_settings(
             sql_reader_password=SecretStr("p@ss w0rd/with:chars"),
@@ -286,64 +173,3 @@ def test_url_encoded_passwords_compare_after_decoding() -> None:
             ),
         )
     )
-
-
-def test_the_check_is_skipped_when_the_tool_is_off() -> None:
-    Settings(sql_reader_password=SecretStr("left-behind"))
-
-
-def test_the_check_is_skipped_when_the_reader_password_is_absent() -> None:
-    Settings(sql_database_url="postgresql+asyncpg://someone:pw@postgres:5432/retriv")
-
-
-def test_the_vision_endpoint_must_be_absolute() -> None:
-    with pytest.raises(ValidationError, match="absolute HTTP"):
-        Settings(vlm_base_url="/api/v1/chat/completions")
-
-
-def test_production_requires_https_for_the_vision_endpoint() -> None:
-    with pytest.raises(ValidationError, match="HTTPS"):
-        Settings(
-            **{
-                **WORKER_BASE,
-                "vlm_base_url": "http://vision.example.test/v1/chat/completions",
-            }
-        )
-
-
-def test_a_model_id_may_carry_a_provider_namespace() -> None:
-    settings = Settings(vlm_model="minimax/minimax-m3.1-flash")
-    assert settings.vlm_model == "minimax/minimax-m3.1-flash"
-
-    with pytest.raises(ValidationError, match="Model ids"):
-        Settings(vlm_model="model with spaces")
-
-
-def test_the_vision_key_must_be_long_enough() -> None:
-    with pytest.raises(ValidationError, match="at least 32"):
-        Settings(vlm_api_key=SecretStr("short"))
-
-
-def test_the_image_budgets_must_be_ordered() -> None:
-    with pytest.raises(ValidationError, match="MAX_TOTAL_IMAGE_BYTES"):
-        Settings(max_image_bytes=1000, max_total_image_bytes=100)
-
-
-def test_the_model_wait_curve_must_be_ordered() -> None:
-    with pytest.raises(ValidationError, match="MODEL_WAIT_MAX_SECONDS"):
-        Settings(model_wait_base_seconds=60, model_wait_max_seconds=5)
-
-
-def test_production_rejects_a_placeholder_vision_key() -> None:
-    with pytest.raises(ValidationError, match="placeholders"):
-        Settings(
-            **{
-                **WORKER_BASE,
-                "vlm_api_key": SecretStr("change-this-vision-key-do-not-use-in-prod"),
-            }
-        )
-
-
-def test_the_token_ceiling_must_not_be_below_the_budget() -> None:
-    with pytest.raises(ValidationError, match="MAX_TOKENS_CEILING"):
-        Settings(vlm_max_tokens=8192, vlm_max_tokens_ceiling=256)

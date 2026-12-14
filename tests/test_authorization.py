@@ -4,6 +4,7 @@ import httpx
 
 from tests.conftest import SeededEntities
 from tests.document_samples import pdf_bytes
+from tests.helpers import login_headers
 
 
 async def test_admin_can_create_user_and_return_password_once(
@@ -292,15 +293,6 @@ async def test_password_reset_invalidates_existing_tokens(
             data={"username": "alice", "password": reset.json()["initial_password"]},
         )
     ).status_code == 200
-
-
-async def login_headers(client: httpx.AsyncClient, username: str, password: str) -> dict[str, str]:
-    response = await client.post(
-        "/v1/auth/token",
-        data={"username": username, "password": password},
-    )
-    assert response.status_code == 200
-    return {"Authorization": f"Bearer {response.json()['access_token']}"}
 
 
 async def test_admin_can_delete_user_and_memberships_repoint(

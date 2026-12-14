@@ -13,7 +13,6 @@ from uuid import UUID, uuid4
 import httpx
 import opentelemetry.instrumentation.botocore as botocore_instrumentation
 import opentelemetry.instrumentation.httpx as httpx_instrumentation
-import pymupdf
 import pytest
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -27,7 +26,6 @@ from app.core.config import Settings
 from app.db.models import (
     JOB_EXTRACT,
     AgentMessage,
-    AgentModelSetting,
     AgentSession,
     Document,
     DocumentChunk,
@@ -60,27 +58,11 @@ from app.telegram.text import (
     utf16_units,
 )
 from tests.conftest import InMemoryObjectStorage, SeededEntities
+from tests.helpers import make_mcp_runtime, make_pdf, seed_model_config
 
 TELEGRAM_USER_ID = 12345
 CHAT_ID = 555
 PROCESSING_REPLY = "Only text messages are supported"
-
-
-async def _seed_model_config(
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    async with db_session_factory() as db:
-        if await db.get(AgentModelSetting, 1) is None:
-            db.add(
-                AgentModelSetting(
-                    id=1,
-                    provider="custom",
-                    base_url="https://models.example/v1",
-                    api_key="test-key",
-                    model="test-model",
-                )
-            )
-            await db.commit()
 
 
 async def _mint_telegram_key(
@@ -398,21 +380,6 @@ def _callback_update(
     return {"update_id": update_id, "callback_query": callback}
 
 
-def _make_pdf(page_count: int = 1) -> bytes:
-    document = pymupdf.open()
-    for page_number in range(1, page_count + 1):
-        page = document.new_page(width=400, height=500)
-        page.insert_text((72, 72), f"Page {page_number} heading", fontsize=20)
-        page.insert_text(
-            (72, 120),
-            "The quick brown fox jumps over the lazy dog. " * 8,
-            fontsize=12,
-        )
-    data = document.tobytes()
-    document.close()
-    return data
-
-
 class CountingStorage(InMemoryObjectStorage):
     """An in-memory store that also records how often an object is opened."""
 
@@ -423,10 +390,6 @@ class CountingStorage(InMemoryObjectStorage):
     def open_object(self, *, bucket: str, key: str) -> Any:
         self.opened.append((bucket, key))
         return super().open_object(bucket=bucket, key=key)
-
-
-def _runtime_with(storage: InMemoryObjectStorage) -> McpRuntime:
-    return cast(McpRuntime, SimpleNamespace(storage=storage))
 
 
 async def _seed_cited_document(
@@ -617,7 +580,7 @@ async def test_messages_map_to_one_agent_session_per_chat_and_thread(
     entities: SeededEntities,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    await _seed_model_config(db_session_factory)
+    await seed_model_config(db_session_factory)
     authorized_key_id = await _authorize(db_session_factory, user_id=entities.user.id)
     bot = RecordingBot()
     manager = FakeRunManager([_final("answer")])
@@ -647,7 +610,7 @@ async def test_new_command_rotates_the_session_and_keeps_the_old_one(
     entities: SeededEntities,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    await _seed_model_config(db_session_factory)
+    await seed_model_config(db_session_factory)
     await _authorize(db_session_factory, user_id=entities.user.id)
     bot = RecordingBot()
     manager = FakeRunManager([_final("answer")])
@@ -679,7 +642,7 @@ async def test_unauthorized_and_non_text_messages_do_not_start_runs(
     entities: SeededEntities,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    await _seed_model_config(db_session_factory)
+    await seed_model_config(db_session_factory)
     bot = RecordingBot()
     manager = FakeRunManager([_final("answer")])
     service = _service(settings, entities, db_session_factory, bot, manager)
@@ -699,7 +662,7 @@ async def test_rate_limit_rejection_does_not_start_a_run(
     entities: SeededEntities,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    await _seed_model_config(db_session_factory)
+    await seed_model_config(db_session_factory)
     await _authorize(db_session_factory, user_id=entities.user.id)
     bot = RecordingBot()
     manager = FakeRunManager([_final("answer")])
@@ -724,7 +687,7 @@ async def test_duplicate_update_is_ignored(
     entities: SeededEntities,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    await _seed_model_config(db_session_factory)
+    await seed_model_config(db_session_factory)
     await _authorize(db_session_factory, user_id=entities.user.id)
     bot = RecordingBot()
     manager = FakeRunManager([_final("answer")])
@@ -747,7 +710,7 @@ async def test_long_final_answer_is_split_and_typing_is_sent(
     entities: SeededEntities,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    await _seed_model_config(db_session_factory)
+    await seed_model_config(db_session_factory)
     await _authorize(db_session_factory, user_id=entities.user.id)
     bot = RecordingBot()
     answer = "A full answer. " * 800
@@ -769,7 +732,7 @@ async def test_error_event_is_surfaced_to_the_chat(
     entities: SeededEntities,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    await _seed_model_config(db_session_factory)
+    await seed_model_config(db_session_factory)
     await _authorize(db_session_factory, user_id=entities.user.id)
     bot = RecordingBot()
     manager = FakeRunManager([{"type": "error", "message": "model exploded"}])
@@ -786,7 +749,7 @@ async def test_final_visual_is_sent_as_a_photo_and_sources_are_appended(
     entities: SeededEntities,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    await _seed_model_config(db_session_factory)
+    await seed_model_config(db_session_factory)
     await _authorize(db_session_factory, user_id=entities.user.id)
     bot = RecordingBot()
     visual = {
@@ -833,7 +796,7 @@ async def test_reply_falls_back_to_plain_text_when_html_is_rejected(
     entities: SeededEntities,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    await _seed_model_config(db_session_factory)
+    await seed_model_config(db_session_factory)
     await _authorize(db_session_factory, user_id=entities.user.id)
 
     class HtmlStrictBot(RecordingBot):
@@ -874,7 +837,7 @@ async def test_failed_handling_is_not_marked_processed_and_can_retry(
     entities: SeededEntities,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    await _seed_model_config(db_session_factory)
+    await seed_model_config(db_session_factory)
 
     class FlakyBot(RecordingBot):
         def __init__(self) -> None:
@@ -928,7 +891,7 @@ async def test_login_accepts_a_valid_private_key_and_deletes_the_message(
     entities: SeededEntities,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    await _seed_model_config(db_session_factory)
+    await seed_model_config(db_session_factory)
     key_id, prefix, key = await _mint_telegram_key(
         db_session_factory,
         entities.second_user.id,
@@ -984,7 +947,7 @@ async def test_login_refuses_invalid_keys_and_rate_limits_attempts(
     entities: SeededEntities,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    await _seed_model_config(db_session_factory)
+    await seed_model_config(db_session_factory)
     bot = RecordingBot()
     manager = FakeRunManager([_final("answer")])
     service = _service(
@@ -1032,7 +995,7 @@ async def test_revoked_key_on_a_later_message_drops_the_mapping(
     entities: SeededEntities,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    await _seed_model_config(db_session_factory)
+    await seed_model_config(db_session_factory)
     key_id, _, key = await _mint_telegram_key(db_session_factory, entities.second_user.id)
     bot = RecordingBot()
     manager = FakeRunManager([_final("answer")])
@@ -1081,7 +1044,7 @@ async def test_login_in_a_group_is_refused_without_using_the_key(
     entities: SeededEntities,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    await _seed_model_config(db_session_factory)
+    await seed_model_config(db_session_factory)
     _, _, key = await _mint_telegram_key(db_session_factory, entities.second_user.id)
     bot = RecordingBot()
     manager = FakeRunManager([_final("answer")])
@@ -1131,7 +1094,7 @@ async def test_logout_clears_the_mapping_and_requires_login_again(
     entities: SeededEntities,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    await _seed_model_config(db_session_factory)
+    await seed_model_config(db_session_factory)
     _, _, key = await _mint_telegram_key(db_session_factory, entities.second_user.id)
     bot = RecordingBot()
     manager = FakeRunManager([_final("answer")])
@@ -1184,7 +1147,7 @@ async def test_two_users_in_one_group_get_separate_sessions(
     entities: SeededEntities,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    await _seed_model_config(db_session_factory)
+    await seed_model_config(db_session_factory)
     second_key_id, _, second_key = await _mint_telegram_key(
         db_session_factory,
         entities.second_user.id,
@@ -1826,7 +1789,7 @@ async def test_cited_answer_attaches_owner_citation_and_download_buttons(
     entities: SeededEntities,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    await _seed_model_config(db_session_factory)
+    await seed_model_config(db_session_factory)
     await _authorize(db_session_factory, user_id=entities.user.id)
     bot = RecordingBot()
     message_id = uuid4()
@@ -1872,7 +1835,7 @@ async def test_viewer_cited_answer_has_no_download_buttons(
     entities: SeededEntities,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    await _seed_model_config(db_session_factory)
+    await seed_model_config(db_session_factory)
     await _authorize(db_session_factory, user_id=entities.second_user.id)
     bot = RecordingBot()
     message_id = uuid4()
@@ -1905,10 +1868,10 @@ async def test_callback_cit_pdf_sends_a_highlighted_page(
     entities: SeededEntities,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    await _seed_model_config(db_session_factory)
+    await seed_model_config(db_session_factory)
     await _authorize(db_session_factory, user_id=entities.user.id)
     storage = CountingStorage()
-    pdf = _make_pdf()
+    pdf = make_pdf(text_repeats=8)
     seeded = await _seed_cited_document(
         db_session_factory,
         storage,
@@ -1927,7 +1890,7 @@ async def test_callback_cit_pdf_sends_a_highlighted_page(
         db_session_factory,
         bot,
         FakeRunManager(),
-        runtime=_runtime_with(storage),
+        runtime=make_mcp_runtime(storage=storage),
     )
 
     await service.handle_update(
@@ -1956,7 +1919,7 @@ async def test_callback_cit_non_pdf_sends_a_blockquote_excerpt(
     entities: SeededEntities,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    await _seed_model_config(db_session_factory)
+    await seed_model_config(db_session_factory)
     await _authorize(db_session_factory, user_id=entities.user.id)
     storage = CountingStorage()
     seeded = await _seed_cited_document(
@@ -1977,7 +1940,7 @@ async def test_callback_cit_non_pdf_sends_a_blockquote_excerpt(
         db_session_factory,
         bot,
         FakeRunManager(),
-        runtime=_runtime_with(storage),
+        runtime=make_mcp_runtime(storage=storage),
     )
 
     await service.handle_update(
@@ -2000,7 +1963,7 @@ async def test_callback_doc_uploads_then_reuses_the_cached_file_id(
     entities: SeededEntities,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    await _seed_model_config(db_session_factory)
+    await seed_model_config(db_session_factory)
     await _authorize(db_session_factory, user_id=entities.user.id)
     storage = CountingStorage()
     seeded = await _seed_cited_document(
@@ -2019,7 +1982,7 @@ async def test_callback_doc_uploads_then_reuses_the_cached_file_id(
         db_session_factory,
         bot,
         FakeRunManager(),
-        runtime=_runtime_with(storage),
+        runtime=make_mcp_runtime(storage=storage),
     )
     data = encode_citation_callback("doc", seeded["message_id"], 1)
 
@@ -2043,7 +2006,7 @@ async def test_callback_doc_for_a_viewer_is_rejected_without_sending(
     entities: SeededEntities,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    await _seed_model_config(db_session_factory)
+    await seed_model_config(db_session_factory)
     await _authorize(db_session_factory, user_id=entities.second_user.id, telegram_user_id=222)
     storage = CountingStorage()
     seeded = await _seed_cited_document(
@@ -2062,7 +2025,7 @@ async def test_callback_doc_for_a_viewer_is_rejected_without_sending(
         db_session_factory,
         bot,
         FakeRunManager(),
-        runtime=_runtime_with(storage),
+        runtime=make_mcp_runtime(storage=storage),
     )
 
     await service.handle_update(
@@ -2087,7 +2050,7 @@ async def test_callback_cit_for_a_non_member_leaks_nothing(
     entities: SeededEntities,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    await _seed_model_config(db_session_factory)
+    await seed_model_config(db_session_factory)
     await _authorize(db_session_factory, user_id=entities.admin_user.id, telegram_user_id=333)
     storage = CountingStorage()
     seeded = await _seed_cited_document(
@@ -2097,7 +2060,7 @@ async def test_callback_cit_for_a_non_member_leaks_nothing(
         user_id=entities.user.id,
         filename="secret.pdf",
         media_type="application/pdf",
-        file_bytes=_make_pdf(),
+        file_bytes=make_pdf(text_repeats=8),
     )
     bot = RecordingBot()
     service = _service(
@@ -2106,7 +2069,7 @@ async def test_callback_cit_for_a_non_member_leaks_nothing(
         db_session_factory,
         bot,
         FakeRunManager(),
-        runtime=_runtime_with(storage),
+        runtime=make_mcp_runtime(storage=storage),
     )
 
     await service.handle_update(
@@ -2128,7 +2091,7 @@ async def test_callback_doc_over_the_upload_limit_is_rejected(
     entities: SeededEntities,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    await _seed_model_config(db_session_factory)
+    await seed_model_config(db_session_factory)
     await _authorize(db_session_factory, user_id=entities.user.id)
     storage = CountingStorage()
     seeded = await _seed_cited_document(
@@ -2148,7 +2111,7 @@ async def test_callback_doc_over_the_upload_limit_is_rejected(
         db_session_factory,
         bot,
         FakeRunManager(),
-        runtime=_runtime_with(storage),
+        runtime=make_mcp_runtime(storage=storage),
     )
 
     await service.handle_update(
@@ -2175,7 +2138,7 @@ async def test_callback_cit_photo_failure_falls_back_to_html_excerpt(
                 "Telegram sendPhoto failed with HTTP 400: PHOTO_INVALID_DIMENSIONS"
             )
 
-    await _seed_model_config(db_session_factory)
+    await seed_model_config(db_session_factory)
     await _authorize(db_session_factory, user_id=entities.user.id)
     storage = CountingStorage()
     seeded = await _seed_cited_document(
@@ -2185,7 +2148,7 @@ async def test_callback_cit_photo_failure_falls_back_to_html_excerpt(
         user_id=entities.user.id,
         filename="[evil](https://evil.example).pdf",
         media_type="application/pdf",
-        file_bytes=_make_pdf(),
+        file_bytes=make_pdf(text_repeats=8),
         chunk_text="Cited figure $42M [bad](https://evil.example)",
         page_numbers=[1],
         provenance={"regions": [{"page_no": 1, "bbox": [0.1, 0.1, 0.8, 0.25]}]},
@@ -2197,7 +2160,7 @@ async def test_callback_cit_photo_failure_falls_back_to_html_excerpt(
         db_session_factory,
         bot,
         FakeRunManager(),
-        runtime=_runtime_with(storage),
+        runtime=make_mcp_runtime(storage=storage),
     )
 
     await service.handle_update(
