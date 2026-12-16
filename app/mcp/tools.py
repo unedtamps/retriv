@@ -7,7 +7,7 @@ output behavior are part of the public MCP contract and must not change.
 
 import base64
 from datetime import date
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from mcp.server.mcpserver import Context, MCPServer
@@ -15,6 +15,7 @@ from mcp.types import CallToolResult, ImageContent, TextContent
 from pydantic import Field
 
 from app.core.config import Settings
+from app.documents.intelligence import DOC_CATEGORIES
 from app.mcp.runtime import McpRuntimeBox
 from app.mcp.schemas import (
     DescribeDocumentOutput,
@@ -31,6 +32,11 @@ from app.mcp.schemas import (
 )
 from app.mcp.tooling import guarded, kit, outcome_result, structured_result
 from app.visuals import VisualKind
+
+#: The document categories the extraction pipeline assigns, as a JSON-schema
+#: enum so MCP clients see the exact accepted values. Derived from the single
+#: source of truth; mypy cannot read a runtime tuple as Literal arguments.
+DocCategory = Literal[*DOC_CATEGORIES]  # type: ignore[valid-type]
 
 
 def register_tools(mcp: MCPServer, *, settings: Settings, box: McpRuntimeBox) -> None:
@@ -105,6 +111,29 @@ def _register_search_context(mcp: MCPServer, *, settings: Settings, box: McpRunt
                 "taking effect after this date."
             ),
         ] = None,
+        doc_category: Annotated[
+            DocCategory | None,
+            Field(description="Only documents of this extracted category."),
+        ] = None,
+        entity: Annotated[
+            str | None,
+            Field(
+                max_length=160,
+                description="Only documents mentioning this entity or counterparty.",
+            ),
+        ] = None,
+        document_number: Annotated[
+            str | None,
+            Field(max_length=80, description="Only documents with this document number."),
+        ] = None,
+        effective_from: Annotated[
+            date | None,
+            Field(description="Only documents effective on or after this ISO date (YYYY-MM-DD)."),
+        ] = None,
+        effective_to: Annotated[
+            date | None,
+            Field(description="Only documents effective on or before this ISO date (YYYY-MM-DD)."),
+        ] = None,
     ) -> Annotated[CallToolResult, SearchChunksOutput]:
         """Search the documents for passages relevant to a query.
 
@@ -123,6 +152,15 @@ def _register_search_context(mcp: MCPServer, *, settings: Settings, box: McpRunt
         Superseded versions are excluded by default unless `include_superseded`
         is true or `document_id` is explicitly provided. Pass `as_of` with an
         ISO date (YYYY-MM-DD) to search what was current on that day.
+
+        Optional structured filters narrow the search to documents of one
+        `doc_category`, mentioning one `entity`/counterparty, carrying one
+        `document_number`, or effective within `effective_from`..`effective_to`.
+        The reply's `evidence_status` is certified: `grounded` when at least one
+        source cleared the grounding floor, `low_confidence_only` when matches
+        exist only below it (verify them before relying on them), and
+        `no_qualifying_evidence` when nothing qualified -- state that instead of
+        guessing.
         """
         return outcome_result(
             await (await kit(box.runtime, ctx.headers)).search_context(
@@ -133,6 +171,11 @@ def _register_search_context(mcp: MCPServer, *, settings: Settings, box: McpRunt
                 min_score=min_score,
                 include_superseded=include_superseded,
                 as_of=as_of,
+                doc_category=doc_category,
+                entity=entity,
+                document_number=document_number,
+                effective_from=effective_from,
+                effective_to=effective_to,
             )
         )
 
@@ -161,6 +204,29 @@ def _register_search_text(mcp: MCPServer, *, settings: Settings, box: McpRuntime
                 "taking effect after this date."
             ),
         ] = None,
+        doc_category: Annotated[
+            DocCategory | None,
+            Field(description="Only documents of this extracted category."),
+        ] = None,
+        entity: Annotated[
+            str | None,
+            Field(
+                max_length=160,
+                description="Only documents mentioning this entity or counterparty.",
+            ),
+        ] = None,
+        document_number: Annotated[
+            str | None,
+            Field(max_length=80, description="Only documents with this document number."),
+        ] = None,
+        effective_from: Annotated[
+            date | None,
+            Field(description="Only documents effective on or after this ISO date (YYYY-MM-DD)."),
+        ] = None,
+        effective_to: Annotated[
+            date | None,
+            Field(description="Only documents effective on or before this ISO date (YYYY-MM-DD)."),
+        ] = None,
     ) -> Annotated[CallToolResult, SearchChunksOutput]:
         """Find chunks containing the query's terms, exact phrase first.
 
@@ -178,6 +244,12 @@ def _register_search_text(mcp: MCPServer, *, settings: Settings, box: McpRuntime
         unless `include_superseded` is true or `document_id` is provided. Pass
         `as_of` with an ISO date (YYYY-MM-DD) to search what was current on
         that day.
+
+        The same structured filters as search_context are accepted
+        (`doc_category`, `entity`, `document_number`, `effective_from`,
+        `effective_to`), and `evidence_status` reports whether the hits are
+        `grounded`, `low_confidence_only`, or `no_qualifying_evidence` (a
+        certified 0-match result to report plainly instead of guessing).
         """
         return outcome_result(
             await (await kit(box.runtime, ctx.headers)).search_text(
@@ -187,6 +259,11 @@ def _register_search_text(mcp: MCPServer, *, settings: Settings, box: McpRuntime
                 document_id=document_id,
                 include_superseded=include_superseded,
                 as_of=as_of,
+                doc_category=doc_category,
+                entity=entity,
+                document_number=document_number,
+                effective_from=effective_from,
+                effective_to=effective_to,
             )
         )
 
@@ -351,6 +428,29 @@ def _register_find_documents(mcp: MCPServer, *, settings: Settings, box: McpRunt
                 "taking effect after this date."
             ),
         ] = None,
+        doc_category: Annotated[
+            DocCategory | None,
+            Field(description="Only documents of this extracted category."),
+        ] = None,
+        entity: Annotated[
+            str | None,
+            Field(
+                max_length=160,
+                description="Only documents mentioning this entity or counterparty.",
+            ),
+        ] = None,
+        document_number: Annotated[
+            str | None,
+            Field(max_length=80, description="Only documents with this document number."),
+        ] = None,
+        effective_from: Annotated[
+            date | None,
+            Field(description="Only documents effective on or after this ISO date (YYYY-MM-DD)."),
+        ] = None,
+        effective_to: Annotated[
+            date | None,
+            Field(description="Only documents effective on or before this ISO date (YYYY-MM-DD)."),
+        ] = None,
     ) -> Annotated[CallToolResult, FindDocumentsOutput]:
         """Find documents by filename or extracted metadata, and report what each is.
 
@@ -371,9 +471,23 @@ def _register_find_documents(mcp: MCPServer, *, settings: Settings, box: McpRunt
         workspace_id, size, version, and status to pick, and never assume the
         first line is the one wanted. Pass `as_of` with an ISO date
         (YYYY-MM-DD) to list only the versions current on that day.
+
+        Narrow the listing with `doc_category`, `entity`, `document_number`,
+        `effective_from` and `effective_to` when the question names a category,
+        counterparty, document number, or effective-date range. `evidence_status`
+        is `grounded` when documents matched and `no_qualifying_evidence` when
+        none did -- a certified 0-match result, not a failure to search.
         """
         result = await (await kit(box.runtime, ctx.headers)).find_documents_structured(
-            pattern=pattern, workspace_id=workspace_id, limit=limit, as_of=as_of
+            pattern=pattern,
+            workspace_id=workspace_id,
+            limit=limit,
+            as_of=as_of,
+            doc_category=doc_category,
+            entity=entity,
+            document_number=document_number,
+            effective_from=effective_from,
+            effective_to=effective_to,
         )
         return structured_result(result.text, result.structured)
 
