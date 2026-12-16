@@ -92,6 +92,32 @@ def _tool_specs_tuple(row_queries: bool) -> tuple[dict[str, Any], ...]:
         {
             "type": "function",
             "function": {
+                "name": "find_related_documents",
+                "description": (
+                    "Traverse workspace entities and cross-document relations (AMENDS, "
+                    "REFERENCES, SUPERSEDES, EXHIBITS_OF, RENEWS) up to 2 hops to resolve "
+                    "exact document_ids and directed paths before reading text."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "document_id": {"type": "string"},
+                        "entity": {"type": "string"},
+                        "relation_types": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                        },
+                        "max_hops": {"type": "integer", "minimum": 1, "maximum": 2},
+                        "as_of": {"type": "string"},
+                        "include_mentioned": {"type": "boolean"},
+                        "limit": {"type": "integer"},
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "search_context",
                 "description": (
                     "Semantic search for passages; results include ordinals. "
@@ -446,6 +472,27 @@ async def _execute_tool(
                 as_of=_date_argument(arguments, "as_of"),
             )
         )
+    if name == "find_related_documents":
+        raw_entity = arguments.get("entity")
+        raw_rel_types = arguments.get("relation_types")
+        rel_types = (
+            [item for item in raw_rel_types if isinstance(item, str)]
+            if isinstance(raw_rel_types, list)
+            else None
+        )
+        raw_as_of = arguments.get("as_of")
+        return ToolOutcome(
+            text=await kit.find_related_documents(
+                document_id=_uuid_argument(arguments, "document_id"),
+                entity=raw_entity if isinstance(raw_entity, str) and raw_entity.strip() else None,
+                relation_types=rel_types,
+                max_hops=_int_argument(arguments, "max_hops", 1),
+                as_of=raw_as_of if isinstance(raw_as_of, str) and raw_as_of.strip() else None,
+                include_mentioned=_bool_argument(arguments, "include_mentioned", False),
+                workspace_id=_uuid_argument(arguments, "workspace_id"),
+                limit=_int_argument(arguments, "limit", 25),
+            )
+        )
     if name == "search_text":
         query = arguments.get("query")
         if not isinstance(query, str) or not query.strip():
@@ -613,6 +660,9 @@ def _system_prompt() -> str:
         'as_of="YYYY-MM-DD" to search_context, search_text, find_documents, or '
         "describe_document.\n\n"
         "Workflows: search_context for concepts, search_text for exact terms/codes; "
+        "find_related_documents for multi-hop entity/contract/amendment links (then "
+        "hydrate exact document_ids with read_document/search_context, and treat "
+        "no_qualifying_evidence as verified empty); "
         "get_document_outline before read_document; list_queryable_files before "
         "query_rows; aggregate large tables with query_rows before create_visual.\n\n"
         "Answer in the question's language."
@@ -640,6 +690,7 @@ _READ_ONLY_DEDUP_TOOLS = frozenset(
     {
         "list_workspaces",
         "find_documents",
+        "find_related_documents",
         "get_document_outline",
         "describe_document",
         "list_queryable_files",

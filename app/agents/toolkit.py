@@ -43,14 +43,19 @@ from app.mcp.schemas import (
     DocumentLinkOutput,
     DocumentOutlineOutput,
     FindDocumentsOutput,
+    FindRelatedDocumentsOutput,
     ListImagesOutput,
     ListQueryableFilesOutput,
     ListWorkspacesOutput,
+    MatchedEntityItem,
     OutlineHeadingItem,
     QueryableFileItem,
     QueryableTableInfo,
     QueryRowsOutput,
     ReadDocumentOutput,
+    RelatedDocumentItem,
+    RelationPathItem,
+    RelationStepItem,
     SearchChunksOutput,
     VersionSiblingItem,
     WorkspaceItem,
@@ -66,6 +71,13 @@ from app.retrieval.format import (
     version_hint,
 )
 from app.retrieval.navigation import DocumentNotFound, DocumentNotNavigable
+from app.retrieval.relations import (
+    RelatedDocumentInfo,
+    RelatedDocumentsResult,
+)
+from app.retrieval.relations import (
+    find_related_documents as traverse_related_documents,
+)
 from app.retrieval.schemas import ContextSource
 from app.retrieval.sql import (
     ROW_STORED_MEDIA_TYPES,
@@ -701,6 +713,215 @@ class AgentToolKit:
             ),
             temporal_status=signal.temporal_status if signal is not None else None,
         )
+
+    async def find_related_documents(
+        self,
+        *,
+        document_id: UUID | None = None,
+        entity: str | None = None,
+        relation_types: list[str] | None = None,
+        max_hops: int = 1,
+        as_of: str | None = None,
+        include_mentioned: bool = False,
+        workspace_id: UUID | None = None,
+        limit: int = 25,
+    ) -> str:
+        result = await self.find_related_documents_structured(
+            document_id=document_id,
+            entity=entity,
+            relation_types=relation_types,
+            max_hops=max_hops,
+            as_of=as_of,
+            include_mentioned=include_mentioned,
+            workspace_id=workspace_id,
+            limit=limit,
+        )
+        return result.text
+
+    async def find_related_documents_structured(
+        self,
+        *,
+        document_id: UUID | None = None,
+        entity: str | None = None,
+        relation_types: list[str] | None = None,
+        max_hops: int = 1,
+        as_of: str | None = None,
+        include_mentioned: bool = False,
+        workspace_id: UUID | None = None,
+        limit: int = 25,
+    ) -> StructuredResult[FindRelatedDocumentsOutput]:
+        scope = self._scope(workspace_id)
+        if not scope:
+            empty = FindRelatedDocumentsOutput(
+                status="no_qualifying_evidence",
+                max_hops=max_hops,
+                relation_types=list(relation_types or []),
+                as_of=as_of,
+                seed_document_id=str(document_id) if document_id is not None else None,
+                entity_query=entity,
+            )
+            return StructuredResult(
+                text="No searchable workspace is in scope for this API key.",
+                structured=empty,
+            )
+
+        async with self._runtime.session_factory() as session:
+            try:
+                outcome = await traverse_related_documents(
+                    session,
+                    workspace_ids=scope,
+                    document_id=document_id,
+                    entity=entity,
+                    relation_types=relation_types,
+                    max_hops=max_hops,
+                    as_of=as_of,
+                    include_mentioned=include_mentioned,
+                    limit=limit,
+                )
+            except ValueError as exc:
+                raise ToolRejection(str(exc)) from exc
+
+        return StructuredResult(
+            text=self._format_related_documents(outcome),
+            structured=self._related_documents_output(outcome),
+        )
+
+    @staticmethod
+    def _related_doc_item(doc: RelatedDocumentInfo) -> RelatedDocumentItem:
+        return RelatedDocumentItem(
+            document_id=str(doc.document_id),
+            workspace_id=str(doc.workspace_id),
+            filename=doc.filename,
+            title=doc.title,
+            doc_category=doc.doc_category,
+            document_number=doc.document_number,
+            effective_date=doc.effective_date,
+            hop=doc.hop,
+            roles=list(doc.roles),
+        )
+
+    @classmethod
+    def _related_documents_output(
+        cls, outcome: RelatedDocumentsResult
+    ) -> FindRelatedDocumentsOutput:
+        return FindRelatedDocumentsOutput(
+            status=outcome.status,
+            max_hops=outcome.max_hops,
+            relation_types=list(outcome.relation_types),
+            as_of=outcome.as_of,
+            seed_document_id=(
+                str(outcome.seed_document_id) if outcome.seed_document_id is not None else None
+            ),
+            entity_query=outcome.entity_query,
+            matched_entities=[
+                MatchedEntityItem(
+                    entity_id=str(item.entity_id),
+                    workspace_id=str(item.workspace_id),
+                    canonical_name=item.canonical_name,
+                    entity_type=item.entity_type,
+                    aliases=list(item.aliases),
+                )
+                for item in outcome.matched_entities
+            ],
+            seed_documents=[cls._related_doc_item(doc) for doc in outcome.seed_documents],
+            related_documents=[cls._related_doc_item(doc) for doc in outcome.related_documents],
+            paths=[
+                RelationPathItem(
+                    workspace_id=str(path.workspace_id),
+                    hops=path.hops,
+                    start_document_id=str(path.start_document_id),
+                    end_document_id=str(path.end_document_id),
+                    steps=[
+                        RelationStepItem(
+                            edge_id=str(step.edge_id),
+                            source_document_id=str(step.source_document_id),
+                            source_label=step.source_label,
+                            target_document_id=str(step.target_document_id),
+                            target_label=step.target_label,
+                            relation_type=step.relation_type,
+                            direction=step.direction,
+                            confidence=step.confidence,
+                            evidence_note=step.evidence_note,
+                        )
+                        for step in path.steps
+                    ],
+                )
+                for path in outcome.paths
+            ],
+        )
+
+    @staticmethod
+    def _format_related_documents(outcome: RelatedDocumentsResult) -> str:
+        if outcome.status == "no_qualifying_evidence":
+            details: list[str] = []
+            if outcome.entity_query:
+                details.append(f"entity={outcome.entity_query!r}")
+            if outcome.seed_document_id is not None:
+                details.append(f"document_id={outcome.seed_document_id}")
+            if outcome.relation_types:
+                details.append(f"relation_types={','.join(outcome.relation_types)}")
+            if outcome.as_of:
+                details.append(f"as_of={outcome.as_of}")
+            scope_note = f" ({', '.join(details)})" if details else ""
+            return (
+                f"No qualifying related documents or relation paths found{scope_note}. "
+                "Status: no_qualifying_evidence."
+            )
+
+        lines: list[str] = []
+        if outcome.matched_entities:
+            names = ", ".join(
+                f"{ent.canonical_name} [{ent.entity_type}] (id={ent.entity_id})"
+                for ent in outcome.matched_entities
+            )
+            lines.append(f"Matched entities: {names}")
+
+        if outcome.seed_documents:
+            lines.append("Seed documents:")
+            for doc in outcome.seed_documents:
+                meta: list[str] = []
+                if doc.document_number:
+                    meta.append(doc.document_number)
+                if doc.doc_category:
+                    meta.append(doc.doc_category)
+                if doc.roles:
+                    meta.append(f"roles={','.join(doc.roles)}")
+                if doc.effective_date:
+                    meta.append(f"effective={doc.effective_date}")
+                suffix = f" ({'; '.join(meta)})" if meta else ""
+                lines.append(
+                    f"- {doc.filename}{suffix} | document_id={doc.document_id} "
+                    f"workspace_id={doc.workspace_id}"
+                )
+
+        if outcome.related_documents:
+            lines.append("Related documents:")
+            for doc in outcome.related_documents:
+                meta = [f"hop={doc.hop}"]
+                if doc.document_number:
+                    meta.append(doc.document_number)
+                if doc.doc_category:
+                    meta.append(doc.doc_category)
+                if doc.effective_date:
+                    meta.append(f"effective={doc.effective_date}")
+                lines.append(
+                    f"- {doc.filename} ({'; '.join(meta)}) | document_id={doc.document_id} "
+                    f"workspace_id={doc.workspace_id}"
+                )
+
+        if outcome.paths:
+            lines.append("Directed paths:")
+            for path in outcome.paths:
+                chain = " ; ".join(
+                    f"{step.source_label} [{step.source_document_id}] "
+                    f"--[{step.relation_type} conf={step.confidence:.2f}]--> "
+                    f"{step.target_label} [{step.target_document_id}]"
+                    + (f" ({step.evidence_note})" if step.evidence_note else "")
+                    for step in path.steps
+                )
+                lines.append(f"- (hop={path.hops}) {chain}")
+
+        return "\n".join(lines)
 
     async def list_workspaces(self) -> str:
         result = await self.list_workspaces_structured()

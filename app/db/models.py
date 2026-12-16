@@ -494,6 +494,41 @@ class RetrievalSetting(Base):
 PROFILE_STATUS_BASIC = "basic"
 PROFILE_STATUS_ENRICHED = "enriched"
 
+ENTITY_TYPE_COMPANY = "company"
+ENTITY_TYPE_ORG = "org"
+ENTITY_TYPE_PERSON = "person"
+ENTITY_TYPE_PRODUCT = "product"
+ENTITY_TYPE_REGULATOR = "regulator"
+ENTITY_TYPES: tuple[str, ...] = (
+    ENTITY_TYPE_COMPANY,
+    ENTITY_TYPE_ORG,
+    ENTITY_TYPE_PERSON,
+    ENTITY_TYPE_PRODUCT,
+    ENTITY_TYPE_REGULATOR,
+)
+
+ENTITY_ROLE_PRIMARY = "primary"
+ENTITY_ROLE_COUNTERPARTY = "counterparty"
+ENTITY_ROLE_MENTIONED = "mentioned"
+ENTITY_ROLES: tuple[str, ...] = (
+    ENTITY_ROLE_PRIMARY,
+    ENTITY_ROLE_COUNTERPARTY,
+    ENTITY_ROLE_MENTIONED,
+)
+
+RELATION_AMENDS = "AMENDS"
+RELATION_REFERENCES = "REFERENCES"
+RELATION_SUPERSEDES = "SUPERSEDES"
+RELATION_EXHIBITS_OF = "EXHIBITS_OF"
+RELATION_RENEWS = "RENEWS"
+DOCUMENT_RELATION_TYPES: tuple[str, ...] = (
+    RELATION_AMENDS,
+    RELATION_REFERENCES,
+    RELATION_SUPERSEDES,
+    RELATION_EXHIBITS_OF,
+    RELATION_RENEWS,
+)
+
 VERSION_RELATION_SUPERSEDES = "supersedes"
 VERSION_RELATION_PERIODIC_SERIES = "periodic_series"
 VERSION_RELATION_KINDS: tuple[str, ...] = (
@@ -538,6 +573,12 @@ class DocumentProfile(Base):
     language: Mapped[str | None] = mapped_column(String(16), nullable=True)
     primary_entities: Mapped[list[dict[str, Any]]] = mapped_column(JSON_TYPE, default=list)
     counterparties: Mapped[list[dict[str, Any]]] = mapped_column(JSON_TYPE, default=list)
+    mentioned_entities: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSON_TYPE, default=list, server_default="[]", nullable=False
+    )
+    referenced_documents: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSON_TYPE, default=list, server_default="[]", nullable=False
+    )
     period_label: Mapped[str | None] = mapped_column(String(64), nullable=True)
     effective_date: Mapped[str | None] = mapped_column(String(32), nullable=True)
     document_number: Mapped[str | None] = mapped_column(String(120), nullable=True)
@@ -548,6 +589,125 @@ class DocumentProfile(Base):
     model: Mapped[str | None] = mapped_column(String(200), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+class WorkspaceEntity(Base):
+    """Workspace-scoped canonical entity for disambiguation and multi-hop lookup."""
+
+    __tablename__ = "workspace_entities"
+    __table_args__ = (
+        UniqueConstraint(
+            "workspace_id",
+            "normalized_name",
+            name="uq_workspace_entities_workspace_normalized",
+        ),
+        CheckConstraint(
+            "entity_type IN ('company', 'org', 'person', 'product', 'regulator')",
+            name="workspace_entity_type",
+        ),
+        Index("ix_workspace_entities_workspace_type", "workspace_id", "entity_type"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    workspace_id: Mapped[UUID] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
+    )
+    entity_type: Mapped[str] = mapped_column(
+        String(32), default=ENTITY_TYPE_ORG, server_default=ENTITY_TYPE_ORG, nullable=False
+    )
+    canonical_name: Mapped[str] = mapped_column(String(160), nullable=False)
+    normalized_name: Mapped[str] = mapped_column(String(160), nullable=False)
+    aliases: Mapped[list[str]] = mapped_column(
+        JSON_TYPE, default=list, server_default="[]", nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+class DocumentEntity(Base):
+    """Links a document to a canonical workspace entity with an explicit role."""
+
+    __tablename__ = "document_entities"
+    __table_args__ = (
+        CheckConstraint(
+            "role IN ('primary', 'counterparty', 'mentioned')",
+            name="document_entity_role",
+        ),
+        Index("ix_document_entities_workspace_entity", "workspace_id", "entity_id"),
+        Index("ix_document_entities_workspace_document", "workspace_id", "document_id"),
+    )
+
+    workspace_id: Mapped[UUID] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="CASCADE"), primary_key=True
+    )
+    document_id: Mapped[UUID] = mapped_column(
+        ForeignKey("documents.id", ondelete="CASCADE"), primary_key=True
+    )
+    entity_id: Mapped[UUID] = mapped_column(
+        ForeignKey("workspace_entities.id", ondelete="CASCADE"), primary_key=True
+    )
+    role: Mapped[str] = mapped_column(String(32), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class DocumentRelation(Base):
+    """Directed, workspace-scoped typed edge between two documents."""
+
+    __tablename__ = "document_relations"
+    __table_args__ = (
+        CheckConstraint(
+            "source_document_id <> target_document_id",
+            name="document_relation_no_self_loop",
+        ),
+        CheckConstraint(
+            "relation_type IN ('AMENDS', 'REFERENCES', 'SUPERSEDES', 'EXHIBITS_OF', 'RENEWS')",
+            name="document_relation_type",
+        ),
+        UniqueConstraint(
+            "workspace_id",
+            "source_document_id",
+            "target_document_id",
+            "relation_type",
+            name="uq_document_relations_edge",
+        ),
+        Index(
+            "ix_document_relations_workspace_source",
+            "workspace_id",
+            "source_document_id",
+            "relation_type",
+        ),
+        Index(
+            "ix_document_relations_workspace_target",
+            "workspace_id",
+            "target_document_id",
+            "relation_type",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    workspace_id: Mapped[UUID] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
+    )
+    source_document_id: Mapped[UUID] = mapped_column(
+        ForeignKey("documents.id", ondelete="CASCADE"), nullable=False
+    )
+    target_document_id: Mapped[UUID] = mapped_column(
+        ForeignKey("documents.id", ondelete="CASCADE"), nullable=False
+    )
+    relation_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    confidence: Mapped[float] = mapped_column(
+        Float, default=1.0, server_default="1.0", nullable=False
+    )
+    evidence_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
     )
 
 

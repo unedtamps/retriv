@@ -21,14 +21,17 @@ from app.agents.model_settings import (
     provider_for,
 )
 from app.db.models import (
+    DOCUMENT_RELATION_TYPES,
     PROFILE_STATUS_BASIC,
     PROFILE_STATUS_ENRICHED,
     Document,
     DocumentChunk,
+    DocumentEntity,
     DocumentProfile,
     DocumentRow,
     DocumentWorkspace,
     ProcessingRun,
+    WorkspaceEntity,
 )
 from app.documents.version_temporal import normalize_effective_date
 
@@ -98,6 +101,61 @@ _VERSION_RE = re.compile(
     re.IGNORECASE,
 )
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_DOC_NUMBER_PATTERN = r"[A-Z]{2,8}(?:-[A-Z0-9]{2,8}){1,3}"
+_HEURISTIC_REF_PATTERNS: tuple[tuple[str, re.Pattern[str], float], ...] = (
+    (
+        "AMENDS",
+        re.compile(
+            rf"\b(?:amends?|amendment\s+\d+\s+to|addendum\s+\d+\s+to|modifies?)\s+"
+            rf"(?:(?:contract|agreement|master\s+services\s+agreement|msa|sow|policy)\s+)?"
+            rf"(?:no\.?\s*|#\s*)?({_DOC_NUMBER_PATTERN})\b",
+            re.IGNORECASE,
+        ),
+        0.92,
+    ),
+    (
+        "SUPERSEDES",
+        re.compile(
+            rf"\b(?:supersedes?|replaces?)\s+"
+            rf"(?:(?:contract|agreement|policy|sop|document|version)\s+)?"
+            rf"(?:no\.?\s*|#\s*)?({_DOC_NUMBER_PATTERN})\b",
+            re.IGNORECASE,
+        ),
+        0.92,
+    ),
+    (
+        "RENEWS",
+        re.compile(
+            rf"\b(?:renews?|renewal\s+of|extends?)\s+"
+            rf"(?:(?:contract|agreement|lease|msa|sow)\s+)?"
+            rf"(?:no\.?\s*|#\s*)?({_DOC_NUMBER_PATTERN})\b",
+            re.IGNORECASE,
+        ),
+        0.90,
+    ),
+    (
+        "EXHIBITS_OF",
+        re.compile(
+            rf"\b(?:exhibit|schedule|appendix|annex)\s+[A-Z0-9]+\s+(?:to|of)\s+"
+            rf"(?:(?:contract|agreement|msa|sow)\s+)?"
+            rf"(?:no\.?\s*|#\s*)?({_DOC_NUMBER_PATTERN})\b",
+            re.IGNORECASE,
+        ),
+        0.90,
+    ),
+    (
+        "REFERENCES",
+        re.compile(
+            rf"\b(?:pursuant\s+to|references?|referencing|"
+            rf"under\s+(?:contract|agreement|msa|sow|amendment|policy)|see\s+(?:also\s+)?)\s+"
+            rf"(?:(?:contract|agreement|msa|sow|policy|invoice)\s+)?"
+            rf"(?:no\.?\s*|#\s*)?({_DOC_NUMBER_PATTERN})\b",
+            re.IGNORECASE,
+        ),
+        0.85,
+    ),
+)
+_RELATION_TYPE_SET = frozenset(DOCUMENT_RELATION_TYPES)
 
 _SYSTEM_PROMPT = (
     "You extract structured metadata from a document digest for an enterprise retrieval system.\n"
@@ -114,6 +172,12 @@ _SYSTEM_PROMPT = (
     '"type": "company"|"org"|"person"|"product"|"regulator", "aliases": [string]}],\n'
     '  "counterparties": [{"name": string, '
     '"type": "company"|"org"|"person"|"product"|"regulator", "aliases": [string]}],\n'
+    '  "mentioned_entities": [{"name": string, '
+    '"type": "company"|"org"|"person"|"product"|"regulator", "aliases": [string]}],\n'
+    '  "referenced_documents": [{"relation_type": '
+    '"AMENDS"|"REFERENCES"|"SUPERSEDES"|"EXHIBITS_OF"|"RENEWS", '
+    '"target_document_number": string or null, "target_title": string or null, '
+    '"confidence": number 0..1, "evidence_note": short string or null}],\n'
     '  "period_label": string or null (e.g. "FY2025", "Q3 2025", "2025-09", "2025"),\n'
     '  "effective_date": "YYYY-MM-DD" or null,\n'
     '  "document_number": string or null (e.g. "SOP-HR-014", "MSA-2025-009", "INV-1042"),\n'
@@ -127,6 +191,10 @@ _SYSTEM_PROMPT = (
     "company in primary_entities (with common aliases like tickers or short names).\n"
     "- For contracts/invoices between two parties, put the primary issuer/subject in "
     "primary_entities and the other party in counterparties.\n"
+    "- Put notable third-party entities only referenced in passing "
+    "(e.g. regulators, subprocessors) in mentioned_entities; leave [] when none.\n"
+    "- Only emit referenced_documents when the text explicitly cites, amends, supersedes, renews, "
+    "or attaches to another specific document by number or title.\n"
     "- Reuse an exact name from the workspace entity vocabulary when referring to the same org.\n"
     "- Use null or [] when a field is genuinely absent; never fabricate identifiers or dates."
 )
@@ -200,6 +268,93 @@ def normalize_entity_entries(raw: Any, *, max_items: int = 8) -> list[dict[str, 
         if len(entries) >= max_items:
             break
     return entries
+
+
+def normalize_document_number(value: str | None) -> str:
+    if not isinstance(value, str):
+        return ""
+    return re.sub(r"[^a-z0-9]+", "", value.lower())
+
+
+def normalize_referenced_documents(
+    raw: Any,
+    *,
+    own_document_number: str | None = None,
+    max_items: int = 12,
+) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    own_norm = normalize_document_number(own_document_number)
+    seen: set[tuple[str, str, str]] = set()
+    entries: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        raw_rel = item.get("relation_type")
+        if not isinstance(raw_rel, str):
+            continue
+        rel_type = raw_rel.strip().upper()
+        if rel_type not in _RELATION_TYPE_SET:
+            continue
+        target_number = _clean_optional_str(item.get("target_document_number"), max_len=120)
+        target_title = _clean_optional_str(item.get("target_title"), max_len=255)
+        norm_number = normalize_document_number(target_number)
+        norm_title = re.sub(r"\s+", " ", (target_title or "").lower()).strip()
+        if not norm_number and not norm_title:
+            continue
+        if own_norm and norm_number and norm_number == own_norm:
+            continue
+        key = (rel_type, norm_number, norm_title)
+        if key in seen:
+            continue
+        seen.add(key)
+        raw_conf = item.get("confidence")
+        if isinstance(raw_conf, (int, float)):
+            confidence = max(0.0, min(1.0, float(raw_conf)))
+        else:
+            confidence = 0.85
+        evidence_note = _clean_optional_str(item.get("evidence_note"), max_len=280)
+        entries.append(
+            {
+                "relation_type": rel_type,
+                "target_document_number": target_number,
+                "target_title": target_title,
+                "confidence": round(confidence, 3),
+                "evidence_note": evidence_note,
+            }
+        )
+        if len(entries) >= max_items:
+            break
+    return entries
+
+
+def extract_heuristic_references(
+    text: str,
+    *,
+    own_document_number: str | None = None,
+    max_items: int = 12,
+) -> list[dict[str, Any]]:
+    if not text:
+        return []
+    raw_items: list[dict[str, Any]] = []
+    for relation_type, pattern, confidence in _HEURISTIC_REF_PATTERNS:
+        for match in pattern.finditer(text):
+            doc_num = match.group(1).strip().upper()
+            snippet = re.sub(r"\s+", " ", match.group(0)).strip()[:160]
+            raw_items.append(
+                {
+                    "relation_type": relation_type,
+                    "target_document_number": doc_num,
+                    "target_title": None,
+                    "confidence": confidence,
+                    "evidence_note": snippet,
+                }
+            )
+            if len(raw_items) >= max_items * 2:
+                break
+    return normalize_referenced_documents(
+        raw_items, own_document_number=own_document_number, max_items=max_items
+    )
 
 
 def build_search_text(
@@ -378,6 +533,8 @@ def _build_basic_profile_fields(
         "language": None,
         "primary_entities": [],
         "counterparties": [],
+        "mentioned_entities": [],
+        "referenced_documents": extract_heuristic_references(digest),
         "period_label": period_match.group(0).strip() if period_match else None,
         "effective_date": None,
         "document_number": None,
@@ -447,6 +604,7 @@ def _parse_llm_profile(raw_content: str, *, fallback_title: str, model: str) -> 
                 break
 
     title = _clean_optional_str(parsed.get("title"), max_len=255) or fallback_title
+    document_number = _clean_optional_str(parsed.get("document_number"), max_len=120)
     return {
         "status": PROFILE_STATUS_ENRICHED,
         "title": title,
@@ -455,9 +613,13 @@ def _parse_llm_profile(raw_content: str, *, fallback_title: str, model: str) -> 
         "language": language,
         "primary_entities": normalize_entity_entries(parsed.get("primary_entities")),
         "counterparties": normalize_entity_entries(parsed.get("counterparties")),
+        "mentioned_entities": normalize_entity_entries(parsed.get("mentioned_entities")),
+        "referenced_documents": normalize_referenced_documents(
+            parsed.get("referenced_documents"), own_document_number=document_number
+        ),
         "period_label": _clean_optional_str(parsed.get("period_label"), max_len=64),
         "effective_date": effective_date,
-        "document_number": _clean_optional_str(parsed.get("document_number"), max_len=120),
+        "document_number": document_number,
         "version_label": _clean_optional_str(parsed.get("version_label"), max_len=64),
         "summary": _clean_optional_str(parsed.get("summary"), max_len=600),
         "topics": topics,
@@ -649,6 +811,38 @@ async def load_workspace_entity_vocabulary(
     )
     if not workspace_ids:
         return []
+    canonical_rows = (
+        await session.execute(
+            select(
+                WorkspaceEntity.canonical_name,
+                WorkspaceEntity.normalized_name,
+                func.count(DocumentEntity.document_id).label("doc_count"),
+            )
+            .outerjoin(
+                DocumentEntity,
+                (DocumentEntity.entity_id == WorkspaceEntity.id)
+                & (DocumentEntity.workspace_id == WorkspaceEntity.workspace_id)
+                & (DocumentEntity.document_id != document_id),
+            )
+            .where(WorkspaceEntity.workspace_id.in_(workspace_ids))
+            .group_by(
+                WorkspaceEntity.id, WorkspaceEntity.canonical_name, WorkspaceEntity.normalized_name
+            )
+            .order_by(
+                func.count(DocumentEntity.document_id).desc(), WorkspaceEntity.canonical_name.asc()
+            )
+            .limit(limit)
+        )
+    ).all()
+    if canonical_rows:
+        seen_norm: set[str] = set()
+        vocab: list[str] = []
+        for canonical_name, normalized_name, _ in canonical_rows:
+            if normalized_name not in seen_norm:
+                seen_norm.add(normalized_name)
+                vocab.append(canonical_name)
+        return vocab
+
     other_profiles = (
         await session.scalars(
             select(DocumentProfile.primary_entities)
@@ -745,6 +939,14 @@ async def enrich_document(
                     fallback_title=fallback_title,
                     model=config.model,
                 )
+                heuristic_refs = extract_heuristic_references(
+                    digest, own_document_number=fields["document_number"]
+                )
+                if heuristic_refs:
+                    fields["referenced_documents"] = normalize_referenced_documents(
+                        [*fields["referenced_documents"], *heuristic_refs],
+                        own_document_number=fields["document_number"],
+                    )
             else:
                 logger.warning(
                     "Document enrichment returned empty content; falling back to basic profile",
@@ -793,6 +995,8 @@ async def enrich_document(
             language=fields["language"],
             primary_entities=fields["primary_entities"],
             counterparties=fields["counterparties"],
+            mentioned_entities=fields["mentioned_entities"],
+            referenced_documents=fields["referenced_documents"],
             period_label=fields["period_label"],
             effective_date=fields["effective_date"],
             document_number=fields["document_number"],
@@ -813,6 +1017,8 @@ async def enrich_document(
         profile.language = fields["language"]
         profile.primary_entities = fields["primary_entities"]
         profile.counterparties = fields["counterparties"]
+        profile.mentioned_entities = fields["mentioned_entities"]
+        profile.referenced_documents = fields["referenced_documents"]
         profile.period_label = fields["period_label"]
         profile.effective_date = fields["effective_date"]
         profile.document_number = fields["document_number"]
