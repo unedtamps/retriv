@@ -8,6 +8,7 @@ and override only what the assertion under test cares about.
 
 from __future__ import annotations
 
+from datetime import date
 from typing import Any, cast
 from uuid import UUID, uuid4
 
@@ -156,9 +157,11 @@ class FakeRetriever(ContextRetriever):
         self.min_scores: list[float | None] = []
         self.document_ids: list[UUID | None] = []
         self.include_superseded_flags: list[bool] = []
+        self.as_of_flags: list[date | None] = []
         self.results: list[list[ContextSource]] = []
         self.text_calls: list[tuple[str, list[UUID], int, UUID | None]] = []
         self.text_include_superseded: list[bool] = []
+        self.text_as_of_flags: list[date | None] = []
         self.text_results: list[list[ContextSource]] = []
         self.error: Exception | None = None
 
@@ -172,6 +175,7 @@ class FakeRetriever(ContextRetriever):
         min_score: float | None = None,
         document_id: UUID | None = None,
         include_superseded: bool = False,
+        as_of: date | None = None,
     ) -> list[ContextSource]:
         del query, limit
         self.scopes.append(list(workspace_ids))
@@ -180,6 +184,7 @@ class FakeRetriever(ContextRetriever):
         self.min_scores.append(min_score)
         self.document_ids.append(document_id)
         self.include_superseded_flags.append(include_superseded)
+        self.as_of_flags.append(as_of)
         if self.error is not None:
             raise self.error
         return self.results.pop(0) if self.results else []
@@ -192,9 +197,11 @@ class FakeRetriever(ContextRetriever):
         *,
         document_id: UUID | None = None,
         include_superseded: bool = False,
+        as_of: date | None = None,
     ) -> list[ContextSource]:
         self.text_calls.append((query, list(workspace_ids), limit, document_id))
         self.text_include_superseded.append(include_superseded)
+        self.text_as_of_flags.append(as_of)
         if self.error is not None:
             raise self.error
         return self.text_results.pop(0) if self.text_results else []

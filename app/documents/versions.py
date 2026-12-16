@@ -19,6 +19,8 @@ from app.documents.version_mutations import (
     confirm_suggestion,
     dismiss_suggestion,
     link_document_versions,
+    recompute_group_temporal_validity,
+    refresh_document_version_validity,
     unlink_document_version,
     update_version_group,
 )
@@ -48,6 +50,13 @@ from app.documents.version_scoring import (
     _score_candidate_pair,
     _stripped_filename_stem,
     _title_tokens,
+)
+from app.documents.version_temporal import (
+    normalize_effective_date,
+    parse_as_of_date,
+    parse_effective_date,
+    resolve_member_valid_from,
+    temporal_status_at,
 )
 from app.documents.version_types import (
     DocumentVersionSignal,
@@ -95,6 +104,13 @@ __all__ = [
     "load_document_version_signals_for_workspace",
     "load_pending_suggestion_counts",
     "load_workspace_version_signals",
+    "normalize_effective_date",
+    "parse_as_of_date",
+    "parse_effective_date",
+    "recompute_group_temporal_validity",
+    "refresh_document_version_validity",
+    "resolve_member_valid_from",
+    "temporal_status_at",
     "unlink_document_version",
     "update_version_group",
 ]

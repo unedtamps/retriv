@@ -1,5 +1,5 @@
 import re
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Literal
 from uuid import UUID
 
@@ -240,6 +240,10 @@ class DocumentVersionSignalResponse(BaseModel):
     latest_filename: str
     latest_period_label: str | None = None
     version_note: str | None = None
+    valid_from: date | None = None
+    valid_to: date | None = None
+    superseded_at: datetime | None = None
+    temporal_status: str | None = None
 
 
 class DocumentResponse(BaseModel):
@@ -280,6 +284,10 @@ class DocumentVersionMemberResponse(BaseModel):
     version_note: str | None = None
     linked_at: datetime
     created_at: datetime
+    valid_from: date | None = None
+    valid_to: date | None = None
+    superseded_at: datetime | None = None
+    temporal_status: str | None = None
 
 
 class DocumentVersionGroupResponse(BaseModel):

@@ -30,6 +30,7 @@ from app.db.models import (
     DocumentWorkspace,
     ProcessingRun,
 )
+from app.documents.version_temporal import normalize_effective_date
 
 logger = logging.getLogger(__name__)
 
@@ -763,6 +764,8 @@ async def enrich_document(
         finally:
             await provider.aclose()
 
+    fields["effective_date"] = normalize_effective_date(fields.get("effective_date"))
+
     search_text = build_search_text(
         title=fields["title"],
         doc_category=fields["doc_category"],
@@ -820,8 +823,12 @@ async def enrich_document(
         profile.model = fields["model"]
         profile.updated_at = now
 
+    # Imported lazily: ``version_scoring`` imports this module for entity
+    # normalization, so a module-level import here would close the cycle.
+    from app.documents.version_mutations import refresh_document_version_validity
+
+    await session.flush()
+    await refresh_document_version_validity(session, document_id=document_id)
     if commit:
         await session.commit()
-    else:
-        await session.flush()
     return profile

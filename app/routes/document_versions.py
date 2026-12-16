@@ -1,3 +1,4 @@
+from datetime import date
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -121,6 +122,10 @@ def version_signal_response(
         latest_filename=signal.latest_filename,
         latest_period_label=signal.latest_period_label,
         version_note=signal.version_note,
+        valid_from=signal.valid_from,
+        valid_to=signal.valid_to,
+        superseded_at=signal.superseded_at,
+        temporal_status=signal.temporal_status,
     )
 
 
@@ -146,6 +151,10 @@ def version_group_response(
                 version_note=m.version_note,
                 linked_at=m.linked_at,
                 created_at=m.created_at,
+                valid_from=m.valid_from,
+                valid_to=m.valid_to,
+                superseded_at=m.superseded_at,
+                temporal_status=m.temporal_status,
             )
             for m in group.members
         ],
@@ -197,12 +206,14 @@ async def _build_document_versions_detail(
     *,
     workspace_id: UUID,
     document_id: UUID,
+    as_of: date | None = None,
 ) -> DocumentVersionsDetailResponse:
     profile = await session.get(DocumentProfile, document_id)
     group_detail, suggestions = await load_document_version_detail(
         session,
         workspace_id=workspace_id,
         document_id=document_id,
+        as_of=as_of,
     )
     return DocumentVersionsDetailResponse(
         document_id=document_id,
@@ -335,11 +346,13 @@ async def get_document_versions(
     document: DocumentContext,
     _current_user: CurrentUser,
     session: Annotated[AsyncSession, Depends(get_session)],
+    as_of: Annotated[date | None, Query()] = None,
 ) -> DocumentVersionsDetailResponse:
     return await _build_document_versions_detail(
         session,
         workspace_id=document.link.workspace_id,
         document_id=document.document.id,
+        as_of=as_of,
     )
 
 

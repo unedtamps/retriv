@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from uuid import UUID
 
-from sqlalchemy import delete, or_, select
+from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import AppError
@@ -23,6 +23,7 @@ from app.db.models import (
 )
 from app.documents.version_queries import _require_live_workspace_document
 from app.documents.version_scoring import _PERIODIC_CATEGORIES
+from app.documents.version_temporal import resolve_member_valid_from
 
 
 async def _commit_or_flush(session: AsyncSession, *, commit: bool) -> None:
@@ -128,6 +129,92 @@ async def _normalize_group_ranks(
         member.version_rank = idx
         member.is_latest = idx == total
     return members
+
+
+async def recompute_group_temporal_validity(
+    session: AsyncSession,
+    *,
+    group_id: UUID,
+    now: datetime | None = None,
+) -> list[DocumentVersionMember]:
+    """Recompute ``valid_from``/``valid_to``/``superseded_at`` for one group.
+
+    Ranks are the source of truth: the highest rank is the current member. For
+    ``supersedes`` groups every earlier member is retired on the day the next
+    member becomes valid. ``periodic_series`` members stay valid indefinitely.
+    """
+    group = await session.get(DocumentVersionGroup, group_id)
+    if group is None:
+        return []
+
+    rows = (
+        await session.execute(
+            select(
+                DocumentVersionMember,
+                DocumentWorkspace.created_at,
+                DocumentProfile.effective_date,
+            )
+            .join(
+                DocumentWorkspace,
+                and_(
+                    DocumentWorkspace.workspace_id == DocumentVersionMember.workspace_id,
+                    DocumentWorkspace.document_id == DocumentVersionMember.document_id,
+                ),
+            )
+            .outerjoin(
+                DocumentProfile,
+                DocumentProfile.document_id == DocumentVersionMember.document_id,
+            )
+            .where(DocumentVersionMember.group_id == group_id)
+            .order_by(
+                DocumentVersionMember.version_rank.asc(),
+                DocumentVersionMember.linked_at.asc(),
+                DocumentVersionMember.document_id.asc(),
+            )
+        )
+    ).all()
+
+    members = [row[0] for row in rows]
+    valid_from_days = [
+        resolve_member_valid_from(
+            effective_date=effective_date,
+            created_at=created_at,
+            linked_at=member.linked_at,
+        )
+        for member, created_at, effective_date in rows
+    ]
+    supersedes = group.relation_kind == VERSION_RELATION_SUPERSEDES
+    stamp = now or datetime.now(UTC)
+    for index, member in enumerate(members):
+        member.valid_from = valid_from_days[index]
+        if supersedes and index < len(members) - 1:
+            member.valid_to = valid_from_days[index + 1]
+            member.superseded_at = member.superseded_at or stamp
+        else:
+            member.valid_to = None
+            member.superseded_at = None
+    return members
+
+
+async def refresh_document_version_validity(
+    session: AsyncSession,
+    *,
+    document_id: UUID,
+) -> None:
+    """Recompute validity for every version group that contains ``document_id``.
+
+    Called after a document's profile changes (for example a late enrichment
+    that finally supplies ``effective_date``) so intervals reflect the new date.
+    """
+    group_ids = (
+        await session.scalars(
+            select(DocumentVersionMember.group_id)
+            .where(DocumentVersionMember.document_id == document_id)
+            .distinct()
+        )
+    ).all()
+    for group_id in group_ids:
+        await recompute_group_temporal_validity(session, group_id=group_id)
 
 
 async def _prepare_existing_group(
@@ -428,6 +515,8 @@ async def link_document_versions(
 
     await session.flush()
     final_members = await _normalize_group_ranks(session, group_id=group.id)
+    await session.flush()
+    await recompute_group_temporal_validity(session, group_id=group.id, now=now)
     await _mark_group_suggestions_confirmed(
         session,
         workspace_id=workspace_id,
@@ -597,6 +686,8 @@ async def unlink_document_version(
         )
     else:
         await _normalize_group_ranks(session, group_id=group_id)
+        await session.flush()
+        await recompute_group_temporal_validity(session, group_id=group_id)
 
     await _commit_or_flush(session, commit=commit)
     return True
@@ -671,6 +762,9 @@ async def update_version_group(
         await _apply_member_order(session, group_id=group_id, member_order=member_order)
 
     group.updated_at = datetime.now(UTC)
+    if member_order is not None or relation_kind is not None:
+        await session.flush()
+        await recompute_group_temporal_validity(session, group_id=group_id, now=group.updated_at)
     await _commit_or_flush(session, commit=commit)
     return group
 

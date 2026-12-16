@@ -46,6 +46,7 @@ async def _seed_profile(
     period_label: str,
     doc_category: str = "financial_report",
     doc_subtype: str = "10-K",
+    effective_date: str | None = None,
 ) -> None:
     entities_payload = [
         {
@@ -66,6 +67,7 @@ async def _seed_profile(
                 primary_entities=entities_payload,
                 counterparties=[],
                 period_label=period_label,
+                effective_date=effective_date,
                 summary=f"{title} summary.",
                 topics=["financials"],
                 search_text=build_search_text(
@@ -75,7 +77,7 @@ async def _seed_profile(
                     primary_entities=entities_payload,
                     counterparties=[],
                     period_label=period_label,
-                    effective_date=None,
+                    effective_date=effective_date,
                     document_number=None,
                     version_label=None,
                     summary=f"{title} summary.",
@@ -364,3 +366,74 @@ async def test_manual_enrich_endpoint_refreshes_profile_and_rejects_unprocessed(
     assert payload["profile"] is not None
     assert payload["profile"]["status"] == "basic"
     assert payload["profile"]["doc_category"] == "policy_sop"
+
+
+async def test_version_detail_as_of_query_returns_temporal_status(
+    client: httpx.AsyncClient,
+    auth_headers: dict[str, str],
+    entities: SeededEntities,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    ws_id = entities.legal.id
+    doc_v1 = await _upload_pdf(client, auth_headers, ws_id, "Travel-Policy-2024.pdf", "Policy 2024")
+    doc_v2 = await _upload_pdf(client, auth_headers, ws_id, "Travel-Policy-2025.pdf", "Policy 2025")
+    await _seed_profile(
+        db_session_factory,
+        document_id=doc_v1,
+        title="Travel Policy",
+        entity_name="Acme Corp",
+        period_label="2024",
+        doc_category="policy_sop",
+        doc_subtype="HR Policy",
+        effective_date="2024-01-01",
+    )
+    await _seed_profile(
+        db_session_factory,
+        document_id=doc_v2,
+        title="Travel Policy",
+        entity_name="Acme Corp",
+        period_label="2025",
+        doc_category="policy_sop",
+        doc_subtype="HR Policy",
+        effective_date="2025-01-01",
+    )
+
+    link_resp = await client.post(
+        f"/v1/workspaces/{ws_id}/documents/{doc_v2}/versions/link",
+        headers=auth_headers,
+        json={
+            "related_document_id": str(doc_v1),
+            "direction": "newer",
+            "relation_kind": "supersedes",
+        },
+    )
+    assert link_resp.status_code == 200, link_resp.text
+    members = link_resp.json()["group"]["members"]
+    assert [member["valid_from"] for member in members] == ["2024-01-01", "2025-01-01"]
+    assert [member["valid_to"] for member in members] == ["2025-01-01", None]
+    assert [member["temporal_status"] for member in members] == [None, None]
+    assert members[0]["superseded_at"] is not None
+    assert members[1]["superseded_at"] is None
+
+    expectations = {
+        "2024-06-01": ["ACTIVE @ 2024-06-01", "FUTURE"],
+        "2025-01-01": ["RETIRED", "ACTIVE @ 2025-01-01"],
+        "2026-01-01": ["RETIRED", "ACTIVE @ 2026-01-01"],
+    }
+    for as_of, expected in expectations.items():
+        detail_resp = await client.get(
+            f"/v1/workspaces/{ws_id}/documents/{doc_v2}/versions",
+            headers=auth_headers,
+            params={"as_of": as_of},
+        )
+        assert detail_resp.status_code == 200, detail_resp.text
+        group = detail_resp.json()["group"]
+        assert [member["temporal_status"] for member in group["members"]] == expected
+        assert group["members"][0]["valid_to"] == "2025-01-01"
+
+    invalid = await client.get(
+        f"/v1/workspaces/{ws_id}/documents/{doc_v2}/versions",
+        headers=auth_headers,
+        params={"as_of": "2025-13-01"},
+    )
+    assert invalid.status_code == 422

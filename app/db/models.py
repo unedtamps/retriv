@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -7,6 +7,7 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     CheckConstraint,
+    Date,
     DateTime,
     Float,
     ForeignKey,
@@ -514,6 +515,7 @@ class DocumentProfile(Base):
         ),
         Index("ix_document_profiles_category", "doc_category"),
         Index("ix_document_profiles_document_number", "document_number"),
+        Index("ix_document_profiles_effective_date", "effective_date"),
     )
 
     document_id: Mapped[UUID] = mapped_column(
@@ -586,6 +588,12 @@ class DocumentVersionMember(Base):
     __table_args__ = (
         Index("ix_document_version_members_group", "group_id", "version_rank"),
         Index("ix_document_version_members_workspace_latest", "workspace_id", "is_latest"),
+        Index(
+            "ix_document_version_members_workspace_validity",
+            "workspace_id",
+            "valid_from",
+            "valid_to",
+        ),
     )
 
     workspace_id: Mapped[UUID] = mapped_column(
@@ -604,6 +612,9 @@ class DocumentVersionMember(Base):
         Boolean, default=True, server_default="true", nullable=False
     )
     version_note: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    valid_from: Mapped[date | None] = mapped_column(Date, nullable=True)
+    valid_to: Mapped[date | None] = mapped_column(Date, nullable=True)
+    superseded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     linked_by_user_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )

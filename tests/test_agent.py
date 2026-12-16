@@ -1,5 +1,6 @@
 import json
 from collections.abc import AsyncIterator, Callable
+from datetime import date
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -845,10 +846,12 @@ class _LimitRecordingKit:
         self.min_scores: list[float | None] = []
         self.document_ids: list[Any] = []
         self.include_superseded_calls: list[bool] = []
+        self.as_of_calls: list[date | None] = []
         self.text_queries: list[tuple[str, int, Any]] = []
         self.text_include_superseded: list[bool] = []
+        self.text_as_of_calls: list[date | None] = []
         self.outlines: list[tuple[Any, Any, int]] = []
-        self.described: list[tuple[Any, Any]] = []
+        self.described: list[tuple[Any, Any, date | None]] = []
         self.workspaces_called = False
 
     async def search_context(
@@ -860,6 +863,7 @@ class _LimitRecordingKit:
         document_id: Any = None,
         min_score: float | None = None,
         include_superseded: bool = False,
+        as_of: date | None = None,
         start_index: int = 1,
         citations: Any = None,
     ) -> str:
@@ -868,6 +872,7 @@ class _LimitRecordingKit:
         self.min_scores.append(min_score)
         self.document_ids.append(document_id)
         self.include_superseded_calls.append(include_superseded)
+        self.as_of_calls.append(as_of)
         return "ok"
 
     async def search_text(
@@ -878,12 +883,14 @@ class _LimitRecordingKit:
         workspace_id: Any = None,
         document_id: Any = None,
         include_superseded: bool = False,
+        as_of: date | None = None,
         start_index: int = 1,
         citations: Any = None,
     ) -> str:
         del workspace_id, start_index, citations
         self.text_queries.append((query, limit, document_id))
         self.text_include_superseded.append(include_superseded)
+        self.text_as_of_calls.append(as_of)
         return "ok"
 
     async def list_workspaces(self) -> str:
@@ -896,8 +903,10 @@ class _LimitRecordingKit:
         self.outlines.append((document_id, workspace_id, limit))
         return "ok"
 
-    async def describe_document(self, *, document_id: Any, workspace_id: Any) -> str:
-        self.described.append((document_id, workspace_id))
+    async def describe_document(
+        self, *, document_id: Any, workspace_id: Any, as_of: date | None = None
+    ) -> str:
+        self.described.append((document_id, workspace_id, as_of))
         return "ok"
 
 
@@ -956,7 +965,7 @@ async def test_the_new_tools_dispatch_with_clamped_arguments() -> None:
     assert [entry[1] for entry in kit.text_queries] == [MAX_SEARCH_LIMIT, 3]
     assert kit.workspaces_called is True
     assert kit.outlines == [(document_id, workspace_id, 500)]
-    assert kit.described == [(document_id, workspace_id)]
+    assert kit.described == [(document_id, workspace_id, None)]
 
 
 def test_document_tools_accept_document_id_without_a_workspace() -> None:

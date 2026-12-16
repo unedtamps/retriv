@@ -21,13 +21,32 @@ def _section_label(source: ContextSource) -> str:
     return f" section={json.dumps(list(source.section_path), ensure_ascii=True)}"
 
 
+def _is_requested_point_in_time(source: ContextSource) -> bool:
+    return (source.temporal_status or "").startswith("ACTIVE @ ")
+
+
 def _version_label(source: ContextSource) -> str:
-    if not source.version_status:
+    if not source.version_status and source.temporal_status is None:
         return ""
-    version = f" version={source.version_status}"
-    if source.version_status == "superseded" and source.latest_document_id is not None:
-        latest_name = json.dumps(source.latest_filename or "unknown", ensure_ascii=True)
-        version += f" latest_document_id={source.latest_document_id} latest_filename={latest_name}"
+    version = ""
+    if source.version_status:
+        version = f" version={source.version_status}"
+        if (
+            source.version_status == "superseded"
+            and source.latest_document_id is not None
+            and not _is_requested_point_in_time(source)
+        ):
+            latest_name = json.dumps(source.latest_filename or "unknown", ensure_ascii=True)
+            version += (
+                f" latest_document_id={source.latest_document_id} latest_filename={latest_name}"
+            )
+    if source.temporal_status is not None:
+        temporal = json.dumps(source.temporal_status, ensure_ascii=True)
+        version += f" temporal_status={temporal}"
+        if source.valid_from is not None:
+            version += f" valid_from={source.valid_from.isoformat()}"
+        if source.valid_to is not None:
+            version += f" valid_to={source.valid_to.isoformat()}"
     return version
 
 
@@ -145,7 +164,9 @@ def version_hint(sources: list[ContextSource], indices: dict[UUID, int]) -> str:
     superseded = [
         source
         for source in sources
-        if source.version_status == "superseded" and source.latest_document_id is not None
+        if source.version_status == "superseded"
+        and source.latest_document_id is not None
+        and not _is_requested_point_in_time(source)
     ]
     if not superseded:
         return ""

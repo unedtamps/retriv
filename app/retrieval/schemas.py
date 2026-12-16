@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from datetime import date
 from uuid import UUID
 
 from pydantic import BaseModel
@@ -25,6 +26,9 @@ class ContextSource(BaseModel):
     version_count: int | None = None
     latest_document_id: UUID | None = None
     latest_filename: str | None = None
+    valid_from: date | None = None
+    valid_to: date | None = None
+    temporal_status: str | None = None
 
 
 @dataclass(frozen=True)

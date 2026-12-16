@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from uuid import UUID
 
 
@@ -65,6 +65,8 @@ class DocumentReport:
     version_relation: str | None = None
     version_is_latest: bool | None = None
     version_siblings: list[str] = field(default_factory=list)
+    as_of: date | None = None
+    version_temporal_status: str | None = None
 
 
 def format_document_report(report: DocumentReport) -> str:
@@ -80,6 +82,8 @@ def format_document_report(report: DocumentReport) -> str:
     lines.append(f"status: {report.status}")
     if report.pipeline:
         lines.append(f"pipeline: {report.pipeline}")
+    if report.as_of is not None:
+        lines.append(f"as_of: {report.as_of.isoformat()}")
 
     if report.title:
         lines.append(f"title: {report.title}")
@@ -111,6 +115,8 @@ def format_document_report(report: DocumentReport) -> str:
             if report.version_is_latest
             else ("superseded" if report.version_relation == "supersedes" else "historical")
         )
+        if report.as_of is not None and report.version_temporal_status:
+            state = report.version_temporal_status
         lines.append(
             f"version_group: {report.version_group_name} "
             f"(relation={report.version_relation}, status={state})"
