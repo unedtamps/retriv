@@ -23,6 +23,7 @@ from app.mcp.schemas import (
     DocumentLinkOutput,
     DocumentOutlineOutput,
     FindDocumentsOutput,
+    FindRelatedDocumentsOutput,
     ListImagesOutput,
     ListQueryableFilesOutput,
     ListWorkspacesOutput,
@@ -49,6 +50,7 @@ from tests.test_mcp import mcp as _shared_mcp_fixture  # noqa: F401
 TEXT_TOOLS: dict[str, type[BaseModel]] = {
     "list_workspaces": ListWorkspacesOutput,
     "find_documents": FindDocumentsOutput,
+    "find_related_documents": FindRelatedDocumentsOutput,
     "describe_document": DescribeDocumentOutput,
     "get_document_outline": DocumentOutlineOutput,
     "list_queryable_files": ListQueryableFilesOutput,

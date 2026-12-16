@@ -77,6 +77,7 @@ BASE_TOOLS = {
     "list_queryable_files",
     "get_document_link",
     "find_documents",
+    "find_related_documents",
     "list_workspaces",
     "list_images",
     "get_image",

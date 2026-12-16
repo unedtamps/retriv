@@ -15,6 +15,7 @@ from app.db.models import (
     ProcessingRun,
 )
 from app.documents.intelligence import enrich_document
+from app.documents.relations import sync_document_entities_and_relations
 from app.documents.versions import detect_version_suggestions_for_document
 from app.extraction.images import IMAGE_SUFFIXES
 from app.processing.base import LeaseLostError, WorkerStage
@@ -143,6 +144,12 @@ class EnrichStage(WorkerStage):
                     ).all()
                 )
                 for workspace_id in workspace_ids:
+                    await sync_document_entities_and_relations(
+                        session,
+                        workspace_id=workspace_id,
+                        document_id=document_id,
+                        commit=True,
+                    )
                     await detect_version_suggestions_for_document(
                         session,
                         workspace_id=workspace_id,

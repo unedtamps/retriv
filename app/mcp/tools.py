@@ -21,6 +21,7 @@ from app.mcp.schemas import (
     DocumentLinkOutput,
     DocumentOutlineOutput,
     FindDocumentsOutput,
+    FindRelatedDocumentsOutput,
     ListImagesOutput,
     ListQueryableFilesOutput,
     ListWorkspacesOutput,
@@ -52,6 +53,7 @@ def _register_document_tools(mcp: MCPServer, *, settings: Settings, box: McpRunt
     _register_describe_document(mcp, settings=settings, box=box)
     _register_list_queryable_files(mcp, settings=settings, box=box)
     _register_find_documents(mcp, settings=settings, box=box)
+    _register_find_related_documents(mcp, settings=settings, box=box)
 
 
 def _register_workspace_tools(mcp: MCPServer, *, settings: Settings, box: McpRuntimeBox) -> None:
@@ -372,6 +374,46 @@ def _register_find_documents(mcp: MCPServer, *, settings: Settings, box: McpRunt
         """
         result = await (await kit(box.runtime, ctx.headers)).find_documents_structured(
             pattern=pattern, workspace_id=workspace_id, limit=limit, as_of=as_of
+        )
+        return structured_result(result.text, result.structured)
+
+
+def _register_find_related_documents(
+    mcp: MCPServer, *, settings: Settings, box: McpRuntimeBox
+) -> None:
+    @mcp.tool(structured_output=True)
+    @guarded
+    async def find_related_documents(
+        ctx: Context,
+        document_id: UUID | None = None,
+        entity: Annotated[str, Field(min_length=1, max_length=160)] | None = None,
+        relation_types: list[str] | None = None,
+        max_hops: Annotated[int, Field(ge=1, le=2)] = 1,
+        as_of: Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$")] | None = None,
+        include_mentioned: bool = False,
+        workspace_id: UUID | None = None,
+        limit: Annotated[int, Field(ge=1, le=50)] = 25,
+    ) -> Annotated[CallToolResult, FindRelatedDocumentsOutput]:
+        """Traverse workspace-scoped entities and cross-document relations (1-2 hops).
+
+        Use this for multi-hop questions across linked documents (e.g. finding all
+        amendments, exhibits, renewals, or invoices tied to a contract or company).
+        Supply `document_id`, `entity` (canonical name, alias, or entity UUID), or both.
+
+        Returns exact `document_id`s and directed paths (`AMENDS`, `REFERENCES`,
+        `SUPERSEDES`, `EXHIBITS_OF`, `RENEWS`) so you can hydrate full text with
+        `read_document` or `search_context`, or abstain cleanly when `status` is
+        `no_qualifying_evidence`.
+        """
+        result = await (await kit(box.runtime, ctx.headers)).find_related_documents_structured(
+            document_id=document_id,
+            entity=entity,
+            relation_types=relation_types,
+            max_hops=max_hops,
+            as_of=as_of,
+            include_mentioned=include_mentioned,
+            workspace_id=workspace_id,
+            limit=limit,
         )
         return structured_result(result.text, result.structured)
 

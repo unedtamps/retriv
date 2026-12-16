@@ -18,6 +18,10 @@ from app.db.models import (
     DocumentWorkspace,
     ProcessingRun,
 )
+from app.documents.relations import (
+    cleanup_document_relations_on_unlink,
+    sync_document_entities_and_relations,
+)
 from app.documents.validation import StagedUpload, ValidationResult, validate_document
 from app.documents.versions import (
     cleanup_document_versions_on_unlink,
@@ -207,6 +211,16 @@ async def _detect_versions_best_effort(
     document_id: UUID,
 ) -> None:
     try:
+        await sync_document_entities_and_relations(
+            session, workspace_id=workspace_id, document_id=document_id, commit=True
+        )
+    except Exception:
+        await session.rollback()
+        logger.exception(
+            "Best-effort entity/relation sync failed after dedup attach",
+            extra={"workspace_id": str(workspace_id), "document_id": str(document_id)},
+        )
+    try:
         await detect_version_suggestions_for_document(
             session, workspace_id=workspace_id, document_id=document_id
         )
@@ -299,6 +313,9 @@ async def accept_document_delete(
         locked_link.deleted_at = datetime.now(UTC)
 
     await cleanup_document_versions_on_unlink(
+        session, workspace_id=workspace_id, document_id=document_id
+    )
+    await cleanup_document_relations_on_unlink(
         session, workspace_id=workspace_id, document_id=document_id
     )
 

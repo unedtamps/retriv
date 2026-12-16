@@ -21,14 +21,19 @@ __all__ = [
     "DocumentLinkOutput",
     "DocumentOutlineOutput",
     "FindDocumentsOutput",
+    "FindRelatedDocumentsOutput",
     "ListImagesOutput",
     "ListQueryableFilesOutput",
     "ListWorkspacesOutput",
+    "MatchedEntityItem",
     "OutlineHeadingItem",
     "QueryRowsOutput",
     "QueryableFileItem",
     "QueryableTableInfo",
     "ReadDocumentOutput",
+    "RelatedDocumentItem",
+    "RelationPathItem",
+    "RelationStepItem",
     "SearchChunksOutput",
     "VersionSiblingItem",
     "WorkspaceItem",
@@ -88,6 +93,69 @@ class FindDocumentsOutput(BaseModel):
     total: int = 0
     documents: list[DocumentItem] = Field(default_factory=list)
     as_of: str | None = None
+
+
+class MatchedEntityItem(BaseModel):
+    """Canonical workspace entity matched by an entity query."""
+
+    entity_id: str
+    workspace_id: str
+    canonical_name: str
+    entity_type: str
+    aliases: list[str] = Field(default_factory=list)
+
+
+class RelatedDocumentItem(BaseModel):
+    """One seed or traversed document returned by find_related_documents."""
+
+    document_id: str
+    workspace_id: str
+    filename: str
+    title: str | None = None
+    doc_category: str | None = None
+    document_number: str | None = None
+    effective_date: str | None = None
+    hop: int = 0
+    roles: list[str] = Field(default_factory=list)
+
+
+class RelationStepItem(BaseModel):
+    """One directed cross-document edge along a traversal path."""
+
+    edge_id: str
+    source_document_id: str
+    source_label: str
+    target_document_id: str
+    target_label: str
+    relation_type: str
+    direction: Literal["outbound", "inbound"]
+    confidence: float
+    evidence_note: str | None = None
+
+
+class RelationPathItem(BaseModel):
+    """One bounded directed path between a seed document and a related document."""
+
+    workspace_id: str
+    hops: int
+    start_document_id: str
+    end_document_id: str
+    steps: list[RelationStepItem] = Field(default_factory=list)
+
+
+class FindRelatedDocumentsOutput(BaseModel):
+    """Multi-hop entity and cross-document relation traversal result."""
+
+    status: Literal["found", "no_qualifying_evidence"]
+    max_hops: int = 1
+    relation_types: list[str] = Field(default_factory=list)
+    as_of: str | None = None
+    seed_document_id: str | None = None
+    entity_query: str | None = None
+    matched_entities: list[MatchedEntityItem] = Field(default_factory=list)
+    seed_documents: list[RelatedDocumentItem] = Field(default_factory=list)
+    related_documents: list[RelatedDocumentItem] = Field(default_factory=list)
+    paths: list[RelationPathItem] = Field(default_factory=list)
 
 
 class VersionSiblingItem(BaseModel):
