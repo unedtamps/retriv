@@ -1,7 +1,31 @@
+from datetime import date
+
 from app.db.models import VERSION_RELATION_PERIODIC_SERIES
 from app.documents.search import DocumentSummary, find_documents
+from app.documents.version_types import DocumentVersionSignal
 
 __all__ = ["DocumentSummary", "find_documents", "format_documents"]
+
+
+def _validity_window(signal: DocumentVersionSignal) -> str:
+    """The ``valid_from``/``valid_to`` span of a version member, when known."""
+    if signal.valid_from is not None and signal.valid_to is not None:
+        return f", {signal.valid_from.isoformat()} to {signal.valid_to.isoformat()}"
+    if signal.valid_from is not None:
+        return f", from {signal.valid_from.isoformat()}"
+    if signal.valid_to is not None:
+        return f", until {signal.valid_to.isoformat()}"
+    return ""
+
+
+def _temporal_version_label(signal: DocumentVersionSignal) -> str | None:
+    """A point-in-time version line, e.g. ``ACTIVE @ 2026-07-05 (v2 of 3)``."""
+    if signal.temporal_status is None:
+        return None
+    return (
+        f"{signal.temporal_status} "
+        f"(v{signal.version_rank} of {signal.version_count}{_validity_window(signal)})"
+    )
 
 
 def format_documents(
@@ -10,16 +34,19 @@ def format_documents(
     total: int,
     pattern: str | None,
     queryable: bool = True,
+    as_of: date | None = None,
 ) -> str:
+    as_of_note = f" as of {as_of.isoformat()}" if as_of is not None else ""
     if not summaries:
         if pattern:
             return (
                 f"No document matching {pattern!r} (by filename or metadata) "
-                "is in scope for this API key.\n\n"
+                f"is in scope for this API key{as_of_note}.\n\n"
             )
-        return "No documents are in scope for this API key.\n\n"
+        return f"No documents are in scope for this API key{as_of_note}.\n\n"
 
-    header = f"Documents matching {pattern!r}:" if pattern else "Documents:"
+    suffix = f" (as of {as_of.isoformat()})" if as_of is not None else ""
+    header = f"Documents matching {pattern!r}{suffix}:" if pattern else f"Documents{suffix}:"
     lines = [header]
     for summary in summaries:
         details = [
@@ -43,15 +70,18 @@ def format_documents(
             details.append(f'period="{summary.period_label}"')
         if summary.version_signal is not None:
             sig = summary.version_signal
-            if sig.is_superseded:
+            temporal = _temporal_version_label(sig) if as_of is not None else None
+            if temporal is not None:
+                details.append(f'version="{temporal}"')
+            elif sig.is_superseded:
                 details.append(
                     f'version="superseded (latest: {sig.latest_filename} '
                     f'[{sig.latest_document_id}])"'
                 )
             elif sig.relation_kind == VERSION_RELATION_PERIODIC_SERIES:
-                suffix = ", latest" if sig.is_latest else ""
+                suffix_rank = ", latest" if sig.is_latest else ""
                 details.append(
-                    f'version="series ({sig.version_rank} of {sig.version_count}{suffix})"'
+                    f'version="series ({sig.version_rank} of {sig.version_count}{suffix_rank})"'
                 )
             elif sig.is_latest:
                 details.append(f'version="latest (v{sig.version_rank} of {sig.version_count})"')

@@ -6,6 +6,7 @@ output behavior are part of the public MCP contract and must not change.
 """
 
 import base64
+from datetime import date
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -94,6 +95,14 @@ def _register_search_context(mcp: MCPServer, *, settings: Settings, box: McpRunt
                 "confirmed version. Defaults to false unless document_id is set."
             ),
         ] = False,
+        as_of: Annotated[
+            date | None,
+            Field(
+                description="Point-in-time ISO date (YYYY-MM-DD) for bitemporal version "
+                "filtering. Excludes versions retired on or before this date and versions "
+                "taking effect after this date."
+            ),
+        ] = None,
     ) -> Annotated[CallToolResult, SearchChunksOutput]:
         """Search the documents for passages relevant to a query.
 
@@ -110,7 +119,8 @@ def _register_search_context(mcp: MCPServer, *, settings: Settings, box: McpRunt
         document; omit it to search every document in scope. `min_score`
         raises or lowers the relevance floor for this search only.
         Superseded versions are excluded by default unless `include_superseded`
-        is true or `document_id` is explicitly provided.
+        is true or `document_id` is explicitly provided. Pass `as_of` with an
+        ISO date (YYYY-MM-DD) to search what was current on that day.
         """
         return outcome_result(
             await (await kit(box.runtime, ctx.headers)).search_context(
@@ -120,6 +130,7 @@ def _register_search_context(mcp: MCPServer, *, settings: Settings, box: McpRunt
                 document_id=document_id,
                 min_score=min_score,
                 include_superseded=include_superseded,
+                as_of=as_of,
             )
         )
 
@@ -140,6 +151,14 @@ def _register_search_text(mcp: MCPServer, *, settings: Settings, box: McpRuntime
                 "confirmed version. Defaults to false unless document_id is set."
             ),
         ] = False,
+        as_of: Annotated[
+            date | None,
+            Field(
+                description="Point-in-time ISO date (YYYY-MM-DD) for bitemporal version "
+                "filtering. Excludes versions retired on or before this date and versions "
+                "taking effect after this date."
+            ),
+        ] = None,
     ) -> Annotated[CallToolResult, SearchChunksOutput]:
         """Find chunks containing the query's terms, exact phrase first.
 
@@ -154,7 +173,9 @@ def _register_search_text(mcp: MCPServer, *, settings: Settings, box: McpRuntime
         ranking, so `net revenue` can also find a passage where those words are
         separated. Pass `document_id` to stay inside one file; omit it to search
         every document in scope. Superseded versions are excluded by default
-        unless `include_superseded` is true or `document_id` is provided.
+        unless `include_superseded` is true or `document_id` is provided. Pass
+        `as_of` with an ISO date (YYYY-MM-DD) to search what was current on
+        that day.
         """
         return outcome_result(
             await (await kit(box.runtime, ctx.headers)).search_text(
@@ -163,6 +184,7 @@ def _register_search_text(mcp: MCPServer, *, settings: Settings, box: McpRuntime
                 workspace_id=workspace_id,
                 document_id=document_id,
                 include_superseded=include_superseded,
+                as_of=as_of,
             )
         )
 
@@ -244,6 +266,14 @@ def _register_describe_document(mcp: MCPServer, *, settings: Settings, box: McpR
         ctx: Context,
         document_id: UUID,
         workspace_id: UUID | None = None,
+        as_of: Annotated[
+            date | None,
+            Field(
+                description="Point-in-time ISO date (YYYY-MM-DD) for bitemporal version "
+                "filtering. Excludes versions retired on or before this date and versions "
+                "taking effect after this date."
+            ),
+        ] = None,
     ) -> Annotated[CallToolResult, DescribeDocumentOutput]:
         """Report extracted intelligence, confirmed versions, and extraction health.
 
@@ -258,10 +288,13 @@ def _register_describe_document(mcp: MCPServer, *, settings: Settings, box: McpR
         and "the document was never readable" is exactly this report.
 
         `last_error` carries the pipeline's own message when a run failed.
+        Pass `as_of` with an ISO date (YYYY-MM-DD) to report which version
+        sibling was current on that day.
         """
         result = await (await kit(box.runtime, ctx.headers)).describe_document_structured(
             document_id=document_id,
             workspace_id=workspace_id,
+            as_of=as_of,
         )
         return structured_result(result.text, result.structured)
 
@@ -308,6 +341,14 @@ def _register_find_documents(mcp: MCPServer, *, settings: Settings, box: McpRunt
         ] = None,
         workspace_id: UUID | None = None,
         limit: Annotated[int, Field(ge=1, le=100)] = 20,
+        as_of: Annotated[
+            date | None,
+            Field(
+                description="Point-in-time ISO date (YYYY-MM-DD) for bitemporal version "
+                "filtering. Excludes versions retired on or before this date and versions "
+                "taking effect after this date."
+            ),
+        ] = None,
     ) -> Annotated[CallToolResult, FindDocumentsOutput]:
         """Find documents by filename or extracted metadata, and report what each is.
 
@@ -326,10 +367,11 @@ def _register_find_documents(mcp: MCPServer, *, settings: Settings, box: McpRunt
         Filenames are not unique, and one canonical document can appear in
         several linked workspaces with a different name in each. Compare
         workspace_id, size, version, and status to pick, and never assume the
-        first line is the one wanted.
+        first line is the one wanted. Pass `as_of` with an ISO date
+        (YYYY-MM-DD) to list only the versions current on that day.
         """
         result = await (await kit(box.runtime, ctx.headers)).find_documents_structured(
-            pattern=pattern, workspace_id=workspace_id, limit=limit
+            pattern=pattern, workspace_id=workspace_id, limit=limit, as_of=as_of
         )
         return structured_result(result.text, result.structured)
 

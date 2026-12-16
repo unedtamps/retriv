@@ -4,6 +4,7 @@ import math
 import re
 from collections import OrderedDict
 from collections.abc import Sequence
+from datetime import date
 from time import monotonic
 from typing import Any
 from uuid import UUID
@@ -12,6 +13,7 @@ import httpx
 from sqlalchemy import (
     JSON,
     Boolean,
+    Date,
     Float,
     RowMapping,
     String,
@@ -36,11 +38,13 @@ from app.db.models import (
     ChunkEmbedding,
     Document,
     DocumentChunk,
+    DocumentProfile,
     DocumentVersionGroup,
     DocumentVersionMember,
     DocumentWorkspace,
     RetrievalSetting,
 )
+from app.documents.version_temporal import parse_as_of_date
 from app.documents.versions import load_workspace_version_signals
 from app.embeddings.base import EmbeddingProviderError
 from app.embeddings.openai_compatible import truncate_normalize
@@ -57,8 +61,80 @@ BM25_QUERY_RE = re.compile(r"[a-z0-9]+(?:[._/-][a-z0-9]+)*")
 QUERY_CACHE_MAX_ENTRIES = 256
 QUERY_CACHE_TTL_SECONDS = 900.0
 
-SEARCH_VECTORS = (
-    text("""
+# Shared workspace-link visibility predicate. It is spliced into every place a
+# query decides whether a chunk's document is visible through a workspace link.
+#
+# With no ``as_of`` it is exactly the historical rule: hide superseded members
+# unless ``include_superseded`` was requested. With ``as_of`` it ignores both
+# ``include_superseded`` and ``is_latest`` and instead keeps a document when its
+# half-open validity interval ``[valid_from, valid_to)`` covers the requested
+# day -- or, for documents outside a ``supersedes`` group, when the profile's
+# ISO ``effective_date`` is not in the future. ``document_profiles`` is always
+# named (never conditionally) because SQLite resolves every table at prepare
+# time, even inside a branch that cannot run.
+_LINK_VISIBILITY_SQL = """
+    (
+        (
+            CAST(:as_of AS date) IS NULL
+            AND (
+                :include_superseded
+                OR NOT EXISTS (
+                    SELECT 1
+                    FROM document_version_members AS dvm
+                    JOIN document_version_groups AS dvg ON dvg.id = dvm.group_id
+                    WHERE dvm.workspace_id = link.workspace_id
+                      AND dvm.document_id = link.document_id
+                      AND dvg.relation_kind = 'supersedes'
+                      AND dvm.is_latest = FALSE
+                )
+            )
+        )
+        OR (
+            CAST(:as_of AS date) IS NOT NULL
+            AND NOT EXISTS (
+                SELECT 1
+                FROM document_version_members AS dvm
+                JOIN document_version_groups AS dvg ON dvg.id = dvm.group_id
+                WHERE dvm.workspace_id = link.workspace_id
+                  AND dvm.document_id = link.document_id
+                  AND dvg.relation_kind = 'supersedes'
+                  AND (
+                      dvm.valid_from IS NULL
+                      OR dvm.valid_from > :as_of
+                      OR (
+                          dvm.valid_to IS NOT NULL
+                          AND dvm.valid_to <= :as_of
+                      )
+                  )
+            )
+            AND (
+                EXISTS (
+                    SELECT 1
+                    FROM document_version_members AS gdvm
+                    JOIN document_version_groups AS gdvg ON gdvg.id = gdvm.group_id
+                    WHERE gdvm.workspace_id = link.workspace_id
+                      AND gdvm.document_id = link.document_id
+                      AND gdvg.relation_kind = 'supersedes'
+                )
+                OR NOT EXISTS (
+                    SELECT 1
+                    FROM document_profiles AS dp
+                    WHERE dp.document_id = link.document_id
+                      AND dp.effective_date IS NOT NULL
+                      AND length(dp.effective_date) >= 10
+                      AND substr(dp.effective_date, 5, 1) = '-'
+                      AND substr(dp.effective_date, 8, 1) = '-'
+                      AND substr(dp.effective_date, 1, 4) BETWEEN '0001' AND '9999'
+                      AND substr(dp.effective_date, 6, 2) BETWEEN '01' AND '12'
+                      AND substr(dp.effective_date, 9, 2) BETWEEN '01' AND '31'
+                      AND substr(dp.effective_date, 1, 10) > CAST(:as_of_iso AS text)
+                )
+            )
+        )
+    )
+"""
+
+_SEARCH_VECTORS_SQL = """
     WITH nearest AS MATERIALIZED (
         SELECT
             embedding.chunk_id,
@@ -77,18 +153,7 @@ SEARCH_VECTORS = (
               WHERE link.document_id = embedding.document_id
                 AND link.workspace_id IN :workspace_ids
                 AND link.deleted_at IS NULL
-                AND (
-                    :include_superseded
-                    OR NOT EXISTS (
-                        SELECT 1
-                        FROM document_version_members AS dvm
-                        JOIN document_version_groups AS dvg ON dvg.id = dvm.group_id
-                        WHERE dvm.workspace_id = link.workspace_id
-                          AND dvm.document_id = link.document_id
-                          AND dvg.relation_kind = 'supersedes'
-                          AND dvm.is_latest = FALSE
-                    )
-                )
+                AND {_LINK_VISIBILITY_SQL}
           )
         ORDER BY embedding.embedding <=> CAST(:query_vector AS vector)
         LIMIT :candidate_limit
@@ -102,18 +167,7 @@ SEARCH_VECTORS = (
             WHERE link.document_id = chunk.document_id
               AND link.workspace_id IN :workspace_ids
               AND link.deleted_at IS NULL
-              AND (
-                  :include_superseded
-                  OR NOT EXISTS (
-                      SELECT 1
-                      FROM document_version_members AS dvm
-                      JOIN document_version_groups AS dvg ON dvg.id = dvm.group_id
-                      WHERE dvm.workspace_id = link.workspace_id
-                        AND dvm.document_id = link.document_id
-                        AND dvg.relation_kind = 'supersedes'
-                        AND dvm.is_latest = FALSE
-                  )
-              )
+              AND {_LINK_VISIBILITY_SQL}
             ORDER BY link.workspace_id
             LIMIT 1
         ) AS workspace_id,
@@ -134,18 +188,7 @@ SEARCH_VECTORS = (
             WHERE link.document_id = chunk.document_id
               AND link.workspace_id IN :workspace_ids
               AND link.deleted_at IS NULL
-              AND (
-                  :include_superseded
-                  OR NOT EXISTS (
-                      SELECT 1
-                      FROM document_version_members AS dvm
-                      JOIN document_version_groups AS dvg ON dvg.id = dvm.group_id
-                      WHERE dvm.workspace_id = link.workspace_id
-                        AND dvm.document_id = link.document_id
-                        AND dvg.relation_kind = 'supersedes'
-                        AND dvm.is_latest = FALSE
-                  )
-              )
+              AND {_LINK_VISIBILITY_SQL}
             ORDER BY link.workspace_id
             LIMIT 1
         ) AS filename
@@ -164,26 +207,20 @@ SEARCH_VECTORS = (
           WHERE link.document_id = chunk.document_id
             AND link.workspace_id IN :workspace_ids
             AND link.deleted_at IS NULL
-            AND (
-                :include_superseded
-                OR NOT EXISTS (
-                    SELECT 1
-                    FROM document_version_members AS dvm
-                    JOIN document_version_groups AS dvg ON dvg.id = dvm.group_id
-                    WHERE dvm.workspace_id = link.workspace_id
-                      AND dvm.document_id = link.document_id
-                      AND dvg.relation_kind = 'supersedes'
-                      AND dvm.is_latest = FALSE
-                )
-            )
+            AND {_LINK_VISIBILITY_SQL}
       )
     ORDER BY nearest.score DESC
     LIMIT :limit
-    """)
+    """.replace("{_LINK_VISIBILITY_SQL}", _LINK_VISIBILITY_SQL)
+
+SEARCH_VECTORS = (
+    text(_SEARCH_VECTORS_SQL)
     .bindparams(
         bindparam("workspace_ids", type_=Uuid(as_uuid=True), expanding=True),
         bindparam("document_id", type_=Uuid(as_uuid=True)),
         bindparam("include_superseded", type_=Boolean()),
+        bindparam("as_of", type_=Date()),
+        bindparam("as_of_iso", type_=String()),
     )
     .columns(
         score=Float(),
@@ -211,9 +248,69 @@ def _not_superseded_link_clause() -> Any:
     )
 
 
+def _iso_effective_date_after_clause(as_of: date) -> Any:
+    """Exclude documents whose ISO ``effective_date`` is after ``as_of``.
+
+    ``effective_date`` is free-form text, so only values shaped exactly like an
+    ISO day are compared. Non-ISO text ("Q1 2026") and blanks never exclude.
+    """
+    effective = DocumentProfile.effective_date
+    as_of_iso = as_of.isoformat()
+    looks_like_iso_day = and_(
+        effective.is_not(None),
+        func.length(effective) >= 10,
+        func.substr(effective, 5, 1) == "-",
+        func.substr(effective, 8, 1) == "-",
+        func.substr(effective, 1, 4).between("0001", "9999"),
+        func.substr(effective, 6, 2).between("01", "12"),
+        func.substr(effective, 9, 2).between("01", "31"),
+        func.substr(effective, 1, 10) > as_of_iso,
+    )
+    return ~exists().where(
+        DocumentProfile.document_id == DocumentWorkspace.document_id,
+        looks_like_iso_day,
+    )
+
+
+def _as_of_link_clause(as_of: date) -> Any:
+    """Keep only the version that was current on ``as_of``.
+
+    Bitemporal ``as_of`` takes precedence over ``is_latest`` and
+    ``include_superseded``: a superseded member is kept only while
+    ``[valid_from, valid_to)`` covers the day, and a document outside a
+    ``supersedes`` group is kept unless its ISO ``effective_date`` is later.
+    """
+    in_supersedes_group = exists().where(
+        DocumentVersionMember.workspace_id == DocumentWorkspace.workspace_id,
+        DocumentVersionMember.document_id == DocumentWorkspace.document_id,
+        DocumentVersionGroup.id == DocumentVersionMember.group_id,
+        DocumentVersionGroup.relation_kind == VERSION_RELATION_SUPERSEDES,
+    )
+    invalid_interval = exists().where(
+        DocumentVersionMember.workspace_id == DocumentWorkspace.workspace_id,
+        DocumentVersionMember.document_id == DocumentWorkspace.document_id,
+        DocumentVersionGroup.id == DocumentVersionMember.group_id,
+        DocumentVersionGroup.relation_kind == VERSION_RELATION_SUPERSEDES,
+        or_(
+            DocumentVersionMember.valid_from.is_(None),
+            DocumentVersionMember.valid_from > as_of,
+            and_(
+                DocumentVersionMember.valid_to.is_not(None),
+                DocumentVersionMember.valid_to <= as_of,
+            ),
+        ),
+    )
+    return and_(
+        ~invalid_interval,
+        or_(in_supersedes_group, _iso_effective_date_after_clause(as_of)),
+    )
+
+
 async def attach_version_signals(
     session: Any,
     sources: list[ContextSource],
+    *,
+    as_of: date | None = None,
 ) -> list[ContextSource]:
     if not sources:
         return sources
@@ -221,6 +318,7 @@ async def attach_version_signals(
         session,
         workspace_ids=[source.workspace_id for source in sources],
         document_ids=[source.document_id for source in sources],
+        as_of=as_of,
     )
     if not signals:
         return sources
@@ -245,6 +343,9 @@ async def attach_version_signals(
                     "version_count": signal.version_count,
                     "latest_document_id": signal.latest_document_id,
                     "latest_filename": signal.latest_filename,
+                    "valid_from": signal.valid_from,
+                    "valid_to": signal.valid_to,
+                    "temporal_status": signal.temporal_status,
                 }
             )
         )
@@ -352,12 +453,14 @@ class ContextRetriever:
         min_score: float | None = None,
         document_id: UUID | None = None,
         include_superseded: bool = False,
+        as_of: date | None = None,
     ) -> list[ContextSource]:
         if not workspace_ids:
             raise RetrievalUnavailable("A verified non-empty workspace scope is required")
         if len(workspace_ids) != len(set(workspace_ids)):
             raise RetrievalUnavailable("The workspace scope contains duplicate IDs")
 
+        as_of = parse_as_of_date(as_of)
         effective_include_superseded = include_superseded or document_id is not None
         width = self._settings.section_expand_chunks
         cap = limit if budget is None else min(limit + width, budget)
@@ -374,6 +477,7 @@ class ContextRetriever:
                 min_score=floor,
                 document_id=document_id,
                 include_superseded=effective_include_superseded,
+                as_of=as_of,
             )
             completed = await self._complete_sections(
                 sources,
@@ -381,6 +485,7 @@ class ContextRetriever:
                 min_score=floor,
                 document_id=document_id,
                 include_superseded=effective_include_superseded,
+                as_of=as_of,
             )
             if rerank is None:
                 room = max(0, cap - len(sources))
@@ -388,7 +493,7 @@ class ContextRetriever:
             else:
                 candidates = sources + completed[: max(0, pool - len(sources))]
                 selected = await self._rerank(query, candidates, limit=cap, config=rerank)
-            return await self._attach_signals(selected)
+            return await self._attach_signals(selected, as_of=as_of)
         except (
             EmbeddingProviderError,
             httpx.HTTPError,
@@ -400,12 +505,14 @@ class ContextRetriever:
         ) as exc:
             raise RetrievalUnavailable("Scoped context retrieval failed validation") from exc
 
-    async def _attach_signals(self, sources: list[ContextSource]) -> list[ContextSource]:
+    async def _attach_signals(
+        self, sources: list[ContextSource], *, as_of: date | None = None
+    ) -> list[ContextSource]:
         if not sources:
             return sources
         try:
             async with self._sessions() as session:
-                return await attach_version_signals(session, sources)
+                return await attach_version_signals(session, sources, as_of=as_of)
         except SQLAlchemyError:
             logger.debug("version signals could not be read; serving sources without version tags")
             return sources
@@ -427,13 +534,21 @@ class ContextRetriever:
         self._bm25_available = found is not None
         return self._bm25_available
 
-    def _text_select(self, workspace_ids: list[UUID], *, include_superseded: bool = False) -> Any:
+    def _text_select(
+        self,
+        workspace_ids: list[UUID],
+        *,
+        include_superseded: bool = False,
+        as_of: date | None = None,
+    ) -> Any:
         link_conditions: list[Any] = [
             DocumentWorkspace.document_id == DocumentChunk.document_id,
             DocumentWorkspace.workspace_id.in_(workspace_ids),
             DocumentWorkspace.deleted_at.is_(None),
         ]
-        if not include_superseded:
+        if as_of is not None:
+            link_conditions.append(_as_of_link_clause(as_of))
+        elif not include_superseded:
             link_conditions.append(_not_superseded_link_clause())
 
         link_workspace = (
@@ -482,12 +597,13 @@ class ContextRetriever:
         limit: int,
         *,
         include_superseded: bool = False,
+        as_of: date | None = None,
     ) -> list[ContextSource]:
         bm25_query = " ".join(BM25_QUERY_RE.findall(query.lower()))
         if not bm25_query:
             return []
         statement = (
-            self._text_select(workspace_ids, include_superseded=include_superseded)
+            self._text_select(workspace_ids, include_superseded=include_superseded, as_of=as_of)
             .where(DocumentChunk.text.op("|||")(bm25_query))
             .order_by(
                 func.pdb.score(DocumentChunk.id).desc(),
@@ -514,6 +630,7 @@ class ContextRetriever:
         *,
         document_id: UUID | None = None,
         include_superseded: bool = False,
+        as_of: date | None = None,
     ) -> list[ContextSource]:
         if not workspace_ids:
             raise RetrievalUnavailable("A verified non-empty workspace scope is required")
@@ -522,12 +639,17 @@ class ContextRetriever:
         if not query.strip():
             raise RetrievalUnavailable("A non-empty text query is required")
 
+        as_of = parse_as_of_date(as_of)
         effective_include_superseded = include_superseded or document_id is not None
         rerank = await self._rerank_config()
         pool = max(limit, min(rerank.candidates, 20)) if rerank is not None else limit
         pattern = f"%{escape_like(query)}%"
         statement = (
-            self._text_select(workspace_ids, include_superseded=effective_include_superseded)
+            self._text_select(
+                workspace_ids,
+                include_superseded=effective_include_superseded,
+                as_of=as_of,
+            )
             .where(DocumentChunk.text.ilike(pattern, escape="\\"))
             .order_by(
                 case((DocumentChunk.text.like(pattern, escape="\\"), 0), else_=1),
@@ -552,10 +674,11 @@ class ContextRetriever:
                 document_id,
                 pool,
                 include_superseded=effective_include_superseded,
+                as_of=as_of,
             )
         if rerank is not None:
             sources = await self._rerank(query, sources, limit=limit, config=rerank)
-        return await self._attach_signals(sources)
+        return await self._attach_signals(sources, as_of=as_of)
 
     async def _embed_query(self, query: str) -> list[float]:
         key = (
@@ -614,6 +737,7 @@ class ContextRetriever:
         min_score: float,
         document_id: UUID | None,
         include_superseded: bool = False,
+        as_of: date | None = None,
     ) -> list[ContextSource]:
         rows = await self._fetch_vector_rows(
             vector,
@@ -621,6 +745,7 @@ class ContextRetriever:
             limit,
             document_id=document_id,
             include_superseded=include_superseded,
+            as_of=as_of,
         )
         return self._validated_sources(rows, min_score=min_score)
 
@@ -632,7 +757,9 @@ class ContextRetriever:
         *,
         document_id: UUID | None,
         include_superseded: bool = False,
+        as_of: date | None = None,
     ) -> list[RowMapping]:
+        as_of = parse_as_of_date(as_of)
         candidate_limit = min(
             max(limit * self._settings.retrieval_candidate_multiplier, 32),
             1_000,
@@ -666,6 +793,8 @@ class ContextRetriever:
                     "embedding_dimensions": self._settings.embedding_dimensions,
                     "document_id": document_id,
                     "include_superseded": include_superseded,
+                    "as_of": as_of,
+                    "as_of_iso": as_of.isoformat() if as_of is not None else None,
                     "candidate_limit": candidate_limit,
                     "limit": limit,
                 },
@@ -737,6 +866,7 @@ class ContextRetriever:
         min_score: float,
         document_id: UUID | None,
         include_superseded: bool = False,
+        as_of: date | None = None,
     ) -> list[ContextSource]:
         anchors = section_anchors(sources)
         width = self._settings.section_expand_chunks
@@ -749,7 +879,9 @@ class ContextRetriever:
             DocumentWorkspace.workspace_id.in_(workspace_ids),
             DocumentWorkspace.deleted_at.is_(None),
         ]
-        if not include_superseded:
+        if as_of is not None:
+            link_conditions.append(_as_of_link_clause(as_of))
+        elif not include_superseded:
             link_conditions.append(_not_superseded_link_clause())
 
         link_workspace = (

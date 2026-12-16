@@ -3,7 +3,7 @@ import hashlib
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import urlsplit, urlunsplit
@@ -33,6 +33,7 @@ from app.db.models import (
     Document,
     DocumentChunk,
     DocumentImage,
+    DocumentProfile,
     DocumentRow,
     DocumentWorkspace,
     ProcessingRun,
@@ -41,6 +42,7 @@ from app.db.models import (
     WorkspaceMembership,
 )
 from app.db.session import get_session
+from app.documents.versions import link_document_versions
 from app.infrastructure.storage import ArtifactStorage, get_object_storage
 from app.main import create_app
 from app.processing.worker import ProcessingWorker
@@ -1325,3 +1327,170 @@ async def test_text_search_matches_literals_under_postgres(pg: Postgres) -> None
         assert await retriever.search_text("INV-2024-001", [uuid4()], 10) == []
     finally:
         await retriever.aclose()
+
+
+async def test_bitemporal_as_of_vector_and_text_search_under_postgres(
+    vector_corpus: VectorCorpus,
+) -> None:
+    factory, settings, workspace, _, seed_doc, seed_run_id, retriever = vector_corpus
+    ws_id = workspace.id
+
+    async def _seed_version(
+        session: AsyncSession,
+        *,
+        filename: str,
+        sha_char: str,
+        body: str,
+        effective_date: str | None,
+    ) -> tuple[Document, ProcessingRun]:
+        doc = await add_document(
+            session,
+            ws_id,
+            filename=filename,
+            media_type="application/pdf",
+            size_bytes=512,
+            sha256=sha_char * 64,
+            bucket="raw-documents",
+            object_key=f"workspaces/{ws_id}/objects/{uuid4()}",
+        )
+        run = await add_run(
+            session,
+            doc,
+            status=RUN_READY,
+            pipeline_version=settings.pipeline_version,
+            chunk_count=1,
+            embedded_chunk_count=1,
+            embedding_profile=settings.embedding_profile,
+            embedding_model=settings.embedding_model,
+            embedding_dimensions=settings.embedding_dimensions,
+        )
+        await add_indexed_chunk(
+            session,
+            settings=settings,
+            workspace_id=ws_id,
+            document_id=doc.id,
+            run_id=run.id,
+            text=body,
+            section="Policy",
+        )
+        if effective_date is not None:
+            session.add(
+                DocumentProfile(
+                    document_id=doc.id,
+                    processing_run_id=run.id,
+                    title=filename,
+                    effective_date=effective_date,
+                )
+            )
+        return doc, run
+
+    async with factory() as session, session.begin():
+        v1, run1 = await _seed_version(
+            session,
+            filename="policy-v1.pdf",
+            sha_char="1",
+            body="BitemporalPolicy clause version 1.",
+            effective_date="2026-06-28",
+        )
+        v2, run2 = await _seed_version(
+            session,
+            filename="policy-v2.pdf",
+            sha_char="2",
+            body="BitemporalPolicy clause version 2.",
+            effective_date="2026-07-02",
+        )
+        v3, run3 = await _seed_version(
+            session,
+            filename="policy-v3.pdf",
+            sha_char="3",
+            body="BitemporalPolicy clause version 3.",
+            effective_date="2026-07-07",
+        )
+        future_ungrouped, run_future = await _seed_version(
+            session,
+            filename="future-memo.pdf",
+            sha_char="4",
+            body="BitemporalPolicy future ungrouped memo.",
+            effective_date="2026-07-10",
+        )
+        await session.flush()
+        await link_document_versions(
+            session,
+            workspace_id=ws_id,
+            newer_document_id=v2.id,
+            older_document_id=v1.id,
+            relation_kind="supersedes",
+            commit=False,
+        )
+        await link_document_versions(
+            session,
+            workspace_id=ws_id,
+            newer_document_id=v3.id,
+            older_document_id=v2.id,
+            relation_kind="supersedes",
+            commit=False,
+        )
+
+    for target_run in (run1, run2, run3, run_future):
+        await copy_embedding(factory, source_run=seed_run_id, target_run=target_run.id)
+
+    # Point-in-time vector search at 2026-07-05: V2 active, V1 retired, V3 & future_ungrouped future
+    at_july_5 = await retriever.retrieve(
+        "BitemporalPolicy",
+        [ws_id],
+        10,
+        as_of=date(2026, 7, 5),
+    )
+    july_5_ids = {s.document_id for s in at_july_5 if s.document_id != seed_doc.id}
+    assert july_5_ids == {v2.id}
+    v2_hit = next(s for s in at_july_5 if s.document_id == v2.id)
+    assert v2_hit.temporal_status == "ACTIVE @ 2026-07-05"
+    assert v2_hit.valid_from == date(2026, 7, 2)
+    assert v2_hit.valid_to == date(2026, 7, 7)
+
+    # Exact transition boundary 2026-07-02 excludes V1 (valid_to == 2026-07-02) and includes V2
+    at_boundary = await retriever.retrieve(
+        "BitemporalPolicy",
+        [ws_id],
+        10,
+        as_of=date(2026, 7, 2),
+    )
+    assert {s.document_id for s in at_boundary if s.document_id != seed_doc.id} == {v2.id}
+
+    # Before V1 existed: 0 policy versions match
+    before_v1 = await retriever.retrieve(
+        "BitemporalPolicy",
+        [ws_id],
+        10,
+        as_of=date(2026, 6, 1),
+    )
+    assert {s.document_id for s in before_v1 if s.document_id != seed_doc.id} == set()
+
+    # On 2026-07-10: V3 is active and future_ungrouped is now visible; V1 & V2 stay retired
+    at_july_10 = await retriever.retrieve(
+        "BitemporalPolicy",
+        [ws_id],
+        10,
+        as_of=date(2026, 7, 10),
+    )
+    assert {s.document_id for s in at_july_10 if s.document_id != seed_doc.id} == {
+        v3.id,
+        future_ungrouped.id,
+    }
+
+    # Default search (no as_of) keeps legacy behavior: latest V3 + ungrouped doc
+    default_hits = await retriever.retrieve("BitemporalPolicy", [ws_id], 10)
+    assert {s.document_id for s in default_hits if s.document_id != seed_doc.id} == {
+        v3.id,
+        future_ungrouped.id,
+    }
+
+    # Text search with as_of under Postgres matches ONLY V2
+    text_hits = await retriever.search_text(
+        "BitemporalPolicy",
+        [ws_id],
+        10,
+        as_of=date(2026, 7, 5),
+    )
+    assert [s.document_id for s in text_hits] == [v2.id]
+    assert text_hits[0].temporal_status == "ACTIVE @ 2026-07-05"

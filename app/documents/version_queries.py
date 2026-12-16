@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from collections.abc import Sequence
+from datetime import date
 from uuid import UUID
 
 from sqlalchemy import or_, select
@@ -18,6 +19,7 @@ from app.db.models import (
     DocumentVersionSuggestion,
     DocumentWorkspace,
 )
+from app.documents.version_temporal import temporal_status_at
 from app.documents.version_types import (
     DocumentVersionSignal,
     VersionGroupDetail,
@@ -63,6 +65,7 @@ async def load_workspace_version_signals(
     *,
     workspace_ids: Sequence[UUID],
     document_ids: Sequence[UUID],
+    as_of: date | None = None,
 ) -> dict[tuple[UUID, UUID], DocumentVersionSignal]:
     ws_ids = list(dict.fromkeys(workspace_ids))
     doc_ids = list(dict.fromkeys(document_ids))
@@ -131,6 +134,19 @@ async def load_workspace_version_signals(
             latest_filename=latest_filename,
             latest_period_label=latest_period,
             version_note=member.version_note,
+            valid_from=member.valid_from,
+            valid_to=member.valid_to,
+            superseded_at=member.superseded_at,
+            temporal_status=(
+                temporal_status_at(
+                    as_of,
+                    valid_from=member.valid_from,
+                    valid_to=member.valid_to,
+                    relation_kind=group.relation_kind,
+                )
+                if as_of is not None
+                else None
+            ),
         )
     return signals
 
@@ -140,9 +156,13 @@ async def load_document_version_signals_for_workspace(
     *,
     workspace_id: UUID,
     document_ids: Sequence[UUID],
+    as_of: date | None = None,
 ) -> dict[UUID, DocumentVersionSignal]:
     by_pair = await load_workspace_version_signals(
-        session, workspace_ids=[workspace_id], document_ids=document_ids
+        session,
+        workspace_ids=[workspace_id],
+        document_ids=document_ids,
+        as_of=as_of,
     )
     return {doc_id: sig for (_, doc_id), sig in by_pair.items()}
 
@@ -280,6 +300,7 @@ async def load_document_version_detail(
     *,
     workspace_id: UUID,
     document_id: UUID,
+    as_of: date | None = None,
 ) -> tuple[VersionGroupDetail | None, list[VersionSuggestionDetail]]:
     await _require_live_workspace_document(
         session, workspace_id=workspace_id, document_id=document_id
@@ -321,6 +342,19 @@ async def load_document_version_detail(
                     version_note=m.version_note,
                     linked_at=m.linked_at,
                     created_at=link.created_at,
+                    valid_from=m.valid_from,
+                    valid_to=m.valid_to,
+                    superseded_at=m.superseded_at,
+                    temporal_status=(
+                        temporal_status_at(
+                            as_of,
+                            valid_from=m.valid_from,
+                            valid_to=m.valid_to,
+                            relation_kind=group.relation_kind,
+                        )
+                        if as_of is not None
+                        else None
+                    ),
                 )
                 for m, link, profile in rows
             ]

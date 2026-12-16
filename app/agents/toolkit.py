@@ -1,5 +1,6 @@
 import tempfile
 from dataclasses import dataclass
+from datetime import date
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -189,6 +190,11 @@ def _chunk_items(sources: list[ContextSource], indices: dict[UUID, int]) -> list
                     else None
                 ),
                 latest_filename=source.latest_filename,
+                valid_from=(
+                    source.valid_from.isoformat() if source.valid_from is not None else None
+                ),
+                valid_to=source.valid_to.isoformat() if source.valid_to is not None else None,
+                temporal_status=source.temporal_status,
             )
         items.append(
             ChunkItem(
@@ -333,14 +339,16 @@ class AgentToolKit:
         document_id: UUID | None = None,
         min_score: float | None = None,
         include_superseded: bool = False,
+        as_of: date | None = None,
         start_index: int = 1,
         citations: CitationIndex | None = None,
     ) -> ToolOutcome:
+        as_of_text = as_of.isoformat() if as_of is not None else None
         scope = self._scope(workspace_id)
         if not scope:
             return ToolOutcome(
                 text="No searchable workspace is in scope for this API key.",
-                structured=SearchChunksOutput(query=query, chunks=[]),
+                structured=SearchChunksOutput(query=query, chunks=[], as_of=as_of_text),
             )
         sources = await self._runtime.retriever.retrieve(
             query,
@@ -350,11 +358,16 @@ class AgentToolKit:
             min_score=min_score,
             document_id=document_id,
             include_superseded=include_superseded,
+            as_of=as_of,
         )
         if not sources:
             return ToolOutcome(
-                text="No relevant sources were found.",
-                structured=SearchChunksOutput(query=query, chunks=[]),
+                text=(
+                    f"No relevant sources were found as of {as_of_text}."
+                    if as_of_text is not None
+                    else "No relevant sources were found."
+                ),
+                structured=SearchChunksOutput(query=query, chunks=[], as_of=as_of_text),
             )
         body, indices = _format_served_context(
             sources, start_index=start_index, citations=citations
@@ -366,7 +379,11 @@ class AgentToolKit:
         return ToolOutcome(
             text="\n\n".join(parts),
             sources=_served_sources(sources, indices),
-            structured=SearchChunksOutput(query=query, chunks=_chunk_items(sources, indices)),
+            structured=SearchChunksOutput(
+                query=query,
+                chunks=_chunk_items(sources, indices),
+                as_of=as_of_text,
+            ),
         )
 
     async def search_text(
@@ -377,14 +394,16 @@ class AgentToolKit:
         workspace_id: UUID | None = None,
         document_id: UUID | None = None,
         include_superseded: bool = False,
+        as_of: date | None = None,
         start_index: int = 1,
         citations: CitationIndex | None = None,
     ) -> ToolOutcome:
+        as_of_text = as_of.isoformat() if as_of is not None else None
         scope = self._scope(workspace_id)
         if not scope:
             return ToolOutcome(
                 text="No searchable workspace is in scope for this API key.",
-                structured=SearchChunksOutput(query=query, chunks=[]),
+                structured=SearchChunksOutput(query=query, chunks=[], as_of=as_of_text),
             )
         sources = await self._runtime.retriever.search_text(
             query,
@@ -392,15 +411,17 @@ class AgentToolKit:
             limit,
             document_id=document_id,
             include_superseded=include_superseded,
+            as_of=as_of,
         )
         if not sources:
+            as_of_note = f" as of {as_of_text}" if as_of_text is not None else ""
             return ToolOutcome(
                 text=(
                     f"No chunk contains the literal text {query!r} or enough "
-                    "of its terms. This search is lexical; use search_context "
+                    f"of its terms{as_of_note}. This search is lexical; use search_context "
                     "for a paraphrase."
                 ),
-                structured=SearchChunksOutput(query=query, chunks=[]),
+                structured=SearchChunksOutput(query=query, chunks=[], as_of=as_of_text),
             )
         body, indices = _format_served_context(
             sources, start_index=start_index, citations=citations
@@ -412,7 +433,11 @@ class AgentToolKit:
         return ToolOutcome(
             text="\n\n".join(parts),
             sources=_served_sources(sources, indices),
-            structured=SearchChunksOutput(query=query, chunks=_chunk_items(sources, indices)),
+            structured=SearchChunksOutput(
+                query=query,
+                chunks=_chunk_items(sources, indices),
+                as_of=as_of_text,
+            ),
         )
 
     async def read_document(
@@ -593,9 +618,10 @@ class AgentToolKit:
         pattern: str | None = None,
         workspace_id: UUID | None = None,
         limit: int = 20,
+        as_of: date | None = None,
     ) -> str:
         result = await self.find_documents_structured(
-            pattern=pattern, workspace_id=workspace_id, limit=limit
+            pattern=pattern, workspace_id=workspace_id, limit=limit, as_of=as_of
         )
         return result.text
 
@@ -605,26 +631,34 @@ class AgentToolKit:
         pattern: str | None = None,
         workspace_id: UUID | None = None,
         limit: int = 20,
+        as_of: date | None = None,
     ) -> StructuredResult[FindDocumentsOutput]:
+        as_of_text = as_of.isoformat() if as_of is not None else None
         scope = self._scope(workspace_id)
         if not scope:
             return StructuredResult(
                 text="No searchable workspace is in scope for this API key.",
-                structured=FindDocumentsOutput(pattern=pattern, total=0, documents=[]),
+                structured=FindDocumentsOutput(
+                    pattern=pattern, total=0, documents=[], as_of=as_of_text
+                ),
             )
         async with self._runtime.session_factory() as session:
-            summaries, total = await search_documents(session, scope, pattern=pattern, limit=limit)
+            summaries, total = await search_documents(
+                session, scope, pattern=pattern, limit=limit, as_of=as_of
+            )
         return StructuredResult(
             text=format_documents(
                 summaries,
                 total=total,
                 pattern=pattern,
                 queryable=self.row_queries,
+                as_of=as_of,
             ),
             structured=FindDocumentsOutput(
                 pattern=pattern,
                 total=total,
                 documents=[self._document_item(summary) for summary in summaries],
+                as_of=as_of_text,
             ),
         )
 
@@ -655,6 +689,17 @@ class AgentToolKit:
             version_relation=signal.relation_kind if signal is not None else None,
             is_row_stored=summary.is_row_stored,
             row_count=summary.row_count,
+            valid_from=(
+                signal.valid_from.isoformat()
+                if signal is not None and signal.valid_from is not None
+                else None
+            ),
+            valid_to=(
+                signal.valid_to.isoformat()
+                if signal is not None and signal.valid_to is not None
+                else None
+            ),
+            temporal_status=signal.temporal_status if signal is not None else None,
         )
 
     async def list_workspaces(self) -> str:
@@ -733,15 +778,23 @@ class AgentToolKit:
         )
 
     async def describe_document(
-        self, *, document_id: UUID, workspace_id: UUID | None = None
+        self,
+        *,
+        document_id: UUID,
+        workspace_id: UUID | None = None,
+        as_of: date | None = None,
     ) -> str:
         result = await self.describe_document_structured(
-            document_id=document_id, workspace_id=workspace_id
+            document_id=document_id, workspace_id=workspace_id, as_of=as_of
         )
         return result.text
 
     async def describe_document_structured(
-        self, *, document_id: UUID, workspace_id: UUID | None = None
+        self,
+        *,
+        document_id: UUID,
+        workspace_id: UUID | None = None,
+        as_of: date | None = None,
     ) -> StructuredResult[DescribeDocumentOutput]:
         """What the pipeline extracted, so absence is not mistaken for silence.
 
@@ -800,6 +853,7 @@ class AgentToolKit:
                 session,
                 workspace_id=link.workspace_id,
                 document_id=document.id,
+                as_of=as_of,
             )
 
         row_stored = document.detected_media_type in ROW_STORED_MEDIA_TYPES
@@ -838,13 +892,17 @@ class AgentToolKit:
             ]
 
         version_is_latest: bool | None = None
+        version_temporal_status: str | None = None
         version_siblings: list[str] = []
         version_sibling_items: list[VersionSiblingItem] = []
         if version_group is not None:
             for member in version_group.members:
                 if member.document_id == document.id:
                     version_is_latest = member.is_latest
+                    version_temporal_status = member.temporal_status
                 tags: list[str] = []
+                if member.temporal_status:
+                    tags.append(member.temporal_status)
                 if member.period_label:
                     tags.append(member.period_label)
                 if member.version_label:
@@ -864,6 +922,13 @@ class AgentToolKit:
                         version_rank=member.version_rank,
                         is_latest=member.is_latest,
                         is_current=member.document_id == document.id,
+                        valid_from=(
+                            member.valid_from.isoformat() if member.valid_from is not None else None
+                        ),
+                        valid_to=(
+                            member.valid_to.isoformat() if member.valid_to is not None else None
+                        ),
+                        temporal_status=member.temporal_status,
                     )
                 )
 
@@ -903,6 +968,8 @@ class AgentToolKit:
             version_relation=(version_group.relation_kind if version_group is not None else None),
             version_is_latest=version_is_latest,
             version_siblings=version_siblings,
+            as_of=as_of,
+            version_temporal_status=version_temporal_status,
         )
         return StructuredResult(
             text=format_document_report(report),
@@ -933,6 +1000,8 @@ class AgentToolKit:
                 version_relation=report.version_relation,
                 version_is_latest=report.version_is_latest,
                 version_siblings=version_sibling_items,
+                as_of=as_of.isoformat() if as_of is not None else None,
+                version_temporal_status=report.version_temporal_status,
                 row_stored=report.row_stored,
                 queryable=report.queryable,
                 chunks=report.chunks,

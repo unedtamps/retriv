@@ -1,3 +1,4 @@
+from datetime import date
 from uuid import uuid4
 
 from app.retrieval.format import (
@@ -62,6 +63,66 @@ def test_format_context_and_version_hint_surface_superseded_signals() -> None:
     assert "report-v2.pdf" in notice
     assert notice.count(str(latest_id)) == 1
     assert version_hint([latest], {latest.chunk_id: 1}) == ""
+
+
+def test_point_in_time_citation_is_labelled_and_not_flagged_as_superseded() -> None:
+    workspace_id = uuid4()
+    latest_id = uuid4()
+    source = make_source(
+        is_heading_only=False,
+        ordinal=1,
+        workspace_id=workspace_id,
+        document_id=uuid4(),
+        version_status="superseded",
+        latest_document_id=latest_id,
+        latest_filename="report-v3.pdf",
+    ).model_copy(
+        update={
+            "temporal_status": "ACTIVE @ 2026-07-05",
+            "valid_from": date(2026, 7, 2),
+            "valid_to": date(2026, 7, 7),
+        }
+    )
+    indices = source_indices({source.chunk_id: source})
+
+    line = next(
+        line for line in format_context([source], indices).splitlines() if line.startswith("[")
+    )
+
+    assert 'temporal_status="ACTIVE @ 2026-07-05"' in line
+    assert "valid_from=2026-07-02" in line
+    assert "valid_to=2026-07-07" in line
+    assert "latest_document_id" not in line, "the requested version is not an accidental hit"
+    assert version_hint([source], indices) == ""
+
+
+def test_retired_citation_keeps_the_superseded_notice() -> None:
+    workspace_id = uuid4()
+    latest_id = uuid4()
+    source = make_source(
+        is_heading_only=False,
+        ordinal=1,
+        workspace_id=workspace_id,
+        document_id=uuid4(),
+        version_status="superseded",
+        latest_document_id=latest_id,
+        latest_filename="report-v3.pdf",
+    ).model_copy(
+        update={
+            "temporal_status": "RETIRED",
+            "valid_from": date(2026, 6, 28),
+            "valid_to": date(2026, 7, 2),
+        }
+    )
+    indices = source_indices({source.chunk_id: source})
+
+    line = next(
+        line for line in format_context([source], indices).splitlines() if line.startswith("[")
+    )
+
+    assert 'temporal_status="RETIRED"' in line
+    assert f"latest_document_id={latest_id}" in line
+    assert version_hint([source], indices).startswith("Version notice:")
 
 
 def test_same_document_batch_shares_envelope_and_deduplicates_metadata() -> None:

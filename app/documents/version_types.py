@@ -1,7 +1,7 @@
 """Dataclasses shared by the document version modules."""
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from uuid import UUID
 
 from app.db.models import DocumentProfile
@@ -20,6 +20,10 @@ class DocumentVersionSignal:
     latest_filename: str
     latest_period_label: str | None
     version_note: str | None = None
+    valid_from: date | None = None
+    valid_to: date | None = None
+    superseded_at: datetime | None = None
+    temporal_status: str | None = None
 
 
 @dataclass(frozen=True)
@@ -35,6 +39,10 @@ class VersionMemberInfo:
     version_note: str | None
     linked_at: datetime
     created_at: datetime
+    valid_from: date | None = None
+    valid_to: date | None = None
+    superseded_at: datetime | None = None
+    temporal_status: str | None = None
 
 
 @dataclass(frozen=True)

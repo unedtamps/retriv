@@ -4,12 +4,14 @@ import json
 import math
 import re
 from collections.abc import AsyncIterator
+from datetime import date
 from typing import Any, cast
 from uuid import UUID
 
 from app.agents.chat import ChatProvider, ChatProviderError, ChatTurn, UsageStats
 from app.agents.toolkit import AgentToolKit, ServedSource, ToolOutcome, ToolRejection
 from app.core.errors import AppError
+from app.documents.version_temporal import parse_as_of_date
 from app.retrieval.context import RetrievalUnavailable
 from app.retrieval.format import CitationIndex
 from app.retrieval.navigation import DocumentNotFound, DocumentNotNavigable
@@ -76,6 +78,13 @@ def _tool_specs_tuple(row_queries: bool) -> tuple[dict[str, Any], ...]:
                     "properties": {
                         "pattern": {"type": "string"},
                         "limit": {"type": "integer"},
+                        "as_of": {
+                            "type": "string",
+                            "description": (
+                                "Optional ISO date (YYYY-MM-DD) for point-in-time "
+                                "version filtering."
+                            ),
+                        },
                     },
                 },
             },
@@ -96,6 +105,13 @@ def _tool_specs_tuple(row_queries: bool) -> tuple[dict[str, Any], ...]:
                         "min_score": {"type": "number"},
                         "document_id": {"type": "string"},
                         "include_superseded": {"type": "boolean"},
+                        "as_of": {
+                            "type": "string",
+                            "description": (
+                                "Optional ISO date (YYYY-MM-DD) for point-in-time "
+                                "version filtering."
+                            ),
+                        },
                     },
                     "required": ["query"],
                 },
@@ -116,6 +132,13 @@ def _tool_specs_tuple(row_queries: bool) -> tuple[dict[str, Any], ...]:
                         "limit": {"type": "integer"},
                         "document_id": {"type": "string"},
                         "include_superseded": {"type": "boolean"},
+                        "as_of": {
+                            "type": "string",
+                            "description": (
+                                "Optional ISO date (YYYY-MM-DD) for point-in-time "
+                                "version filtering."
+                            ),
+                        },
                     },
                     "required": ["query"],
                 },
@@ -166,6 +189,13 @@ def _tool_specs_tuple(row_queries: bool) -> tuple[dict[str, Any], ...]:
                     "properties": {
                         "document_id": {"type": "string"},
                         "workspace_id": _WORKSPACE_ID_PARAM,
+                        "as_of": {
+                            "type": "string",
+                            "description": (
+                                "Optional ISO date (YYYY-MM-DD) for point-in-time "
+                                "version filtering."
+                            ),
+                        },
                     },
                     "required": ["document_id"],
                 },
@@ -351,6 +381,18 @@ def _float_argument(args: dict[str, Any], name: str) -> float | None:
     return value
 
 
+def _date_argument(args: dict[str, Any], name: str) -> date | None:
+    raw = args.get(name)
+    if raw is None:
+        return None
+    try:
+        return parse_as_of_date(raw)
+    except ValueError as exc:
+        raise ToolRejection(
+            f"The '{name}' argument must be an ISO date in YYYY-MM-DD format."
+        ) from exc
+
+
 def _bool_argument(args: dict[str, Any], name: str, default: bool = False) -> bool:
     raw = args.get(name)
     if raw is None:
@@ -390,6 +432,7 @@ async def _execute_tool(
             document_id=_uuid_argument(arguments, "document_id"),
             min_score=None if min_score is None else max(-1.0, min(1.0, min_score)),
             include_superseded=_bool_argument(arguments, "include_superseded", False),
+            as_of=_date_argument(arguments, "as_of"),
             start_index=start_index,
             citations=citations,
         )
@@ -400,6 +443,7 @@ async def _execute_tool(
                 pattern=pattern if isinstance(pattern, str) and pattern.strip() else None,
                 limit=_int_argument(arguments, "limit", 20),
                 workspace_id=None,
+                as_of=_date_argument(arguments, "as_of"),
             )
         )
     if name == "search_text":
@@ -412,6 +456,7 @@ async def _execute_tool(
             limit=max(1, min(limit, MAX_SEARCH_LIMIT)),
             document_id=_uuid_argument(arguments, "document_id"),
             include_superseded=_bool_argument(arguments, "include_superseded", False),
+            as_of=_date_argument(arguments, "as_of"),
             start_index=start_index,
             citations=citations,
         )
@@ -452,6 +497,7 @@ async def _execute_tool(
             text=await kit.describe_document(
                 document_id=document_id,
                 workspace_id=workspace_id,
+                as_of=_date_argument(arguments, "as_of"),
             )
         )
     if name == "list_queryable_files":
@@ -562,7 +608,10 @@ def _system_prompt() -> str:
         "never general knowledge; attach source labels like [1] to every factual claim, "
         "never cite unreturned labels, and say if the documents lack the answer.\n\n"
         "Search excludes superseded versions by default; pass include_superseded=true "
-        "for historical or version queries and warn when citing superseded sources.\n\n"
+        "for historical or version queries and warn when citing superseded sources. "
+        "When the user asks what was active or true on a specific date, pass "
+        'as_of="YYYY-MM-DD" to search_context, search_text, find_documents, or '
+        "describe_document.\n\n"
         "Workflows: search_context for concepts, search_text for exact terms/codes; "
         "get_document_outline before read_document; list_queryable_files before "
         "query_rows; aggregate large tables with query_rows before create_visual.\n\n"

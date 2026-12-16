@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+import importlib.util
+from datetime import UTC, date, datetime
+from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
+import sqlalchemy as sa
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -31,6 +37,12 @@ from app.documents.versions import (
     load_document_version_detail,
     load_document_version_signals_for_workspace,
     load_pending_suggestion_counts,
+    normalize_effective_date,
+    parse_as_of_date,
+    parse_effective_date,
+    refresh_document_version_validity,
+    resolve_member_valid_from,
+    temporal_status_at,
     unlink_document_version,
     update_version_group,
 )
@@ -390,3 +402,614 @@ async def test_version_suggestions_are_isolated_per_workspace(
         assert suggestions == []
         all_suggestions = (await session.scalars(select(DocumentVersionSuggestion))).all()
         assert all_suggestions == []
+
+
+# ---------------------------------------------------------------------------
+# Bitemporal validity (issue #17)
+# ---------------------------------------------------------------------------
+
+
+async def _load_group_members(
+    session: AsyncSession,
+    *,
+    workspace_id: UUID,
+    group_id: UUID,
+) -> dict[UUID, DocumentVersionMember]:
+    rows = (
+        await session.scalars(
+            select(DocumentVersionMember).where(
+                DocumentVersionMember.workspace_id == workspace_id,
+                DocumentVersionMember.group_id == group_id,
+            )
+        )
+    ).all()
+    return {member.document_id: member for member in rows}
+
+
+def test_effective_date_parsing_accepts_iso_and_rejects_free_text() -> None:
+    assert parse_effective_date(None) is None
+    assert parse_effective_date("") is None
+    assert parse_effective_date("   ") is None
+    assert parse_effective_date(" 2024-03-31 ") == date(2024, 3, 31)
+    assert parse_effective_date("2024-03-31T23:59:59Z") == date(2024, 3, 31)
+    assert parse_effective_date("2024-03-31 08:00") == date(2024, 3, 31)
+    assert parse_effective_date("2024-3-31") is None
+    assert parse_effective_date("Q1 2026") is None
+    assert parse_effective_date("2026-02-30") is None
+    assert parse_effective_date("2024-03-31extra") is None
+
+
+def test_effective_date_normalization_trims_and_keeps_free_text() -> None:
+    assert normalize_effective_date(None) is None
+    assert normalize_effective_date("   ") is None
+    assert normalize_effective_date(" 2024-03-31T23:59:59Z ") == "2024-03-31"
+    assert normalize_effective_date("2024-03-31") == "2024-03-31"
+    assert normalize_effective_date(" Q1 2026 ") == "Q1 2026"
+    assert normalize_effective_date("2026-02-30") == "2026-02-30"
+
+
+def test_parse_as_of_date_only_accepts_plain_calendar_days() -> None:
+    assert parse_as_of_date(None) is None
+    assert parse_as_of_date(date(2024, 3, 31)) == date(2024, 3, 31)
+    assert parse_as_of_date(" 2024-03-31 ") == date(2024, 3, 31)
+    with pytest.raises(ValueError, match="YYYY-MM-DD"):
+        parse_as_of_date(datetime(2024, 3, 31, 12, tzinfo=UTC))
+    for invalid in ("2024-3-31", "Q1 2026", "2026-02-30", "", "2024-03-31T00:00:00"):
+        with pytest.raises(ValueError, match="YYYY-MM-DD"):
+            parse_as_of_date(invalid)
+
+
+def test_resolve_member_valid_from_prefers_document_dates_over_link_times() -> None:
+    created = datetime(2024, 1, 10, 10, tzinfo=UTC)
+    linked = datetime(2024, 1, 20, 10, tzinfo=UTC)
+    assert resolve_member_valid_from(
+        effective_date="2023-12-31", created_at=created, linked_at=linked
+    ) == date(2023, 12, 31)
+    assert resolve_member_valid_from(
+        effective_date="Q1 2026", created_at=created, linked_at=linked
+    ) == date(2024, 1, 10)
+    assert resolve_member_valid_from(
+        effective_date=None, created_at=None, linked_at=linked
+    ) == date(2024, 1, 20)
+    before = datetime.now(UTC).date()
+    fallback = resolve_member_valid_from(effective_date=None, created_at=None, linked_at=None)
+    after = datetime.now(UTC).date()
+    assert before <= fallback <= after
+
+
+def test_temporal_status_boundaries_match_the_contract() -> None:
+    valid_from = date(2025, 1, 1)
+    valid_to = date(2025, 6, 1)
+    assert (
+        temporal_status_at(date(2024, 12, 31), valid_from=valid_from, valid_to=valid_to) == "FUTURE"
+    )
+    assert (
+        temporal_status_at(date(2025, 1, 1), valid_from=valid_from, valid_to=valid_to)
+        == "ACTIVE @ 2025-01-01"
+    )
+    assert (
+        temporal_status_at(date(2025, 5, 31), valid_from=valid_from, valid_to=valid_to)
+        == "ACTIVE @ 2025-05-31"
+    )
+    assert (
+        temporal_status_at(date(2025, 6, 1), valid_from=valid_from, valid_to=valid_to) == "RETIRED"
+    )
+    assert (
+        temporal_status_at(
+            date(2025, 6, 1),
+            valid_from=valid_from,
+            valid_to=valid_to,
+            relation_kind=VERSION_RELATION_PERIODIC_SERIES,
+        )
+        == "ACTIVE @ 2025-06-01"
+    )
+    assert (
+        temporal_status_at(date(2025, 6, 1), valid_from=None, valid_to=None)
+        == "ACTIVE @ 2025-06-01"
+    )
+
+
+async def test_linking_versions_stamps_validity_intervals(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    entities: SeededEntities,
+) -> None:
+    ws_id = entities.finance.id
+    async with db_session_factory() as session:
+        v1 = await _seed_doc_with_profile(
+            session,
+            workspace_id=ws_id,
+            uploader_id=entities.user.id,
+            filename="Travel_Policy_v1.pdf",
+            title="Travel Policy",
+            effective_date="2024-01-01",
+        )
+        v2 = await _seed_doc_with_profile(
+            session,
+            workspace_id=ws_id,
+            uploader_id=entities.user.id,
+            filename="Travel_Policy_v2.pdf",
+            title="Travel Policy",
+            effective_date="2025-01-01",
+        )
+        v3 = await _seed_doc_with_profile(
+            session,
+            workspace_id=ws_id,
+            uploader_id=entities.user.id,
+            filename="Travel_Policy_v3.pdf",
+            title="Travel Policy",
+            effective_date="2026-01-01",
+        )
+        group = await link_document_versions(
+            session,
+            workspace_id=ws_id,
+            newer_document_id=v2,
+            older_document_id=v1,
+            relation_kind=VERSION_RELATION_SUPERSEDES,
+            actor_user_id=entities.user.id,
+        )
+        await link_document_versions(
+            session,
+            workspace_id=ws_id,
+            newer_document_id=v3,
+            older_document_id=v2,
+            actor_user_id=entities.user.id,
+        )
+        group_id = group.id
+
+    async with db_session_factory() as session:
+        members = await _load_group_members(session, workspace_id=ws_id, group_id=group_id)
+
+        assert members[v1].valid_from == date(2024, 1, 1)
+        assert members[v1].valid_to == date(2025, 1, 1)
+        assert members[v1].superseded_at is not None
+        assert members[v2].valid_from == date(2025, 1, 1)
+        assert members[v2].valid_to == date(2026, 1, 1)
+        assert members[v2].superseded_at is not None
+        assert members[v3].valid_from == date(2026, 1, 1)
+        assert members[v3].valid_to is None
+        assert members[v3].superseded_at is None
+
+        signals = await load_document_version_signals_for_workspace(
+            session,
+            workspace_id=ws_id,
+            document_ids=[v1, v2, v3],
+            as_of=date(2025, 6, 1),
+        )
+        assert signals[v1].valid_from == date(2024, 1, 1)
+        assert signals[v1].valid_to == date(2025, 1, 1)
+        assert signals[v1].superseded_at is not None
+        assert signals[v1].temporal_status == "RETIRED"
+        assert signals[v2].temporal_status == "ACTIVE @ 2025-06-01"
+        assert signals[v3].temporal_status == "FUTURE"
+
+        without_as_of = await load_document_version_signals_for_workspace(
+            session, workspace_id=ws_id, document_ids=[v1], as_of=None
+        )
+        assert without_as_of[v1].temporal_status is None
+
+        detail, _ = await load_document_version_detail(
+            session, workspace_id=ws_id, document_id=v2, as_of=date(2025, 6, 1)
+        )
+        assert detail is not None
+        assert [m.temporal_status for m in detail.members] == [
+            "RETIRED",
+            "ACTIVE @ 2025-06-01",
+            "FUTURE",
+        ]
+        assert detail.members[0].valid_to == date(2025, 1, 1)
+
+        plain_detail, _ = await load_document_version_detail(
+            session, workspace_id=ws_id, document_id=v2
+        )
+        assert plain_detail is not None
+        assert all(m.temporal_status is None for m in plain_detail.members)
+
+
+async def test_unlinking_latest_version_restores_previous_member_validity(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    entities: SeededEntities,
+) -> None:
+    ws_id = entities.legal.id
+    async with db_session_factory() as session:
+        v1 = await _seed_doc_with_profile(
+            session,
+            workspace_id=ws_id,
+            uploader_id=entities.user.id,
+            filename="Leave_Policy_v1.pdf",
+            title="Leave Policy",
+            effective_date="2024-01-01",
+        )
+        v2 = await _seed_doc_with_profile(
+            session,
+            workspace_id=ws_id,
+            uploader_id=entities.user.id,
+            filename="Leave_Policy_v2.pdf",
+            title="Leave Policy",
+            effective_date="2025-01-01",
+        )
+        v3 = await _seed_doc_with_profile(
+            session,
+            workspace_id=ws_id,
+            uploader_id=entities.user.id,
+            filename="Leave_Policy_v3.pdf",
+            title="Leave Policy",
+            effective_date="2026-01-01",
+        )
+        group = await link_document_versions(
+            session,
+            workspace_id=ws_id,
+            newer_document_id=v2,
+            older_document_id=v1,
+            relation_kind=VERSION_RELATION_SUPERSEDES,
+            actor_user_id=entities.user.id,
+        )
+        await link_document_versions(
+            session,
+            workspace_id=ws_id,
+            newer_document_id=v3,
+            older_document_id=v2,
+            actor_user_id=entities.user.id,
+        )
+        group_id = group.id
+        assert await unlink_document_version(session, workspace_id=ws_id, document_id=v3)
+
+    async with db_session_factory() as session:
+        members = await _load_group_members(session, workspace_id=ws_id, group_id=group_id)
+        assert set(members) == {v1, v2}
+        assert members[v1].valid_to == date(2025, 1, 1)
+        assert members[v2].valid_from == date(2025, 1, 1)
+        assert members[v2].valid_to is None
+        assert members[v2].superseded_at is None
+
+
+async def test_reordering_and_relation_kind_switch_recompute_validity(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    entities: SeededEntities,
+) -> None:
+    ws_id = entities.finance.id
+    async with db_session_factory() as session:
+        v1 = await _seed_doc_with_profile(
+            session,
+            workspace_id=ws_id,
+            uploader_id=entities.user.id,
+            filename="Handbook_v1.pdf",
+            title="Employee Handbook",
+            effective_date="2024-01-01",
+        )
+        v2 = await _seed_doc_with_profile(
+            session,
+            workspace_id=ws_id,
+            uploader_id=entities.user.id,
+            filename="Handbook_v2.pdf",
+            title="Employee Handbook",
+            effective_date="2025-01-01",
+        )
+        v3 = await _seed_doc_with_profile(
+            session,
+            workspace_id=ws_id,
+            uploader_id=entities.user.id,
+            filename="Handbook_v3.pdf",
+            title="Employee Handbook",
+            effective_date="2026-01-01",
+        )
+        group = await link_document_versions(
+            session,
+            workspace_id=ws_id,
+            newer_document_id=v2,
+            older_document_id=v1,
+            relation_kind=VERSION_RELATION_SUPERSEDES,
+            actor_user_id=entities.user.id,
+        )
+        await link_document_versions(
+            session,
+            workspace_id=ws_id,
+            newer_document_id=v3,
+            older_document_id=v2,
+            actor_user_id=entities.user.id,
+        )
+        group_id = group.id
+
+        await update_version_group(
+            session,
+            workspace_id=ws_id,
+            group_id=group_id,
+            member_order=[v1, v3, v2],
+        )
+
+    async with db_session_factory() as session:
+        members = await _load_group_members(session, workspace_id=ws_id, group_id=group_id)
+        ordered = sorted(members.values(), key=lambda m: m.version_rank)
+        assert [m.document_id for m in ordered] == [v1, v3, v2]
+        # Intervals follow the rank order: each retired member ends the day the
+        # next-ranked member starts, and only the latest member stays open.
+        for current, following in zip(ordered, ordered[1:], strict=False):
+            assert current.valid_to == following.valid_from
+            assert current.superseded_at is not None
+        assert ordered[-1].valid_to is None
+        assert ordered[-1].superseded_at is None
+
+        await update_version_group(
+            session,
+            workspace_id=ws_id,
+            group_id=group_id,
+            relation_kind=VERSION_RELATION_PERIODIC_SERIES,
+        )
+
+    async with db_session_factory() as session:
+        members = await _load_group_members(session, workspace_id=ws_id, group_id=group_id)
+        assert all(m.valid_from is not None for m in members.values())
+        assert all(m.valid_to is None for m in members.values())
+        assert all(m.superseded_at is None for m in members.values())
+
+
+async def test_refresh_validity_after_effective_date_changes(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    entities: SeededEntities,
+) -> None:
+    ws_id = entities.legal.id
+    async with db_session_factory() as session:
+        v1 = await _seed_doc_with_profile(
+            session,
+            workspace_id=ws_id,
+            uploader_id=entities.user.id,
+            filename="SOP_v1.pdf",
+            title="Safety SOP",
+            effective_date="2024-01-01",
+        )
+        v2 = await _seed_doc_with_profile(
+            session,
+            workspace_id=ws_id,
+            uploader_id=entities.user.id,
+            filename="SOP_v2.pdf",
+            title="Safety SOP",
+        )
+        group = await link_document_versions(
+            session,
+            workspace_id=ws_id,
+            newer_document_id=v2,
+            older_document_id=v1,
+            relation_kind=VERSION_RELATION_SUPERSEDES,
+            actor_user_id=entities.user.id,
+        )
+        group_id = group.id
+
+        profile = await session.get(DocumentProfile, v2)
+        assert profile is not None
+        assert profile.effective_date is None
+        profile.effective_date = "2025-03-01"
+        await session.flush()
+        await refresh_document_version_validity(session, document_id=v2)
+        await session.commit()
+
+    async with db_session_factory() as session:
+        members = await _load_group_members(session, workspace_id=ws_id, group_id=group_id)
+        assert members[v2].valid_from == date(2025, 3, 1)
+        assert members[v1].valid_to == date(2025, 3, 1)
+        assert members[v2].valid_to is None
+        assert members[v2].superseded_at is None
+
+
+_MIGRATION_PATH = (
+    Path(__file__).resolve().parent.parent
+    / "alembic"
+    / "versions"
+    / "0014_bitemporal_version_validity.py"
+)
+
+
+def _load_migration_module() -> Any:
+    spec = importlib.util.spec_from_file_location("migration_0014", _MIGRATION_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _legacy_version_schema() -> sa.MetaData:
+    metadata = sa.MetaData()
+    sa.Table(
+        "document_profiles",
+        metadata,
+        sa.Column("document_id", sa.Uuid(), primary_key=True),
+        sa.Column("effective_date", sa.String(32), nullable=True),
+    )
+    sa.Table(
+        "document_version_groups",
+        metadata,
+        sa.Column("id", sa.Uuid(), primary_key=True),
+        sa.Column("relation_kind", sa.String(32), nullable=False),
+    )
+    sa.Table(
+        "document_workspaces",
+        metadata,
+        sa.Column("workspace_id", sa.Uuid(), primary_key=True),
+        sa.Column("document_id", sa.Uuid(), primary_key=True),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+    )
+    sa.Table(
+        "document_version_members",
+        metadata,
+        sa.Column("workspace_id", sa.Uuid(), primary_key=True),
+        sa.Column("document_id", sa.Uuid(), primary_key=True),
+        sa.Column("group_id", sa.Uuid(), nullable=False),
+        sa.Column("version_rank", sa.Integer(), nullable=False),
+        sa.Column("linked_at", sa.DateTime(timezone=True), nullable=False),
+    )
+    return metadata
+
+
+def test_migration_0014_backfills_validity_and_downgrades(tmp_path: Path) -> None:
+    migration = _load_migration_module()
+    metadata = _legacy_version_schema()
+    engine = sa.create_engine(f"sqlite:///{tmp_path / 'migration.db'}")
+
+    ws_id = uuid4()
+    supersedes_group = uuid4()
+    periodic_group = uuid4()
+    doc_a, doc_b, doc_c = uuid4(), uuid4(), uuid4()
+    periodic_doc = uuid4(), uuid4()
+
+    with engine.begin() as conn:
+        metadata.create_all(conn)
+        profiles = metadata.tables["document_profiles"]
+        groups = metadata.tables["document_version_groups"]
+        workspaces = metadata.tables["document_workspaces"]
+        members = metadata.tables["document_version_members"]
+
+        conn.execute(
+            profiles.insert(),
+            [
+                {"document_id": doc_a, "effective_date": "2024-01-01T00:00:00Z"},
+                {"document_id": doc_b, "effective_date": "Q1 2025"},
+                {"document_id": doc_c, "effective_date": None},
+                {"document_id": periodic_doc[0], "effective_date": "2023-06-01"},
+                {"document_id": periodic_doc[1], "effective_date": None},
+            ],
+        )
+        conn.execute(
+            groups.insert(),
+            [
+                {"id": supersedes_group, "relation_kind": "supersedes"},
+                {"id": periodic_group, "relation_kind": "periodic_series"},
+            ],
+        )
+        conn.execute(
+            workspaces.insert(),
+            [
+                {
+                    "workspace_id": ws_id,
+                    "document_id": doc_a,
+                    "created_at": datetime(2024, 1, 2),
+                },
+                {
+                    "workspace_id": ws_id,
+                    "document_id": doc_b,
+                    "created_at": datetime(2024, 6, 1),
+                },
+                {
+                    "workspace_id": ws_id,
+                    "document_id": doc_c,
+                    "created_at": datetime(2025, 1, 15),
+                },
+                {
+                    "workspace_id": ws_id,
+                    "document_id": periodic_doc[0],
+                    "created_at": datetime(2023, 6, 2),
+                },
+                {
+                    "workspace_id": ws_id,
+                    "document_id": periodic_doc[1],
+                    "created_at": datetime(2023, 12, 1),
+                },
+            ],
+        )
+        conn.execute(
+            members.insert(),
+            [
+                {
+                    "workspace_id": ws_id,
+                    "document_id": doc_a,
+                    "group_id": supersedes_group,
+                    "version_rank": 1,
+                    "linked_at": datetime(2023, 12, 1),
+                },
+                {
+                    "workspace_id": ws_id,
+                    "document_id": doc_b,
+                    "group_id": supersedes_group,
+                    "version_rank": 2,
+                    "linked_at": datetime(2024, 2, 1),
+                },
+                {
+                    "workspace_id": ws_id,
+                    "document_id": doc_c,
+                    "group_id": supersedes_group,
+                    "version_rank": 3,
+                    "linked_at": datetime(2025, 2, 1),
+                },
+                {
+                    "workspace_id": ws_id,
+                    "document_id": periodic_doc[0],
+                    "group_id": periodic_group,
+                    "version_rank": 1,
+                    "linked_at": datetime(2023, 6, 3),
+                },
+                {
+                    "workspace_id": ws_id,
+                    "document_id": periodic_doc[1],
+                    "group_id": periodic_group,
+                    "version_rank": 2,
+                    "linked_at": datetime(2023, 12, 2),
+                },
+            ],
+        )
+
+    with engine.begin() as conn:
+        context = MigrationContext.configure(conn)
+        with Operations.context(context):
+            migration.upgrade()
+
+    with engine.connect() as conn:
+        columns = {
+            row[1] for row in conn.exec_driver_sql("PRAGMA table_info(document_version_members)")
+        }
+        assert {"valid_from", "valid_to", "superseded_at"} <= columns
+        profile_indexes = {
+            row[1] for row in conn.exec_driver_sql("PRAGMA index_list(document_profiles)")
+        }
+        assert "ix_document_profiles_effective_date" in profile_indexes
+        member_indexes = {
+            row[1] for row in conn.exec_driver_sql("PRAGMA index_list(document_version_members)")
+        }
+        assert "ix_document_version_members_workspace_validity" in member_indexes
+
+        rows = conn.exec_driver_sql(
+            "SELECT document_id, valid_from, valid_to, superseded_at"
+            " FROM document_version_members WHERE group_id = ? ORDER BY version_rank",
+            (supersedes_group.hex,),
+        ).all()
+        assert [row[1] for row in rows] == ["2024-01-01", "2024-06-01", "2025-01-15"]
+        assert [row[2] for row in rows] == ["2024-06-01", "2025-01-15", None]
+        assert rows[0][3] is not None
+        assert rows[1][3] is not None
+        assert rows[2][3] is None
+
+        periodic_rows = conn.exec_driver_sql(
+            "SELECT document_id, valid_from, valid_to, superseded_at"
+            " FROM document_version_members WHERE group_id = ? ORDER BY version_rank",
+            (periodic_group.hex,),
+        ).all()
+        assert [row[1] for row in periodic_rows] == ["2023-06-01", "2023-12-01"]
+        assert all(row[2] is None and row[3] is None for row in periodic_rows)
+
+        normalized = conn.exec_driver_sql(
+            "SELECT effective_date FROM document_profiles WHERE document_id = ?",
+            (doc_a.hex,),
+        ).scalar_one()
+        assert normalized == "2024-01-01"
+        untouched = conn.exec_driver_sql(
+            "SELECT effective_date FROM document_profiles WHERE document_id = ?",
+            (doc_b.hex,),
+        ).scalar_one()
+        assert untouched == "Q1 2025"
+
+    with engine.begin() as conn:
+        context = MigrationContext.configure(conn)
+        with Operations.context(context):
+            migration.downgrade()
+
+    with engine.connect() as conn:
+        columns = {
+            row[1] for row in conn.exec_driver_sql("PRAGMA table_info(document_version_members)")
+        }
+        assert not ({"valid_from", "valid_to", "superseded_at"} & columns)
+        pointer_indexes = {
+            row[1] for row in conn.exec_driver_sql("PRAGMA index_list(document_profiles)")
+        }
+        assert "ix_document_profiles_effective_date" not in pointer_indexes
+        member_indexes = {
+            row[1] for row in conn.exec_driver_sql("PRAGMA index_list(document_version_members)")
+        }
+        assert "ix_document_version_members_workspace_validity" not in member_indexes
+
+    engine.dispose()

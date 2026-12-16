@@ -18,6 +18,7 @@ from sqlalchemy import (
     JSON,
     Boolean,
     Column,
+    Date,
     DateTime,
     Integer,
     MetaData,
@@ -112,6 +113,9 @@ def tables() -> tuple[MetaData, Table, Table, Table, Table]:
         Column("version_rank", Integer),
         Column("is_latest", Boolean),
         Column("version_note", String(255)),
+        Column("valid_from", Date),
+        Column("valid_to", Date),
+        Column("superseded_at", DateTime(timezone=True)),
         Column("linked_by_user_id", Uuid(as_uuid=True)),
         Column("linked_at", DateTime(timezone=True)),
     )
@@ -120,6 +124,7 @@ def tables() -> tuple[MetaData, Table, Table, Table, Table]:
         metadata,
         Column("document_id", Uuid(as_uuid=True), primary_key=True),
         Column("period_label", String(64)),
+        Column("effective_date", String(32)),
     )
     return metadata, documents, chunks, embeddings, links
 
@@ -158,8 +163,9 @@ class StubbedFetch:
         *,
         document_id: UUID | None = None,
         include_superseded: bool = False,
+        as_of: object = None,
     ) -> list[dict[str, object]]:
-        del document_id
+        del document_id, as_of
         self.calls += 1
         self.include_superseded_calls.append(include_superseded)
         assert workspace_ids, "the scope must reach the fetch"

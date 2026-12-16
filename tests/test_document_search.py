@@ -239,3 +239,77 @@ async def test_search_matches_extracted_profile_metadata_and_ranks_latest_first(
         assert both[1].version_signal is not None
         assert both[1].version_signal.is_superseded is True
         assert both[1].version_signal.latest_document_id == doc_2025
+
+
+async def test_find_documents_as_of_returns_the_version_current_that_day(
+    client: httpx.AsyncClient,
+    auth_headers: dict[str, str],
+    entities: SeededEntities,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from datetime import date
+    from uuid import UUID
+
+    from app.db.models import PROFILE_STATUS_ENRICHED, DocumentProfile
+    from app.documents.search import find_documents
+    from app.documents.versions import link_document_versions
+
+    r_2024 = await client.post(
+        f"/v1/workspaces/{entities.finance.id}/documents",
+        headers=auth_headers,
+        files={"file": ("policy-2024.pdf", pdf_bytes("Policy 2024"), "application/pdf")},
+    )
+    r_2025 = await client.post(
+        f"/v1/workspaces/{entities.finance.id}/documents",
+        headers=auth_headers,
+        files={"file": ("policy-2025.pdf", pdf_bytes("Policy 2025"), "application/pdf")},
+    )
+    doc_2024 = UUID(r_2024.json()["id"])
+    doc_2025 = UUID(r_2025.json()["id"])
+
+    async with db_session_factory() as session, session.begin():
+        for doc_id, effective in ((doc_2024, "2024-01-01"), (doc_2025, "2025-01-01")):
+            session.add(
+                DocumentProfile(
+                    document_id=doc_id,
+                    status=PROFILE_STATUS_ENRICHED,
+                    effective_date=effective,
+                    search_text="Travel policy",
+                )
+            )
+        await session.flush()
+        await link_document_versions(
+            session,
+            workspace_id=entities.finance.id,
+            older_document_id=doc_2024,
+            newer_document_id=doc_2025,
+            relation_kind="supersedes",
+            actor_user_id=entities.user.id,
+            commit=False,
+        )
+
+    async with db_session_factory() as session:
+        in_2024, total_2024 = await find_documents(
+            session,
+            [entities.finance.id],
+            pattern="policy",
+            limit=10,
+            as_of=date(2024, 6, 1),
+        )
+        in_2025, total_2025 = await find_documents(
+            session,
+            [entities.finance.id],
+            pattern="policy",
+            limit=10,
+            as_of=date(2025, 6, 1),
+        )
+
+    assert total_2024 == 1
+    assert in_2024[0].document_id == doc_2024
+    assert in_2024[0].version_signal is not None
+    assert in_2024[0].version_signal.temporal_status == "ACTIVE @ 2024-06-01"
+
+    assert total_2025 == 1
+    assert in_2025[0].document_id == doc_2025
+    assert in_2025[0].version_signal is not None
+    assert in_2025[0].version_signal.temporal_status == "ACTIVE @ 2025-06-01"

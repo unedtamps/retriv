@@ -76,6 +76,9 @@ class DocumentItem(BaseModel):
     version_relation: str | None = None
     is_row_stored: bool = False
     row_count: int = 0
+    valid_from: str | None = None
+    valid_to: str | None = None
+    temporal_status: str | None = None
 
 
 class FindDocumentsOutput(BaseModel):
@@ -84,6 +87,7 @@ class FindDocumentsOutput(BaseModel):
     pattern: str | None = None
     total: int = 0
     documents: list[DocumentItem] = Field(default_factory=list)
+    as_of: str | None = None
 
 
 class VersionSiblingItem(BaseModel):
@@ -96,6 +100,9 @@ class VersionSiblingItem(BaseModel):
     version_rank: int | None = None
     is_latest: bool = False
     is_current: bool = False
+    valid_from: str | None = None
+    valid_to: str | None = None
+    temporal_status: str | None = None
 
 
 class QueryableTableInfo(BaseModel):
@@ -133,6 +140,8 @@ class DescribeDocumentOutput(BaseModel):
     version_relation: str | None = None
     version_is_latest: bool | None = None
     version_siblings: list[VersionSiblingItem] = Field(default_factory=list)
+    as_of: str | None = None
+    version_temporal_status: str | None = None
     row_stored: bool = False
     queryable: bool = False
     chunks: int = 0
@@ -237,6 +246,9 @@ class ChunkVersionSignal(BaseModel):
     version_count: int | None = None
     latest_document_id: str | None = None
     latest_filename: str | None = None
+    valid_from: str | None = None
+    valid_to: str | None = None
+    temporal_status: str | None = None
 
 
 class ChunkItem(BaseModel):
@@ -265,6 +277,7 @@ class SearchChunksOutput(BaseModel):
 
     query: str
     chunks: list[ChunkItem] = Field(default_factory=list)
+    as_of: str | None = None
 
 
 class ReadDocumentOutput(BaseModel):

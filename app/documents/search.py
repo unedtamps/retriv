@@ -1,10 +1,11 @@
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import and_, case, exists, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.db.models import (
     VERSION_RELATION_SUPERSEDES,
@@ -16,6 +17,7 @@ from app.db.models import (
     ProcessingRun,
     Workspace,
 )
+from app.documents.version_temporal import parse_as_of_date
 from app.documents.versions import DocumentVersionSignal, load_workspace_version_signals
 from app.processing.service import derived_document_status
 from app.retrieval.sql import ROW_STORED_MEDIA_TYPES, escape_like
@@ -79,6 +81,53 @@ def _pattern_clause(pattern: str) -> Any:
     return or_(full_match, and_(*token_clauses))
 
 
+def _as_of_document_clause(as_of: date) -> Any:
+    """Keep only documents whose version was current on ``as_of``.
+
+    Mirrors the retrieval predicate: a document in a ``supersedes`` group is
+    kept while ``[valid_from, valid_to)`` covers the day, and a document outside
+    one is kept unless its ISO ``effective_date`` is later. Aliases are used so
+    the subqueries never correlate to the outer version joins.
+    """
+    member = aliased(DocumentVersionMember)
+    group = aliased(DocumentVersionGroup)
+    profile = aliased(DocumentProfile)
+    as_of_iso = as_of.isoformat()
+
+    in_supersedes_group = exists().where(
+        member.workspace_id == DocumentWorkspace.workspace_id,
+        member.document_id == DocumentWorkspace.document_id,
+        group.id == member.group_id,
+        group.relation_kind == VERSION_RELATION_SUPERSEDES,
+    )
+    invalid_interval = exists().where(
+        member.workspace_id == DocumentWorkspace.workspace_id,
+        member.document_id == DocumentWorkspace.document_id,
+        group.id == member.group_id,
+        group.relation_kind == VERSION_RELATION_SUPERSEDES,
+        or_(
+            member.valid_from.is_(None),
+            member.valid_from > as_of,
+            and_(member.valid_to.is_not(None), member.valid_to <= as_of),
+        ),
+    )
+    effective_date_in_future = exists().where(
+        profile.document_id == DocumentWorkspace.document_id,
+        profile.effective_date.is_not(None),
+        func.length(profile.effective_date) >= 10,
+        func.substr(profile.effective_date, 5, 1) == "-",
+        func.substr(profile.effective_date, 8, 1) == "-",
+        func.substr(profile.effective_date, 1, 4).between("0001", "9999"),
+        func.substr(profile.effective_date, 6, 2).between("01", "12"),
+        func.substr(profile.effective_date, 9, 2).between("01", "31"),
+        func.substr(profile.effective_date, 1, 10) > as_of_iso,
+    )
+    return and_(
+        ~invalid_interval,
+        or_(in_supersedes_group, ~effective_date_in_future),
+    )
+
+
 async def find_documents(
     session: AsyncSession,
     workspace_ids: list[UUID],
@@ -86,10 +135,12 @@ async def find_documents(
     pattern: str | None,
     limit: int,
     include_superseded: bool = True,
+    as_of: date | None = None,
 ) -> tuple[list[DocumentSummary], int]:
     if not workspace_ids:
         return [], 0
 
+    as_of = parse_as_of_date(as_of)
     condition = (
         DocumentWorkspace.workspace_id.in_(workspace_ids)
         & DocumentWorkspace.deleted_at.is_(None)
@@ -122,7 +173,11 @@ async def find_documents(
         .where(condition)
     )
 
-    if not include_superseded:
+    if as_of is not None:
+        # Bitemporal point-in-time takes precedence over is_latest and
+        # include_superseded.
+        statement = statement.where(_as_of_document_clause(as_of))
+    elif not include_superseded:
         statement = statement.where(
             or_(
                 DocumentVersionGroup.id.is_(None),
@@ -172,6 +227,7 @@ async def find_documents(
         session,
         workspace_ids=[link.workspace_id for _, link, _, _, _, _ in rows],
         document_ids=[document.id for document, _, _, _, _, _ in rows],
+        as_of=as_of,
     )
 
     summaries = [
