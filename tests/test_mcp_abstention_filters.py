@@ -244,6 +244,7 @@ async def test_search_context_warns_when_only_low_confidence_matches_exist() -> 
     outcome = await _kit(retriever).search_context(query="revenue", limit=5)
 
     payload = outcome.structured
+    assert isinstance(payload, SearchChunksOutput)
     assert payload.evidence_status == "low_confidence_only"
     assert payload.top_score == 0.2
     assert payload.grounded_score_threshold == 0.35
@@ -275,6 +276,7 @@ async def test_search_context_certifies_a_below_floor_zero_match() -> None:
     )
 
     payload = outcome.structured
+    assert isinstance(payload, SearchChunksOutput)
     assert payload.evidence_status == "no_qualifying_evidence"
     assert payload.chunks == []
     assert payload.abstention_reason == "every match scored below the grounding floor"
@@ -337,6 +339,7 @@ async def test_search_context_reports_an_empty_scope_as_a_certified_abstention()
     )
 
     payload = outcome.structured
+    assert isinstance(payload, SearchChunksOutput)
     assert payload.evidence_status == "no_qualifying_evidence"
     assert payload.abstention_reason == "No searchable workspace is in scope for this API key."
     assert outcome.text == "No searchable workspace is in scope for this API key."
@@ -348,6 +351,7 @@ async def test_search_context_falls_back_to_a_legacy_retriever() -> None:
     outcome = await _kit(retriever).search_context(query="revenue", limit=5)
 
     payload = outcome.structured
+    assert isinstance(payload, SearchChunksOutput)
     assert payload.evidence_status == "grounded"
     assert payload.top_score == 0.9
     assert payload.chunks[0].text == "legacy hit"
@@ -372,8 +376,10 @@ async def test_search_context_ignores_an_inherited_outcome_method_on_a_legacy_st
 
     outcome = await _kit(LegacyOnly()).search_context(query="revenue", limit=5)
 
-    assert outcome.structured.evidence_status == "grounded"
-    assert outcome.structured.chunks[0].text == "fallback hit"
+    payload = outcome.structured
+    assert isinstance(payload, SearchChunksOutput)
+    assert payload.evidence_status == "grounded"
+    assert payload.chunks[0].text == "fallback hit"
 
 
 # --- AgentToolKit.search_text ----------------------------------------------
@@ -393,6 +399,7 @@ async def test_search_text_certifies_a_no_match_outcome() -> None:
     outcome = await _kit(retriever).search_text(query="Pasal 7", limit=5, entity="Acme")
 
     payload = outcome.structured
+    assert isinstance(payload, SearchChunksOutput)
     assert payload.evidence_status == "no_qualifying_evidence"
     assert payload.abstention_reason == "no literal or term match"
     assert payload.entity == "Acme"
@@ -409,6 +416,7 @@ async def test_search_text_reports_grounded_hits_with_the_applied_filters() -> N
     outcome = await _kit(retriever).search_text(query="Pasal 7", limit=5, document_number="REG-7")
 
     payload = outcome.structured
+    assert isinstance(payload, SearchChunksOutput)
     assert payload.evidence_status == "grounded"
     assert payload.document_number == "REG-7"
     assert payload.chunks[0].text == "Pasal 7 governs the deadline."
@@ -577,7 +585,7 @@ class _RecordingKit:
     ],
 )
 async def test_execute_tool_forwards_every_filter(name: str, base: dict[str, Any]) -> None:
-    kit = _RecordingKit()
+    kit: Any = _RecordingKit()
 
     await _execute_tool(
         kit,
@@ -601,7 +609,7 @@ async def test_execute_tool_forwards_every_filter(name: str, base: dict[str, Any
 
 
 async def test_execute_tool_omits_filters_the_model_did_not_set() -> None:
-    kit = _RecordingKit()
+    kit: Any = _RecordingKit()
 
     await _execute_tool(kit, "search_context", {"query": "revenue"})
 
@@ -611,9 +619,10 @@ async def test_execute_tool_omits_filters_the_model_did_not_set() -> None:
 
 
 async def test_execute_tool_rejects_a_non_iso_effective_date() -> None:
+    kit: Any = _RecordingKit()
     with pytest.raises(ToolRejection):
         await _execute_tool(
-            _RecordingKit(),
+            kit,
             "search_context",
             {"query": "revenue", "effective_from": "July 5"},
         )
@@ -639,3 +648,218 @@ def test_instructions_explain_abstention_and_structured_filters(row_queries: boo
     assert "low_confidence_only" in text
     assert "effective_from" in text
     assert "doc_category" in text
+
+
+# --- End-to-end toolkit + real ContextRetriever + real find_documents ------
+
+
+async def test_toolkit_integrates_with_real_retriever_and_find_documents(
+    db_engine: Any,
+    db_session_factory: Any,
+    entities: Any,
+    settings: Any,
+) -> None:
+    """Exercise Worker 1 (filters + ContextRetriever) through Worker 2 (AgentToolKit)."""
+    import hashlib
+    from typing import cast
+
+    from app.db.models import (
+        Document,
+        DocumentChunk,
+        DocumentProfile,
+        DocumentWorkspace,
+        ProcessingRun,
+    )
+    from app.retrieval.context import ContextRetriever
+
+    workspace_id: UUID = entities.finance.id
+    user_id: UUID = entities.user.id
+    chunk_text = "MSA-2025-009 governs service levels for Acme Corp."
+    content_hash = hashlib.sha256(chunk_text.encode()).hexdigest()
+
+    async with db_session_factory() as session:
+        doc = Document(
+            origin_workspace_id=workspace_id,
+            original_filename="acme-msa-2025.pdf",
+            detected_media_type="application/pdf",
+            size_bytes=len(chunk_text),
+            sha256=uuid4().hex * 2,
+            bucket="raw-documents",
+            object_key=f"raw-documents/{uuid4()}",
+            created_by_user_id=user_id,
+        )
+        session.add(doc)
+        await session.flush()
+        session.add(
+            DocumentWorkspace(
+                workspace_id=workspace_id,
+                document_id=doc.id,
+                filename="acme-msa-2025.pdf",
+                created_by_user_id=user_id,
+            )
+        )
+        run = ProcessingRun(
+            document_id=doc.id,
+            origin_workspace_id=workspace_id,
+            job_kind="extract",
+            pipeline_version="test",
+            status="ready",
+        )
+        session.add(run)
+        await session.flush()
+        doc.active_processing_run_id = run.id
+        chunk = DocumentChunk(
+            origin_workspace_id=workspace_id,
+            document_id=doc.id,
+            processing_run_id=run.id,
+            ordinal=0,
+            text=chunk_text,
+            token_count=8,
+            content_hash=content_hash,
+            section_path=["SLA"],
+            section_key="sla",
+            page_numbers=[1],
+        )
+        session.add(chunk)
+        session.add(
+            DocumentProfile(
+                document_id=doc.id,
+                processing_run_id=run.id,
+                doc_category="contract_agreement",
+                document_number="MSA-2025-009",
+                effective_date="2025-06-15",
+                primary_entities=[{"name": "Acme Corp", "type": "company", "aliases": ["Acme"]}],
+                counterparties=[],
+                search_text="acme msa 2025",
+            )
+        )
+        await session.commit()
+        doc_id = doc.id
+        chunk_id = chunk.id
+        run_id = run.id
+
+    tuned = settings.model_copy(
+        update={
+            "min_relevance_score": 0.25,
+            "grounded_relevance_score": 0.45,
+            "section_expand_chunks": 0,
+        }
+    )
+    retriever = ContextRetriever(tuned, db_engine)
+    embed_calls = 0
+    next_score = 0.80
+
+    async def fake_embed(query: str) -> list[float]:
+        nonlocal embed_calls
+        del query
+        embed_calls += 1
+        return [0.1] * tuned.embedding_dimensions
+
+    async def fake_fetch(
+        vector: list[float],
+        workspace_ids: list[UUID],
+        limit: int,
+        *,
+        document_id: UUID | None,
+        include_superseded: bool = False,
+        as_of: date | None = None,
+        eligible_document_ids: set[UUID] | None = None,
+    ) -> list[dict[str, Any]]:
+        del vector, workspace_ids, limit, include_superseded, as_of
+        if document_id is not None and document_id != doc_id:
+            return []
+        if eligible_document_ids is not None and doc_id not in eligible_document_ids:
+            return []
+        return [
+            {
+                "score": next_score,
+                "chunk_id": chunk_id,
+                "workspace_id": workspace_id,
+                "origin_workspace_id": workspace_id,
+                "document_id": doc_id,
+                "processing_run_id": run_id,
+                "ordinal": 0,
+                "text": chunk_text,
+                "token_count": 8,
+                "content_hash": content_hash,
+                "section_path": ["SLA"],
+                "section_key": "sla",
+                "is_heading_only": False,
+                "page_numbers": [1],
+                "filename": "acme-msa-2025.pdf",
+            }
+        ]
+
+    cast(Any, retriever)._embed_query = fake_embed
+    cast(Any, retriever)._fetch_vector_rows = fake_fetch
+
+    runtime = SimpleNamespace(
+        retriever=retriever,
+        settings=tuned,
+        row_query=None,
+        session_factory=db_session_factory,
+    )
+    principal = SimpleNamespace(user=entities.user, workspace_ids=[workspace_id])
+    kit = AgentToolKit(runtime, principal)  # type: ignore[arg-type]
+
+    try:
+        # 1. find_documents: grounded match vs 0-match filter
+        found = await kit.find_documents_structured(
+            doc_category="contract_agreement",
+            entity="Acme",
+            document_number="msa 2025 009",
+            effective_from=date(2025, 1, 1),
+            effective_to=date(2025, 12, 31),
+        )
+        assert found.structured.evidence_status == "grounded"
+        assert found.structured.total == 1
+        assert found.structured.documents[0].document_number == "MSA-2025-009"
+        assert found.structured.documents[0].effective_date == "2025-06-15"
+
+        missed = await kit.find_documents_structured(doc_category="invoice_receipt")
+        assert missed.structured.evidence_status == "no_qualifying_evidence"
+        assert missed.structured.total == 0
+        assert "[evidence_status=no_qualifying_evidence]" in missed.text
+
+        # 2. search_context: 0-match filter skips embedding and certifies abstention
+        zero_ctx = await kit.search_context(
+            query="service levels", limit=5, doc_category="invoice_receipt"
+        )
+        assert isinstance(zero_ctx.structured, SearchChunksOutput)
+        assert zero_ctx.structured.evidence_status == "no_qualifying_evidence"
+        assert embed_calls == 0
+
+        # 3. search_context: grounded -> low_confidence_only -> below-floor
+        next_score = 0.80
+        strong = await kit.search_context(query="service levels", limit=5, entity="Acme")
+        assert isinstance(strong.structured, SearchChunksOutput)
+        assert strong.structured.evidence_status == "grounded"
+        assert "evidence_status" not in strong.text
+
+        next_score = 0.32
+        weak = await kit.search_context(query="service levels", limit=5, entity="Acme")
+        assert isinstance(weak.structured, SearchChunksOutput)
+        assert weak.structured.evidence_status == "low_confidence_only"
+        assert weak.text.startswith("[evidence_status=low_confidence_only]")
+
+        next_score = 0.10
+        dropped = await kit.search_context(query="service levels", limit=5, entity="Acme")
+        assert isinstance(dropped.structured, SearchChunksOutput)
+        assert dropped.structured.evidence_status == "no_qualifying_evidence"
+        assert dropped.structured.chunks == []
+        assert "[evidence_status=no_qualifying_evidence]" in dropped.text
+
+        # 4. search_text: grounded with matching filter, certified 0-match otherwise
+        lex_hit = await kit.search_text(
+            query="MSA-2025-009", limit=5, doc_category="contract_agreement"
+        )
+        assert isinstance(lex_hit.structured, SearchChunksOutput)
+        assert lex_hit.structured.evidence_status == "grounded"
+        assert len(lex_hit.structured.chunks) == 1
+
+        lex_miss = await kit.search_text(query="MSA-2025-009", limit=5, doc_category="policy_sop")
+        assert isinstance(lex_miss.structured, SearchChunksOutput)
+        assert lex_miss.structured.evidence_status == "no_qualifying_evidence"
+        assert "[evidence_status=no_qualifying_evidence]" in lex_miss.text
+    finally:
+        await retriever._embedding_client.aclose()
