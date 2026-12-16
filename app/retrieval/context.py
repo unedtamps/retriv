@@ -42,14 +42,12 @@ from app.db.models import (
     DocumentVersionGroup,
     DocumentVersionMember,
     DocumentWorkspace,
-    RetrievalSetting,
 )
 from app.documents.version_temporal import parse_as_of_date
 from app.documents.versions import load_workspace_version_signals
 from app.embeddings.base import EmbeddingProviderError
 from app.embeddings.openai_compatible import truncate_normalize
 from app.embeddings.pgvector import vector_literal
-from app.retrieval.rerank import BgeReranker, LayaReranker, RerankConfig
 from app.retrieval.schemas import ContextSource
 from app.retrieval.sql import escape_like
 from app.sections import LIKE_ESCAPE, section_descends_from, subtree_pattern
@@ -397,51 +395,10 @@ class ContextRetriever:
             headers={"Authorization": f"Bearer {settings.embedding_api_key.get_secret_value()}"},
             timeout=settings.embedding_timeout_seconds,
         )
-        self._rerank_client = httpx.AsyncClient(
-            base_url=f"{settings.rerank_base_url.rstrip('/')}/",
-            timeout=settings.embedding_timeout_seconds,
-        )
         self._bm25_available = False
         self._query_cache: OrderedDict[tuple[str, str, int, str], tuple[list[float], float]] = (
             OrderedDict()
         )
-
-    async def _rerank_config(self) -> RerankConfig | None:
-        try:
-            async with self._sessions() as session:
-                row = await session.get(RetrievalSetting, 1)
-        except SQLAlchemyError:
-            logger.warning("retrieval settings could not be read; reranking stays off")
-            return None
-        if row is None or not row.rerank_enabled:
-            return None
-        return RerankConfig(
-            model=row.rerank_model,
-            candidates=max(1, min(row.rerank_candidates, 100)),
-            concurrency=max(1, min(row.rerank_concurrency, 16)),
-            min_score=row.rerank_min_score,
-            timeout_ms=max(100, min(row.rerank_timeout_ms, 60_000)),
-            provider=row.rerank_provider,
-            blend=min(1.0, max(0.0, row.rerank_blend)),
-        )
-
-    async def _rerank(
-        self,
-        query: str,
-        sources: list[ContextSource],
-        *,
-        limit: int,
-        config: RerankConfig,
-    ) -> list[ContextSource]:
-        if config.provider == "bge":
-            result = await BgeReranker(self._rerank_client, config).rerank(
-                query, sources, limit=limit
-            )
-        else:
-            result = await LayaReranker(self._embedding_client, config).rerank(
-                query, sources, limit=limit
-            )
-        return result.sources
 
     async def retrieve(
         self,
@@ -465,15 +422,13 @@ class ContextRetriever:
         width = self._settings.section_expand_chunks
         cap = limit if budget is None else min(limit + width, budget)
         floor = self._settings.min_relevance_score if min_score is None else min_score
-        rerank = await self._rerank_config()
-        pool = max(limit, rerank.candidates) if rerank is not None else limit
 
         try:
             vector = await self._embed_query(query)
             sources = await self._search_vectors(
                 vector,
                 workspace_ids,
-                pool,
+                limit,
                 min_score=floor,
                 document_id=document_id,
                 include_superseded=effective_include_superseded,
@@ -487,12 +442,8 @@ class ContextRetriever:
                 include_superseded=effective_include_superseded,
                 as_of=as_of,
             )
-            if rerank is None:
-                room = max(0, cap - len(sources))
-                selected = sources + completed[:room]
-            else:
-                candidates = sources + completed[: max(0, pool - len(sources))]
-                selected = await self._rerank(query, candidates, limit=cap, config=rerank)
+            room = max(0, cap - len(sources))
+            selected = sources + completed[:room]
             return await self._attach_signals(selected, as_of=as_of)
         except (
             EmbeddingProviderError,
@@ -641,8 +592,6 @@ class ContextRetriever:
 
         as_of = parse_as_of_date(as_of)
         effective_include_superseded = include_superseded or document_id is not None
-        rerank = await self._rerank_config()
-        pool = max(limit, min(rerank.candidates, 20)) if rerank is not None else limit
         pattern = f"%{escape_like(query)}%"
         statement = (
             self._text_select(
@@ -656,7 +605,7 @@ class ContextRetriever:
                 DocumentChunk.document_id,
                 DocumentChunk.ordinal,
             )
-            .limit(pool)
+            .limit(limit)
         )
         if document_id is not None:
             statement = statement.where(DocumentChunk.document_id == document_id)
@@ -672,12 +621,10 @@ class ContextRetriever:
                 query,
                 workspace_ids,
                 document_id,
-                pool,
+                limit,
                 include_superseded=effective_include_superseded,
                 as_of=as_of,
             )
-        if rerank is not None:
-            sources = await self._rerank(query, sources, limit=limit, config=rerank)
         return await self._attach_signals(sources, as_of=as_of)
 
     async def _embed_query(self, query: str) -> list[float]:
@@ -994,5 +941,4 @@ class ContextRetriever:
 
     async def aclose(self) -> None:
         await self._embedding_client.aclose()
-        await self._rerank_client.aclose()
         await self._engine.dispose()

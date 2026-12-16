@@ -38,7 +38,7 @@ extracts in a sandboxed subprocess, embeds chunks, and writes vectors back.
 | `app/mcp/` | MCP tools, request authentication, tool-facing documents, runtime, endpoint middleware, server |
 | `app/observability/` | OpenTelemetry tracing setup |
 | `app/processing/` | Processing-run queue, worker loop and pipeline stages |
-| `app/retrieval/` | Scoped vector search, context formatting, navigation, SQL rows, catalogue, optional reranking |
+| `app/retrieval/` | Scoped vector search, context formatting, navigation, SQL rows, catalogue |
 | `app/routes/` | `/v1` HTTP routes |
 | `app/security/` | JWT auth, refresh tokens, API keys, workspace permissions, rate limiting, bootstrap admin |
 | `app/telegram/` | Optional long-polling Telegram front end (bot, poller, service, citations, text, redaction) |
@@ -89,8 +89,6 @@ caller's workspaces.
 - `get_document_outline` lists sections with their starting ordinal and page.
 - `query_rows` runs model-written SQL over CSV/XLSX/JSON rows under a
   read-only role and row-level security.
-- Optional second-stage reranking (`app/retrieval/rerank.py`) is off unless an
-  admin enables it; any reranker failure falls back to cosine order.
 
 The vector statement's join only serves a chunk whose document is live, whose run
 is the active one, whose embedding is indexed under the current profile, and

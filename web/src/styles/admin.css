@@ -1,5 +1,5 @@
 /*
- * Admin surfaces (overview, users, members, API keys, model/reranker settings,
+ * Admin surfaces (overview, users, members, API keys, model settings,
  * help) are composed from the shared primitives in layout.css and Tailwind
  * utilities in the components themselves, so index.css carried no admin-only
  * rules to split out. Keep this file as the home for admin-specific styles as

@@ -39,7 +39,6 @@ from app.db.models import (  # noqa: E402
     Document,
     DocumentChunk,
     DocumentWorkspace,
-    RetrievalSetting,
 )
 from app.retrieval.context import ContextRetriever  # noqa: E402
 
@@ -604,12 +603,6 @@ async def run(args: argparse.Namespace) -> int:
     )
 
     retriever = ContextRetriever(settings, engine)
-    async with factory() as session:
-        row = await session.get(RetrievalSetting, 1)
-        previous = None if row is None else row.rerank_enabled
-        if row is not None and row.rerank_enabled:
-            row.rerank_enabled = False
-            await session.commit()
     try:
         evaluation = await evaluate(
             factory,
@@ -620,12 +613,6 @@ async def run(args: argparse.Namespace) -> int:
             paradedb=args.paradedb,
         )
     finally:
-        if previous:
-            async with factory() as session:
-                row = await session.get(RetrievalSetting, 1)
-                if row is not None:
-                    row.rerank_enabled = True
-                    await session.commit()
         await retriever.aclose()
         await engine.dispose()
 

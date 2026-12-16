@@ -25,8 +25,8 @@ Inside `/dashboard` the views are:
   view) and the `/upload-context` page.
 - **API keys** - create and revoke the `rk_...` keys that MCP clients use.
 - **Help** - roles, document states and interface codes.
-- **Admin only** - **Users**, **Agent model** (the chat model plus the optional
-  retrieval reranker), and, for an admin with no workspace memberships, an
+- **Admin only** - **Users**, **Agent model** (the workspace chat model),
+  and, for an admin with no workspace memberships, an
   **All workspaces** admin mode.
 
 ## Requirements

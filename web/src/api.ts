@@ -13,9 +13,6 @@ import type {
   AgentSessionSummary,
   ProcessingActivity,
   ApiKeyList,
-  RetrievalSettings,
-  RetrievalTestResult,
-  RetrievalUpdate,
   ChunkRegions,
   ConfirmVersionSuggestionInput,
   CreatedApiKey,
@@ -854,30 +851,6 @@ async function consumeAgentEventStream(
 
 function adminAgentPath(suffix = ''): string {
   return `/v1/admin/agent-model${suffix}`
-}
-
-function adminRetrievalPath(suffix = ''): string {
-  return `/v1/admin/retrieval${suffix}`
-}
-
-export const retrievalAdmin = {
-  get(signal?: AbortSignal): Promise<RetrievalSettings> {
-    return request<RetrievalSettings>(adminRetrievalPath(), { signal })
-  },
-
-  set(update: RetrievalUpdate): Promise<RetrievalSettings> {
-    return request<RetrievalSettings>(adminRetrievalPath(), {
-      method: 'PUT',
-      ...jsonOptions(update),
-    })
-  },
-
-  test(update: RetrievalUpdate): Promise<RetrievalTestResult> {
-    return request<RetrievalTestResult>(adminRetrievalPath('/test'), {
-      method: 'POST',
-      ...jsonOptions(update),
-    })
-  },
 }
 
 export const agentAdmin = {
