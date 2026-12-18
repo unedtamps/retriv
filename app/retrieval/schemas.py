@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from datetime import date
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel
@@ -29,6 +30,31 @@ class ContextSource(BaseModel):
     valid_from: date | None = None
     valid_to: date | None = None
     temporal_status: str | None = None
+
+
+EvidenceStatus = Literal["grounded", "low_confidence_only", "no_qualifying_evidence"]
+
+
+@dataclass(frozen=True)
+class RetrievalOutcome:
+    """What a retrieval call found, and how much it trusts what it found.
+
+    ``sources`` is the same list the plain ``retrieve``/``search_text`` calls
+    return, so an existing caller can switch to the outcome form without
+    changing how it renders passages. The remaining fields certify the
+    result: ``grounded`` means the strongest match cleared the calibrated
+    floor, ``low_confidence_only`` means passages were found but a human
+    should verify them, and ``no_qualifying_evidence`` means nothing was
+    served and ``abstention_reason`` says why.
+    """
+
+    sources: list[ContextSource]
+    evidence_status: EvidenceStatus
+    abstention_reason: str | None = None
+    top_score: float | None = None
+    below_floor_count: int = 0
+    min_score_applied: float | None = None
+    grounded_score_threshold: float | None = None
 
 
 @dataclass(frozen=True)

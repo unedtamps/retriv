@@ -11,6 +11,7 @@ from uuid import UUID
 from app.agents.chat import ChatProvider, ChatProviderError, ChatTurn, UsageStats
 from app.agents.toolkit import AgentToolKit, ServedSource, ToolOutcome, ToolRejection
 from app.core.errors import AppError
+from app.documents.intelligence import DOC_CATEGORIES
 from app.documents.version_temporal import parse_as_of_date
 from app.retrieval.context import RetrievalUnavailable
 from app.retrieval.format import CitationIndex
@@ -47,6 +48,31 @@ def _resume_message(context: str) -> str:
 
 
 _WORKSPACE_ID_PARAM: dict[str, Any] = {"type": "string"}
+
+#: Structured document filters shared by the three retrieval tools.
+_STRUCTURED_FILTER_PARAMS: dict[str, Any] = {
+    "doc_category": {
+        "type": "string",
+        "enum": list(DOC_CATEGORIES),
+        "description": "Only documents of this extracted category.",
+    },
+    "entity": {
+        "type": "string",
+        "description": "Only documents mentioning this entity or counterparty.",
+    },
+    "document_number": {
+        "type": "string",
+        "description": "Only documents with this document number.",
+    },
+    "effective_from": {
+        "type": "string",
+        "description": "Optional ISO date (YYYY-MM-DD) lower bound on effective date.",
+    },
+    "effective_to": {
+        "type": "string",
+        "description": "Optional ISO date (YYYY-MM-DD) upper bound on effective date.",
+    },
+}
 
 
 @functools.lru_cache(maxsize=2)
@@ -85,6 +111,7 @@ def _tool_specs_tuple(row_queries: bool) -> tuple[dict[str, Any], ...]:
                                 "version filtering."
                             ),
                         },
+                        **_STRUCTURED_FILTER_PARAMS,
                     },
                 },
             },
@@ -138,6 +165,7 @@ def _tool_specs_tuple(row_queries: bool) -> tuple[dict[str, Any], ...]:
                                 "version filtering."
                             ),
                         },
+                        **_STRUCTURED_FILTER_PARAMS,
                     },
                     "required": ["query"],
                 },
@@ -165,6 +193,7 @@ def _tool_specs_tuple(row_queries: bool) -> tuple[dict[str, Any], ...]:
                                 "version filtering."
                             ),
                         },
+                        **_STRUCTURED_FILTER_PARAMS,
                     },
                     "required": ["query"],
                 },
@@ -419,6 +448,33 @@ def _date_argument(args: dict[str, Any], name: str) -> date | None:
         ) from exc
 
 
+def _text_argument(args: dict[str, Any], name: str) -> str | None:
+    """A trimmed optional string, ``None`` when absent or blank."""
+    raw = args.get(name)
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ToolRejection(f"The '{name}' argument must be a string.")
+    cleaned = raw.strip()
+    return cleaned or None
+
+
+def _filter_arguments(args: dict[str, Any]) -> dict[str, Any]:
+    """The structured document filters the model set, parsed and cleaned.
+
+    Only non-``None`` entries are returned so legacy kit stubs that predate the
+    filters keep accepting the call unchanged.
+    """
+    filters: dict[str, Any] = {
+        "doc_category": _text_argument(args, "doc_category"),
+        "entity": _text_argument(args, "entity"),
+        "document_number": _text_argument(args, "document_number"),
+        "effective_from": _date_argument(args, "effective_from"),
+        "effective_to": _date_argument(args, "effective_to"),
+    }
+    return {name: value for name, value in filters.items() if value is not None}
+
+
 def _bool_argument(args: dict[str, Any], name: str, default: bool = False) -> bool:
     raw = args.get(name)
     if raw is None:
@@ -459,6 +515,7 @@ async def _execute_tool(
             min_score=None if min_score is None else max(-1.0, min(1.0, min_score)),
             include_superseded=_bool_argument(arguments, "include_superseded", False),
             as_of=_date_argument(arguments, "as_of"),
+            **_filter_arguments(arguments),
             start_index=start_index,
             citations=citations,
         )
@@ -470,6 +527,7 @@ async def _execute_tool(
                 limit=_int_argument(arguments, "limit", 20),
                 workspace_id=None,
                 as_of=_date_argument(arguments, "as_of"),
+                **_filter_arguments(arguments),
             )
         )
     if name == "find_related_documents":
@@ -504,6 +562,7 @@ async def _execute_tool(
             document_id=_uuid_argument(arguments, "document_id"),
             include_superseded=_bool_argument(arguments, "include_superseded", False),
             as_of=_date_argument(arguments, "as_of"),
+            **_filter_arguments(arguments),
             start_index=start_index,
             citations=citations,
         )
@@ -658,7 +717,17 @@ def _system_prompt() -> str:
         "for historical or version queries and warn when citing superseded sources. "
         "When the user asks what was active or true on a specific date, pass "
         'as_of="YYYY-MM-DD" to search_context, search_text, find_documents, or '
-        "describe_document.\n\n"
+        "describe_document. When the user names a document category, "
+        "entity/counterparty, document number, or effective-date range, pass the "
+        "typed filters doc_category, entity, document_number, effective_from and "
+        "effective_to to find_documents, search_context, or search_text instead of "
+        "leaving those words in a free-text pattern.\n\n"
+        "Treat evidence_status=no_qualifying_evidence as a certified abstention: "
+        "report that no qualifying documents or passages matched instead of "
+        "speculating, inventing entities, or citing unrelated chunks. Treat "
+        "evidence_status=low_confidence_only as weak, borderline evidence: verify "
+        "it carefully, refine the query or filters, or abstain when the snippets do "
+        "not directly answer the question.\n\n"
         "Workflows: search_context for concepts, search_text for exact terms/codes; "
         "find_related_documents for multi-hop entity/contract/amendment links (then "
         "hydrate exact document_ids with read_document/search_context, and treat "

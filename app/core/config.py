@@ -208,6 +208,15 @@ class Settings(BaseSettings):
 
     max_context_chunks: int = Field(default=8, ge=1, le=20)
     min_relevance_score: float = Field(default=0.25, ge=-1.0, le=1.0)
+    grounded_relevance_score: float = Field(default=0.40, ge=-1.0, le=1.0)
+    """The calibrated floor for calling a semantic match grounded.
+
+    A hit at or above ``min_relevance_score`` is served, but only a hit at or
+    above this second, higher floor is strong enough to answer without a
+    caveat. ``ContextRetriever`` raises this to whatever floor it actually
+    applied, so a caller who lowers ``min_relevance_score`` never gets a
+    "grounded" verdict from a match below its own threshold.
+    """
     section_expand_chunks: int = Field(default=4, ge=0, le=20)
     max_context_sources: int = Field(default=12, ge=1, le=40)
     retrieval_candidate_multiplier: int = Field(default=8, ge=1, le=32)

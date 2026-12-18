@@ -43,12 +43,17 @@ from app.db.models import (
     DocumentVersionMember,
     DocumentWorkspace,
 )
+from app.documents.filters import (
+    DocumentMetadataFilter,
+    build_document_filter,
+    resolve_filtered_document_ids,
+)
 from app.documents.version_temporal import parse_as_of_date
 from app.documents.versions import load_workspace_version_signals
 from app.embeddings.base import EmbeddingProviderError
 from app.embeddings.openai_compatible import truncate_normalize
 from app.embeddings.pgvector import vector_literal
-from app.retrieval.schemas import ContextSource
+from app.retrieval.schemas import ContextSource, EvidenceStatus, RetrievalOutcome
 from app.retrieval.sql import escape_like
 from app.sections import LIKE_ESCAPE, section_descends_from, subtree_pattern
 
@@ -145,6 +150,10 @@ _SEARCH_VECTORS_SQL = """
           AND embedding.status = 'indexed'
           AND embedding.embedding IS NOT NULL
           AND (:document_id IS NULL OR embedding.document_id = :document_id)
+          AND (
+              :filter_document_ids_active = FALSE
+              OR embedding.document_id IN :eligible_document_ids
+          )
           AND EXISTS (
               SELECT 1
               FROM document_workspaces AS link
@@ -199,6 +208,10 @@ _SEARCH_VECTORS_SQL = """
       AND document.deleted_at IS NULL
       AND document.active_processing_run_id = chunk.processing_run_id
       AND (:document_id IS NULL OR chunk.document_id = :document_id)
+      AND (
+          :filter_document_ids_active = FALSE
+          OR chunk.document_id IN :eligible_document_ids
+      )
       AND EXISTS (
           SELECT 1
           FROM document_workspaces AS link
@@ -216,6 +229,8 @@ SEARCH_VECTORS = (
     .bindparams(
         bindparam("workspace_ids", type_=Uuid(as_uuid=True), expanding=True),
         bindparam("document_id", type_=Uuid(as_uuid=True)),
+        bindparam("eligible_document_ids", type_=Uuid(as_uuid=True), expanding=True),
+        bindparam("filter_document_ids_active", type_=Boolean()),
         bindparam("include_superseded", type_=Boolean()),
         bindparam("as_of", type_=Date()),
         bindparam("as_of_iso", type_=String()),
@@ -378,6 +393,16 @@ class RetrievalUnavailable(RuntimeError):
     """Raised when embedding, vector search, or row validation cannot complete."""
 
 
+def _filter_context_suffix(filters: DocumentMetadataFilter, as_of: date | None) -> str:
+    """Name the narrowing a zero-result answer was produced under."""
+    parts: list[str] = []
+    if filters.is_active:
+        parts.append(f"filters: {filters.describe()}")
+    if as_of is not None:
+        parts.append(f"as of {as_of.isoformat()}")
+    return f" ({'; '.join(parts)})" if parts else ""
+
+
 class ContextRetriever:
     def __init__(
         self,
@@ -411,29 +436,130 @@ class ContextRetriever:
         document_id: UUID | None = None,
         include_superseded: bool = False,
         as_of: date | None = None,
+        doc_category: str | None = None,
+        entity: str | None = None,
+        document_number: str | None = None,
+        effective_from: date | str | None = None,
+        effective_to: date | str | None = None,
     ) -> list[ContextSource]:
+        outcome = await self.retrieve_with_outcome(
+            query,
+            workspace_ids,
+            limit,
+            budget=budget,
+            min_score=min_score,
+            document_id=document_id,
+            include_superseded=include_superseded,
+            as_of=as_of,
+            doc_category=doc_category,
+            entity=entity,
+            document_number=document_number,
+            effective_from=effective_from,
+            effective_to=effective_to,
+        )
+        return outcome.sources
+
+    async def retrieve_with_outcome(
+        self,
+        query: str,
+        workspace_ids: list[UUID],
+        limit: int,
+        *,
+        budget: int | None = None,
+        min_score: float | None = None,
+        document_id: UUID | None = None,
+        include_superseded: bool = False,
+        as_of: date | None = None,
+        doc_category: str | None = None,
+        entity: str | None = None,
+        document_number: str | None = None,
+        effective_from: date | str | None = None,
+        effective_to: date | str | None = None,
+    ) -> RetrievalOutcome:
         if not workspace_ids:
             raise RetrievalUnavailable("A verified non-empty workspace scope is required")
         if len(workspace_ids) != len(set(workspace_ids)):
             raise RetrievalUnavailable("The workspace scope contains duplicate IDs")
 
         as_of = parse_as_of_date(as_of)
+        filters = build_document_filter(
+            doc_category=doc_category,
+            entity=entity,
+            document_number=document_number,
+            effective_from=effective_from,
+            effective_to=effective_to,
+        )
         effective_include_superseded = include_superseded or document_id is not None
         width = self._settings.section_expand_chunks
         cap = limit if budget is None else min(limit + width, budget)
         floor = self._settings.min_relevance_score if min_score is None else min_score
+        grounded_floor = max(self._settings.grounded_relevance_score, floor)
+        context_suffix = _filter_context_suffix(filters, as_of)
 
         try:
+            eligible_ids: set[UUID] | None = None
+            if filters.is_active:
+                async with self._sessions() as session:
+                    resolved = await resolve_filtered_document_ids(session, workspace_ids, filters)
+                eligible_ids = set() if resolved is None else resolved
+                if document_id is not None:
+                    eligible_ids &= {document_id}
+                if not eligible_ids:
+                    return RetrievalOutcome(
+                        sources=[],
+                        evidence_status="no_qualifying_evidence",
+                        abstention_reason=(
+                            f"No documents in scope matched the filters ({filters.describe()})."
+                        ),
+                        min_score_applied=floor,
+                        grounded_score_threshold=grounded_floor,
+                    )
+
             vector = await self._embed_query(query)
-            sources = await self._search_vectors(
+            fetch_kwargs: dict[str, Any] = {}
+            if eligible_ids is not None:
+                fetch_kwargs["eligible_document_ids"] = eligible_ids
+            rows = await self._fetch_vector_rows(
                 vector,
                 workspace_ids,
                 limit,
-                min_score=floor,
                 document_id=document_id,
                 include_superseded=effective_include_superseded,
                 as_of=as_of,
+                **fetch_kwargs,
             )
+            raw_count = len(rows)
+            top_raw_score = max(
+                (float(row["score"]) for row in rows if math.isfinite(float(row["score"]))),
+                default=None,
+            )
+            sources = self._validated_sources(rows, min_score=floor)
+            below_floor_count = raw_count - len(sources)
+
+            if not sources:
+                if raw_count > 0:
+                    highest = f"{top_raw_score:.2f}" if top_raw_score is not None else "unknown"
+                    abstention_reason = (
+                        f"All {raw_count} candidate passage(s) scored below the minimum "
+                        f"relevance floor ({floor:.2f}; highest was {highest})"
+                        f"{context_suffix}."
+                    )
+                else:
+                    abstention_reason = (
+                        "No qualifying passages were found in the scoped documents"
+                        f"{context_suffix}."
+                    )
+                return RetrievalOutcome(
+                    sources=[],
+                    evidence_status="no_qualifying_evidence",
+                    abstention_reason=abstention_reason,
+                    top_score=top_raw_score,
+                    below_floor_count=below_floor_count,
+                    min_score_applied=floor,
+                    grounded_score_threshold=grounded_floor,
+                )
+
+            top_score = max(source.score for source in sources)
             completed = await self._complete_sections(
                 sources,
                 workspace_ids,
@@ -441,10 +567,32 @@ class ContextRetriever:
                 document_id=document_id,
                 include_superseded=effective_include_superseded,
                 as_of=as_of,
+                eligible_document_ids=eligible_ids,
             )
             room = max(0, cap - len(sources))
             selected = sources + completed[:room]
-            return await self._attach_signals(selected, as_of=as_of)
+            attached = await self._attach_signals(selected, as_of=as_of)
+
+            evidence_status: EvidenceStatus
+            grounded_reason: str | None
+            if top_score >= grounded_floor:
+                evidence_status = "grounded"
+                grounded_reason = None
+            else:
+                evidence_status = "low_confidence_only"
+                grounded_reason = (
+                    f"Highest semantic match ({top_score:.2f}) is below the calibrated "
+                    f"grounding floor ({grounded_floor:.2f}); verify carefully before answering."
+                )
+            return RetrievalOutcome(
+                sources=attached,
+                evidence_status=evidence_status,
+                abstention_reason=grounded_reason,
+                top_score=top_score,
+                below_floor_count=below_floor_count,
+                min_score_applied=floor,
+                grounded_score_threshold=grounded_floor,
+            )
         except (
             EmbeddingProviderError,
             httpx.HTTPError,
@@ -549,6 +697,7 @@ class ContextRetriever:
         *,
         include_superseded: bool = False,
         as_of: date | None = None,
+        eligible_document_ids: set[UUID] | None = None,
     ) -> list[ContextSource]:
         bm25_query = " ".join(BM25_QUERY_RE.findall(query.lower()))
         if not bm25_query:
@@ -565,6 +714,8 @@ class ContextRetriever:
         )
         if document_id is not None:
             statement = statement.where(DocumentChunk.document_id == document_id)
+        if eligible_document_ids is not None:
+            statement = statement.where(DocumentChunk.document_id.in_(eligible_document_ids))
         try:
             async with self._sessions() as session:
                 rows = (await session.execute(statement)).all()
@@ -582,7 +733,42 @@ class ContextRetriever:
         document_id: UUID | None = None,
         include_superseded: bool = False,
         as_of: date | None = None,
+        doc_category: str | None = None,
+        entity: str | None = None,
+        document_number: str | None = None,
+        effective_from: date | str | None = None,
+        effective_to: date | str | None = None,
     ) -> list[ContextSource]:
+        outcome = await self.search_text_with_outcome(
+            query,
+            workspace_ids,
+            limit,
+            document_id=document_id,
+            include_superseded=include_superseded,
+            as_of=as_of,
+            doc_category=doc_category,
+            entity=entity,
+            document_number=document_number,
+            effective_from=effective_from,
+            effective_to=effective_to,
+        )
+        return outcome.sources
+
+    async def search_text_with_outcome(
+        self,
+        query: str,
+        workspace_ids: list[UUID],
+        limit: int,
+        *,
+        document_id: UUID | None = None,
+        include_superseded: bool = False,
+        as_of: date | None = None,
+        doc_category: str | None = None,
+        entity: str | None = None,
+        document_number: str | None = None,
+        effective_from: date | str | None = None,
+        effective_to: date | str | None = None,
+    ) -> RetrievalOutcome:
         if not workspace_ids:
             raise RetrievalUnavailable("A verified non-empty workspace scope is required")
         if len(workspace_ids) != len(set(workspace_ids)):
@@ -591,41 +777,91 @@ class ContextRetriever:
             raise RetrievalUnavailable("A non-empty text query is required")
 
         as_of = parse_as_of_date(as_of)
-        effective_include_superseded = include_superseded or document_id is not None
-        pattern = f"%{escape_like(query)}%"
-        statement = (
-            self._text_select(
-                workspace_ids,
-                include_superseded=effective_include_superseded,
-                as_of=as_of,
-            )
-            .where(DocumentChunk.text.ilike(pattern, escape="\\"))
-            .order_by(
-                case((DocumentChunk.text.like(pattern, escape="\\"), 0), else_=1),
-                DocumentChunk.document_id,
-                DocumentChunk.ordinal,
-            )
-            .limit(limit)
+        filters = build_document_filter(
+            doc_category=doc_category,
+            entity=entity,
+            document_number=document_number,
+            effective_from=effective_from,
+            effective_to=effective_to,
         )
-        if document_id is not None:
-            statement = statement.where(DocumentChunk.document_id == document_id)
+        effective_include_superseded = include_superseded or document_id is not None
+        context_suffix = _filter_context_suffix(filters, as_of)
 
         try:
+            eligible_ids: set[UUID] | None = None
+            if filters.is_active:
+                async with self._sessions() as session:
+                    resolved = await resolve_filtered_document_ids(session, workspace_ids, filters)
+                eligible_ids = set() if resolved is None else resolved
+                if document_id is not None:
+                    eligible_ids &= {document_id}
+                if not eligible_ids:
+                    return RetrievalOutcome(
+                        sources=[],
+                        evidence_status="no_qualifying_evidence",
+                        abstention_reason=(
+                            f"No documents in scope matched the filters ({filters.describe()})."
+                        ),
+                    )
+
+            pattern = f"%{escape_like(query)}%"
+            statement = (
+                self._text_select(
+                    workspace_ids,
+                    include_superseded=effective_include_superseded,
+                    as_of=as_of,
+                )
+                .where(DocumentChunk.text.ilike(pattern, escape="\\"))
+                .order_by(
+                    case((DocumentChunk.text.like(pattern, escape="\\"), 0), else_=1),
+                    DocumentChunk.document_id,
+                    DocumentChunk.ordinal,
+                )
+                .limit(limit)
+            )
+            if document_id is not None:
+                statement = statement.where(DocumentChunk.document_id == document_id)
+            if eligible_ids is not None:
+                statement = statement.where(DocumentChunk.document_id.in_(eligible_ids))
+
             async with self._sessions() as session:
                 rows = (await session.execute(statement)).all()
-        except (SQLAlchemyError, IndexError, KeyError, TypeError, ValueError) as exc:
-            raise RetrievalUnavailable("Scoped text search failed validation") from exc
-        sources = self._text_sources(rows)
-        if not sources and await self._has_bm25():
-            sources = await self._bm25_search_text(
-                query,
-                workspace_ids,
-                document_id,
-                limit,
-                include_superseded=effective_include_superseded,
-                as_of=as_of,
+            sources = self._text_sources(rows)
+            if not sources and await self._has_bm25():
+                sources = await self._bm25_search_text(
+                    query,
+                    workspace_ids,
+                    document_id,
+                    limit,
+                    include_superseded=effective_include_superseded,
+                    as_of=as_of,
+                    eligible_document_ids=eligible_ids,
+                )
+            if not sources:
+                return RetrievalOutcome(
+                    sources=[],
+                    evidence_status="no_qualifying_evidence",
+                    abstention_reason=(
+                        f"No chunk contains the literal text {query!r} or enough of its terms"
+                        f"{context_suffix}."
+                    ),
+                )
+            attached = await self._attach_signals(sources, as_of=as_of)
+            return RetrievalOutcome(
+                sources=attached,
+                evidence_status="grounded",
+                top_score=1.0,
             )
-        return await self._attach_signals(sources, as_of=as_of)
+        except (
+            EmbeddingProviderError,
+            httpx.HTTPError,
+            SQLAlchemyError,
+            IndexError,
+            KeyError,
+            TypeError,
+            ValueError,
+        ) as exc:
+            raise RetrievalUnavailable("Scoped text search failed validation") from exc
 
     async def _embed_query(self, query: str) -> list[float]:
         key = (
@@ -685,7 +921,11 @@ class ContextRetriever:
         document_id: UUID | None,
         include_superseded: bool = False,
         as_of: date | None = None,
+        eligible_document_ids: set[UUID] | None = None,
     ) -> list[ContextSource]:
+        fetch_kwargs: dict[str, Any] = {}
+        if eligible_document_ids is not None:
+            fetch_kwargs["eligible_document_ids"] = eligible_document_ids
         rows = await self._fetch_vector_rows(
             vector,
             workspace_ids,
@@ -693,6 +933,7 @@ class ContextRetriever:
             document_id=document_id,
             include_superseded=include_superseded,
             as_of=as_of,
+            **fetch_kwargs,
         )
         return self._validated_sources(rows, min_score=min_score)
 
@@ -705,8 +946,16 @@ class ContextRetriever:
         document_id: UUID | None,
         include_superseded: bool = False,
         as_of: date | None = None,
+        eligible_document_ids: set[UUID] | None = None,
     ) -> list[RowMapping]:
         as_of = parse_as_of_date(as_of)
+        filter_document_ids_active = eligible_document_ids is not None
+        eligible_ids = list(eligible_document_ids or ())
+        if not eligible_ids:
+            # The expanding ``IN`` must never be empty; the sentinel cannot
+            # match a real document, and the flag short-circuits the predicate
+            # when no metadata filter is in play.
+            eligible_ids = [UUID(int=0)]
         candidate_limit = min(
             max(limit * self._settings.retrieval_candidate_multiplier, 32),
             1_000,
@@ -739,6 +988,8 @@ class ContextRetriever:
                     "embedding_model": self._settings.embedding_model,
                     "embedding_dimensions": self._settings.embedding_dimensions,
                     "document_id": document_id,
+                    "eligible_document_ids": eligible_ids,
+                    "filter_document_ids_active": filter_document_ids_active,
                     "include_superseded": include_superseded,
                     "as_of": as_of,
                     "as_of_iso": as_of.isoformat() if as_of is not None else None,
@@ -814,6 +1065,7 @@ class ContextRetriever:
         document_id: UUID | None,
         include_superseded: bool = False,
         as_of: date | None = None,
+        eligible_document_ids: set[UUID] | None = None,
     ) -> list[ContextSource]:
         anchors = section_anchors(sources)
         width = self._settings.section_expand_chunks
@@ -891,6 +1143,8 @@ class ContextRetriever:
         )
         if document_id is not None:
             statement = statement.where(DocumentChunk.document_id == document_id)
+        if eligible_document_ids is not None:
+            statement = statement.where(DocumentChunk.document_id.in_(eligible_document_ids))
 
         async with self._sessions() as session:
             result = await session.execute(statement)

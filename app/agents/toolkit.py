@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from datetime import date
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import UUID
 
 from anyio import to_thread
@@ -22,6 +22,8 @@ from app.db.models import (
     Workspace,
     WorkspaceMembership,
 )
+from app.documents.intelligence import DOC_CATEGORIES, DOC_CATEGORY_SET
+from app.documents.version_temporal import parse_as_of_date
 from app.documents.versions import load_document_version_detail
 from app.infrastructure.storage import ObjectNotFoundError, ObjectTooLargeError, StorageError
 from app.mcp.auth import McpPrincipal
@@ -42,6 +44,7 @@ from app.mcp.schemas import (
     DocumentItem,
     DocumentLinkOutput,
     DocumentOutlineOutput,
+    EvidenceStatus,
     FindDocumentsOutput,
     FindRelatedDocumentsOutput,
     ListImagesOutput,
@@ -250,6 +253,159 @@ def _row_query_output(outcome: RowQueryResult) -> QueryRowsOutput:
     )
 
 
+_EVIDENCE_STATUSES = frozenset({"grounded", "low_confidence_only", "no_qualifying_evidence"})
+
+
+def _evidence_status(raw: Any, *, has_sources: bool) -> EvidenceStatus:
+    """Trust a retriever's status when it is one of ours, else derive it."""
+    if raw in _EVIDENCE_STATUSES:
+        return cast(EvidenceStatus, raw)
+    return "grounded" if has_sources else "no_qualifying_evidence"
+
+
+def _clean_filter_text(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    return cleaned or None
+
+
+def _validated_filters(
+    *,
+    doc_category: str | None = None,
+    entity: str | None = None,
+    document_number: str | None = None,
+    effective_from: date | None = None,
+    effective_to: date | None = None,
+) -> dict[str, Any]:
+    """Normalize the typed document filters, or reject them for the model.
+
+    The messages are addressed to the calling model so a bad category or an
+    inverted date range produces a retry with corrected arguments instead of a
+    failed run. ``app.documents.filters`` repeats these checks where it builds
+    the SQL predicate; doing them here keeps the MCP and harness surfaces
+    consistent even when a retriever stub does not go through it.
+    """
+    category = _clean_filter_text(doc_category)
+    if category is not None and category not in DOC_CATEGORY_SET:
+        raise ToolRejection(
+            f"Unknown doc_category {category!r}. Valid categories: {', '.join(DOC_CATEGORIES)}."
+        )
+    try:
+        start = parse_as_of_date(effective_from)
+        end = parse_as_of_date(effective_to)
+    except ValueError as exc:
+        raise ToolRejection(
+            "effective_from and effective_to must be ISO dates in YYYY-MM-DD format."
+        ) from exc
+    if start is not None and end is not None and start > end:
+        raise ToolRejection("effective_from must be on or before effective_to.")
+    return {
+        "doc_category": category,
+        "entity": _clean_filter_text(entity),
+        "document_number": _clean_filter_text(document_number),
+        "effective_from": start,
+        "effective_to": end,
+    }
+
+
+def _filter_kwargs(filters: dict[str, Any]) -> dict[str, Any]:
+    """Only the filters actually set, so legacy retriever stubs still accept the call."""
+    return {name: value for name, value in filters.items() if value is not None}
+
+
+def _filter_output(filters: dict[str, Any]) -> dict[str, Any]:
+    """The applied filters as the JSON-safe fields both output schemas share."""
+    start = filters["effective_from"]
+    end = filters["effective_to"]
+    return {
+        "doc_category": filters["doc_category"],
+        "entity": filters["entity"],
+        "document_number": filters["document_number"],
+        "effective_from": start.isoformat() if start is not None else None,
+        "effective_to": end.isoformat() if end is not None else None,
+    }
+
+
+def _criteria_text(
+    filters: dict[str, Any],
+    *,
+    as_of: date | None = None,
+    pattern: str | None = None,
+) -> str | None:
+    """A compact, human-readable list of what a query was narrowed by."""
+    parts: list[str] = []
+    if pattern:
+        parts.append(f"pattern={pattern!r}")
+    if filters["doc_category"]:
+        parts.append(f"doc_category={filters['doc_category']}")
+    if filters["entity"]:
+        parts.append(f"entity={filters['entity']!r}")
+    if filters["document_number"]:
+        parts.append(f"document_number={filters['document_number']!r}")
+    if filters["effective_from"] is not None:
+        parts.append(f"effective_from={filters['effective_from'].isoformat()}")
+    if filters["effective_to"] is not None:
+        parts.append(f"effective_to={filters['effective_to'].isoformat()}")
+    if as_of is not None:
+        parts.append(f"as_of={as_of.isoformat()}")
+    return ", ".join(parts) if parts else None
+
+
+def _score_text(
+    *,
+    top_score: float | None,
+    min_score_applied: float | None,
+    grounded_score_threshold: float | None,
+) -> str | None:
+    parts: list[str] = []
+    if top_score is not None:
+        parts.append(f"top_score={top_score:.3f}")
+    if min_score_applied is not None:
+        parts.append(f"min_score_applied={min_score_applied:.3f}")
+    if grounded_score_threshold is not None:
+        parts.append(f"grounded_score_threshold={grounded_score_threshold:.3f}")
+    return " ".join(parts) if parts else None
+
+
+def _low_confidence_banner(
+    *,
+    top_score: float | None,
+    grounded_score_threshold: float | None,
+    reason: str | None,
+) -> str:
+    scores = _score_text(
+        top_score=top_score,
+        min_score_applied=None,
+        grounded_score_threshold=grounded_score_threshold,
+    )
+    detail = f" ({scores})" if scores else ""
+    why = reason or "the matches are below the calibrated grounding floor"
+    return (
+        f"[evidence_status=low_confidence_only] Weak evidence: {why}{detail}. "
+        "These passages are for locating text only: verify every claim inside the "
+        "cited source, and do not overclaim or extrapolate beyond it."
+    )
+
+
+def _outcome_method(retriever: Any, outcome_name: str, legacy_name: str) -> Any:
+    """The outcome-returning method when it is safe to call, else ``None``.
+
+    Test stubs subclass the real retriever but override only the legacy method
+    and skip ``__init__``; after the outcome method lands on the base class an
+    inherited copy would run against an uninitialized instance. When the class
+    overrides the legacy method but not the outcome one, the stub speaks the
+    legacy protocol, so the caller falls back to it.
+    """
+    method = getattr(retriever, outcome_name, None)
+    if method is None:
+        return None
+    own = type(retriever).__dict__
+    if legacy_name in own and outcome_name not in own:
+        return None
+    return method
+
+
 def _format_served_context(
     sources: list[ContextSource],
     *,
@@ -352,34 +508,111 @@ class AgentToolKit:
         min_score: float | None = None,
         include_superseded: bool = False,
         as_of: date | None = None,
+        doc_category: str | None = None,
+        entity: str | None = None,
+        document_number: str | None = None,
+        effective_from: date | None = None,
+        effective_to: date | None = None,
         start_index: int = 1,
         citations: CitationIndex | None = None,
     ) -> ToolOutcome:
         as_of_text = as_of.isoformat() if as_of is not None else None
+        filters = _validated_filters(
+            doc_category=doc_category,
+            entity=entity,
+            document_number=document_number,
+            effective_from=effective_from,
+            effective_to=effective_to,
+        )
+        output_filters = _filter_output(filters)
+        criteria = _criteria_text(filters, as_of=as_of)
         scope = self._scope(workspace_id)
         if not scope:
+            reason = "No searchable workspace is in scope for this API key."
             return ToolOutcome(
-                text="No searchable workspace is in scope for this API key.",
-                structured=SearchChunksOutput(query=query, chunks=[], as_of=as_of_text),
+                text=reason,
+                structured=SearchChunksOutput(
+                    query=query,
+                    chunks=[],
+                    as_of=as_of_text,
+                    evidence_status="no_qualifying_evidence",
+                    abstention_reason=reason,
+                    **output_filters,
+                ),
             )
-        sources = await self._runtime.retriever.retrieve(
-            query,
-            scope,
-            limit,
-            budget=self._runtime.settings.max_context_sources,
-            min_score=min_score,
-            document_id=document_id,
-            include_superseded=include_superseded,
-            as_of=as_of,
-        )
-        if not sources:
+        retriever = self._runtime.retriever
+        call_kwargs: dict[str, Any] = {
+            "budget": self._runtime.settings.max_context_sources,
+            "min_score": min_score,
+            "document_id": document_id,
+            "include_superseded": include_superseded,
+            "as_of": as_of,
+            **_filter_kwargs(filters),
+        }
+        top_score: float | None = None
+        min_score_applied: float | None = None
+        grounded_threshold: float | None = None
+        abstention_reason: str | None = None
+        outcome_method = _outcome_method(retriever, "retrieve_with_outcome", "retrieve")
+        if outcome_method is not None:
+            try:
+                outcome = await outcome_method(query, scope, limit, **call_kwargs)
+            except ValueError as exc:
+                raise ToolRejection(str(exc)) from exc
+            sources = list(getattr(outcome, "sources", ()) or ())
+            status = _evidence_status(
+                getattr(outcome, "evidence_status", None), has_sources=bool(sources)
+            )
+            abstention_reason = getattr(outcome, "abstention_reason", None)
+            top_score = getattr(outcome, "top_score", None)
+            min_score_applied = getattr(outcome, "min_score_applied", None)
+            grounded_threshold = getattr(outcome, "grounded_score_threshold", None)
+        else:
+            try:
+                sources = list(await retriever.retrieve(query, scope, limit, **call_kwargs))
+            except ValueError as exc:
+                raise ToolRejection(str(exc)) from exc
+            status = "grounded" if sources else "no_qualifying_evidence"
+            if sources:
+                top_score = max(float(source.score) for source in sources)
+            min_score_applied = min_score
+        if not sources and status != "no_qualifying_evidence":
+            status = "no_qualifying_evidence"
+        if status == "no_qualifying_evidence":
+            reason = abstention_reason or "No relevant source matched the query."
+            base = (
+                f"No relevant sources were found as of {as_of_text}."
+                if as_of_text is not None
+                else "No relevant sources were found."
+            )
+            details = [f"reason: {reason}"]
+            if criteria:
+                details.append(f"criteria: {criteria}")
+            scores = _score_text(
+                top_score=top_score,
+                min_score_applied=min_score_applied,
+                grounded_score_threshold=grounded_threshold,
+            )
+            if scores:
+                details.append(scores)
             return ToolOutcome(
                 text=(
-                    f"No relevant sources were found as of {as_of_text}."
-                    if as_of_text is not None
-                    else "No relevant sources were found."
+                    f"{base} [evidence_status=no_qualifying_evidence] "
+                    + "; ".join(details)
+                    + ". This is a verified 0-match result: do not speculate or cite "
+                    "unrelated passages."
                 ),
-                structured=SearchChunksOutput(query=query, chunks=[], as_of=as_of_text),
+                structured=SearchChunksOutput(
+                    query=query,
+                    chunks=[],
+                    as_of=as_of_text,
+                    evidence_status="no_qualifying_evidence",
+                    abstention_reason=reason,
+                    top_score=top_score,
+                    min_score_applied=min_score_applied,
+                    grounded_score_threshold=grounded_threshold,
+                    **output_filters,
+                ),
             )
         body, indices = _format_served_context(
             sources, start_index=start_index, citations=citations
@@ -388,6 +621,15 @@ class AgentToolKit:
         for extra_hint in (navigation_hint(sources, indices), version_hint(sources, indices)):
             if extra_hint:
                 parts.append(extra_hint)
+        if status == "low_confidence_only":
+            parts.insert(
+                0,
+                _low_confidence_banner(
+                    top_score=top_score,
+                    grounded_score_threshold=grounded_threshold,
+                    reason=abstention_reason,
+                ),
+            )
         return ToolOutcome(
             text="\n\n".join(parts),
             sources=_served_sources(sources, indices),
@@ -395,6 +637,12 @@ class AgentToolKit:
                 query=query,
                 chunks=_chunk_items(sources, indices),
                 as_of=as_of_text,
+                evidence_status=status,
+                abstention_reason=abstention_reason,
+                top_score=top_score,
+                min_score_applied=min_score_applied,
+                grounded_score_threshold=grounded_threshold,
+                **output_filters,
             ),
         )
 
@@ -407,33 +655,96 @@ class AgentToolKit:
         document_id: UUID | None = None,
         include_superseded: bool = False,
         as_of: date | None = None,
+        doc_category: str | None = None,
+        entity: str | None = None,
+        document_number: str | None = None,
+        effective_from: date | None = None,
+        effective_to: date | None = None,
         start_index: int = 1,
         citations: CitationIndex | None = None,
     ) -> ToolOutcome:
         as_of_text = as_of.isoformat() if as_of is not None else None
+        filters = _validated_filters(
+            doc_category=doc_category,
+            entity=entity,
+            document_number=document_number,
+            effective_from=effective_from,
+            effective_to=effective_to,
+        )
+        output_filters = _filter_output(filters)
+        criteria = _criteria_text(filters, as_of=as_of)
         scope = self._scope(workspace_id)
         if not scope:
+            reason = "No searchable workspace is in scope for this API key."
             return ToolOutcome(
-                text="No searchable workspace is in scope for this API key.",
-                structured=SearchChunksOutput(query=query, chunks=[], as_of=as_of_text),
+                text=reason,
+                structured=SearchChunksOutput(
+                    query=query,
+                    chunks=[],
+                    as_of=as_of_text,
+                    evidence_status="no_qualifying_evidence",
+                    abstention_reason=reason,
+                    **output_filters,
+                ),
             )
-        sources = await self._runtime.retriever.search_text(
-            query,
-            scope,
-            limit,
-            document_id=document_id,
-            include_superseded=include_superseded,
-            as_of=as_of,
-        )
-        if not sources:
+        retriever = self._runtime.retriever
+        call_kwargs: dict[str, Any] = {
+            "document_id": document_id,
+            "include_superseded": include_superseded,
+            "as_of": as_of,
+            **_filter_kwargs(filters),
+        }
+        abstention_reason: str | None = None
+        outcome_method = _outcome_method(retriever, "search_text_with_outcome", "search_text")
+        if outcome_method is not None:
+            try:
+                outcome = await outcome_method(query, scope, limit, **call_kwargs)
+            except ValueError as exc:
+                raise ToolRejection(str(exc)) from exc
+            sources = list(getattr(outcome, "sources", ()) or ())
+            status = _evidence_status(
+                getattr(outcome, "evidence_status", None), has_sources=bool(sources)
+            )
+            abstention_reason = getattr(outcome, "abstention_reason", None)
+            top_score = getattr(outcome, "top_score", None)
+            min_score_applied = getattr(outcome, "min_score_applied", None)
+            grounded_threshold = getattr(outcome, "grounded_score_threshold", None)
+        else:
+            try:
+                sources = list(await retriever.search_text(query, scope, limit, **call_kwargs))
+            except ValueError as exc:
+                raise ToolRejection(str(exc)) from exc
+            status = "grounded" if sources else "no_qualifying_evidence"
+            top_score = max((float(source.score) for source in sources), default=None)
+            min_score_applied = None
+            grounded_threshold = None
+        if not sources and status != "no_qualifying_evidence":
+            status = "no_qualifying_evidence"
+        if status == "no_qualifying_evidence":
             as_of_note = f" as of {as_of_text}" if as_of_text is not None else ""
+            reason = abstention_reason or "No chunk contains the literal text or its terms."
+            details = [f"reason: {reason}"]
+            if criteria:
+                details.append(f"criteria: {criteria}")
             return ToolOutcome(
                 text=(
                     f"No chunk contains the literal text {query!r} or enough "
                     f"of its terms{as_of_note}. This search is lexical; use search_context "
-                    "for a paraphrase."
+                    f"for a paraphrase. [evidence_status=no_qualifying_evidence] "
+                    + "; ".join(details)
+                    + "."
                 ),
-                structured=SearchChunksOutput(query=query, chunks=[], as_of=as_of_text),
+                structured=SearchChunksOutput(
+                    query=query,
+                    chunks=[],
+                    as_of=as_of_text,
+                    evidence_status="no_qualifying_evidence",
+                    abstention_reason=reason,
+                    top_score=top_score,
+                    min_score_applied=min_score_applied,
+                    grounded_score_threshold=grounded_threshold,
+                    **output_filters,
+                ),
             )
         body, indices = _format_served_context(
             sources, start_index=start_index, citations=citations
@@ -442,6 +753,15 @@ class AgentToolKit:
         v_hint = version_hint(sources, indices)
         if v_hint:
             parts.append(v_hint)
+        if status == "low_confidence_only":
+            parts.insert(
+                0,
+                _low_confidence_banner(
+                    top_score=top_score,
+                    grounded_score_threshold=grounded_threshold,
+                    reason=abstention_reason,
+                ),
+            )
         return ToolOutcome(
             text="\n\n".join(parts),
             sources=_served_sources(sources, indices),
@@ -449,6 +769,12 @@ class AgentToolKit:
                 query=query,
                 chunks=_chunk_items(sources, indices),
                 as_of=as_of_text,
+                evidence_status=status,
+                abstention_reason=abstention_reason,
+                top_score=top_score,
+                min_score_applied=min_score_applied,
+                grounded_score_threshold=grounded_threshold,
+                **output_filters,
             ),
         )
 
@@ -631,9 +957,22 @@ class AgentToolKit:
         workspace_id: UUID | None = None,
         limit: int = 20,
         as_of: date | None = None,
+        doc_category: str | None = None,
+        entity: str | None = None,
+        document_number: str | None = None,
+        effective_from: date | None = None,
+        effective_to: date | None = None,
     ) -> str:
         result = await self.find_documents_structured(
-            pattern=pattern, workspace_id=workspace_id, limit=limit, as_of=as_of
+            pattern=pattern,
+            workspace_id=workspace_id,
+            limit=limit,
+            as_of=as_of,
+            doc_category=doc_category,
+            entity=entity,
+            document_number=document_number,
+            effective_from=effective_from,
+            effective_to=effective_to,
         )
         return result.text
 
@@ -644,20 +983,55 @@ class AgentToolKit:
         workspace_id: UUID | None = None,
         limit: int = 20,
         as_of: date | None = None,
+        doc_category: str | None = None,
+        entity: str | None = None,
+        document_number: str | None = None,
+        effective_from: date | None = None,
+        effective_to: date | None = None,
     ) -> StructuredResult[FindDocumentsOutput]:
         as_of_text = as_of.isoformat() if as_of is not None else None
+        filters = _validated_filters(
+            doc_category=doc_category,
+            entity=entity,
+            document_number=document_number,
+            effective_from=effective_from,
+            effective_to=effective_to,
+        )
+        output_filters = _filter_output(filters)
         scope = self._scope(workspace_id)
         if not scope:
+            scope_reason = "No searchable workspace is in scope for this API key."
             return StructuredResult(
-                text="No searchable workspace is in scope for this API key.",
+                text=scope_reason,
                 structured=FindDocumentsOutput(
-                    pattern=pattern, total=0, documents=[], as_of=as_of_text
+                    pattern=pattern,
+                    total=0,
+                    documents=[],
+                    as_of=as_of_text,
+                    evidence_status="no_qualifying_evidence",
+                    abstention_reason=scope_reason,
+                    **output_filters,
                 ),
             )
         async with self._runtime.session_factory() as session:
-            summaries, total = await search_documents(
-                session, scope, pattern=pattern, limit=limit, as_of=as_of
-            )
+            try:
+                summaries, total = await search_documents(
+                    session,
+                    scope,
+                    pattern=pattern,
+                    limit=limit,
+                    as_of=as_of,
+                    **_filter_kwargs(filters),
+                )
+            except ValueError as exc:
+                raise ToolRejection(str(exc)) from exc
+        criteria = _criteria_text(filters, as_of=as_of, pattern=pattern)
+        if summaries:
+            abstention: str | None = None
+        elif criteria:
+            abstention = f"No document matched {criteria}."
+        else:
+            abstention = "No documents are in scope for this API key."
         return StructuredResult(
             text=format_documents(
                 summaries,
@@ -665,12 +1039,20 @@ class AgentToolKit:
                 pattern=pattern,
                 queryable=self.row_queries,
                 as_of=as_of,
+                doc_category=filters["doc_category"],
+                entity=filters["entity"],
+                document_number=filters["document_number"],
+                effective_from=filters["effective_from"],
+                effective_to=filters["effective_to"],
             ),
             structured=FindDocumentsOutput(
                 pattern=pattern,
                 total=total,
                 documents=[self._document_item(summary) for summary in summaries],
                 as_of=as_of_text,
+                evidence_status="grounded" if summaries else "no_qualifying_evidence",
+                abstention_reason=abstention,
+                **output_filters,
             ),
         )
 
@@ -712,6 +1094,8 @@ class AgentToolKit:
                 else None
             ),
             temporal_status=signal.temporal_status if signal is not None else None,
+            document_number=getattr(summary, "document_number", None),
+            effective_date=getattr(summary, "effective_date", None),
         )
 
     async def find_related_documents(

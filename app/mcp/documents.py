@@ -28,6 +28,29 @@ def _temporal_version_label(signal: DocumentVersionSignal) -> str | None:
     )
 
 
+def _filter_note(
+    *,
+    doc_category: str | None,
+    entity: str | None,
+    document_number: str | None,
+    effective_from: date | None,
+    effective_to: date | None,
+) -> str | None:
+    """One line naming the structured filters a listing was narrowed by."""
+    parts: list[str] = []
+    if doc_category:
+        parts.append(f"doc_category={doc_category}")
+    if entity:
+        parts.append(f"entity={entity!r}")
+    if document_number:
+        parts.append(f"document_number={document_number!r}")
+    if effective_from is not None:
+        parts.append(f"effective_from={effective_from.isoformat()}")
+    if effective_to is not None:
+        parts.append(f"effective_to={effective_to.isoformat()}")
+    return ", ".join(parts) if parts else None
+
+
 def format_documents(
     summaries: list[DocumentSummary],
     *,
@@ -35,18 +58,47 @@ def format_documents(
     pattern: str | None,
     queryable: bool = True,
     as_of: date | None = None,
+    doc_category: str | None = None,
+    entity: str | None = None,
+    document_number: str | None = None,
+    effective_from: date | None = None,
+    effective_to: date | None = None,
 ) -> str:
     as_of_note = f" as of {as_of.isoformat()}" if as_of is not None else ""
+    filters = _filter_note(
+        doc_category=doc_category,
+        entity=entity,
+        document_number=document_number,
+        effective_from=effective_from,
+        effective_to=effective_to,
+    )
     if not summaries:
-        if pattern:
-            return (
-                f"No document matching {pattern!r} (by filename or metadata) "
-                f"is in scope for this API key{as_of_note}.\n\n"
-            )
-        return f"No documents are in scope for this API key{as_of_note}.\n\n"
+        if filters is None:
+            # Byte-for-byte the pre-filter message: callers that pass no
+            # structured filters see exactly what they saw before.
+            if pattern:
+                return (
+                    f"No document matching {pattern!r} (by filename or metadata) "
+                    f"is in scope for this API key{as_of_note}.\n\n"
+                )
+            return f"No documents are in scope for this API key{as_of_note}.\n\n"
+        subject = (
+            f"No document matching {pattern!r} (by filename or metadata)"
+            if pattern
+            else "No document"
+        )
+        return (
+            f"{subject} matches the active filters ({filters}){as_of_note}.\n"
+            "[evidence_status=no_qualifying_evidence] Certified 0-match result: no "
+            "qualifying document exists for this request. Say that none was found "
+            "instead of guessing about documents outside it.\n\n"
+        )
 
     suffix = f" (as of {as_of.isoformat()})" if as_of is not None else ""
-    header = f"Documents matching {pattern!r}{suffix}:" if pattern else f"Documents{suffix}:"
+    header = f"Documents matching {pattern!r}{suffix}" if pattern else f"Documents{suffix}"
+    if filters is not None:
+        header += f" (filters: {filters})"
+    header += ":"
     lines = [header]
     for summary in summaries:
         details = [
@@ -68,6 +120,11 @@ def format_documents(
             details.append(f'type="{doc_kind}"')
         if summary.period_label:
             details.append(f'period="{summary.period_label}"')
+        document_number = getattr(summary, "document_number", None)
+        if document_number:
+            details.append(f'doc_number="{document_number}"')
+        if summary.effective_date:
+            details.append(f'effective="{summary.effective_date}"')
         if summary.version_signal is not None:
             sig = summary.version_signal
             temporal = _temporal_version_label(sig) if as_of is not None else None

@@ -20,6 +20,7 @@ __all__ = [
     "DocumentItem",
     "DocumentLinkOutput",
     "DocumentOutlineOutput",
+    "EvidenceStatus",
     "FindDocumentsOutput",
     "FindRelatedDocumentsOutput",
     "ListImagesOutput",
@@ -38,6 +39,12 @@ __all__ = [
     "VersionSiblingItem",
     "WorkspaceItem",
 ]
+
+#: How much qualifying evidence a retrieval tool actually found. ``grounded``
+#: means at least one source cleared the calibrated grounding floor;
+#: ``low_confidence_only`` means sources exist but only below it;
+#: ``no_qualifying_evidence`` is a certified 0-match outcome.
+EvidenceStatus = Literal["grounded", "low_confidence_only", "no_qualifying_evidence"]
 
 
 # --- Discovery & metadata ---------------------------------------------------
@@ -84,6 +91,8 @@ class DocumentItem(BaseModel):
     valid_from: str | None = None
     valid_to: str | None = None
     temporal_status: str | None = None
+    document_number: str | None = None
+    effective_date: str | None = None
 
 
 class FindDocumentsOutput(BaseModel):
@@ -93,6 +102,13 @@ class FindDocumentsOutput(BaseModel):
     total: int = 0
     documents: list[DocumentItem] = Field(default_factory=list)
     as_of: str | None = None
+    evidence_status: EvidenceStatus = "grounded"
+    abstention_reason: str | None = None
+    doc_category: str | None = None
+    entity: str | None = None
+    document_number: str | None = None
+    effective_from: str | None = None
+    effective_to: str | None = None
 
 
 class MatchedEntityItem(BaseModel):
@@ -346,6 +362,16 @@ class SearchChunksOutput(BaseModel):
     query: str
     chunks: list[ChunkItem] = Field(default_factory=list)
     as_of: str | None = None
+    evidence_status: EvidenceStatus = "grounded"
+    abstention_reason: str | None = None
+    top_score: float | None = None
+    min_score_applied: float | None = None
+    grounded_score_threshold: float | None = None
+    doc_category: str | None = None
+    entity: str | None = None
+    document_number: str | None = None
+    effective_from: str | None = None
+    effective_to: str | None = None
 
 
 class ReadDocumentOutput(BaseModel):

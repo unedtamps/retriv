@@ -17,6 +17,7 @@ from app.db.models import (
     ProcessingRun,
     Workspace,
 )
+from app.documents.filters import build_document_filter, resolve_filtered_document_ids
 from app.documents.version_temporal import parse_as_of_date
 from app.documents.versions import DocumentVersionSignal, load_workspace_version_signals
 from app.processing.service import derived_document_status
@@ -42,6 +43,7 @@ class DocumentSummary:
     primary_entities: tuple[str, ...] = ()
     period_label: str | None = None
     effective_date: str | None = None
+    document_number: str | None = None
     version_label: str | None = None
     version_signal: DocumentVersionSignal | None = None
 
@@ -136,11 +138,23 @@ async def find_documents(
     limit: int,
     include_superseded: bool = True,
     as_of: date | None = None,
+    doc_category: str | None = None,
+    entity: str | None = None,
+    document_number: str | None = None,
+    effective_from: date | str | None = None,
+    effective_to: date | str | None = None,
 ) -> tuple[list[DocumentSummary], int]:
     if not workspace_ids:
         return [], 0
 
     as_of = parse_as_of_date(as_of)
+    filters = build_document_filter(
+        doc_category=doc_category,
+        entity=entity,
+        document_number=document_number,
+        effective_from=effective_from,
+        effective_to=effective_to,
+    )
     condition = (
         DocumentWorkspace.workspace_id.in_(workspace_ids)
         & DocumentWorkspace.deleted_at.is_(None)
@@ -172,6 +186,12 @@ async def find_documents(
         )
         .where(condition)
     )
+
+    if filters.is_active:
+        eligible_ids = await resolve_filtered_document_ids(session, workspace_ids, filters)
+        if not eligible_ids:
+            return [], 0
+        statement = statement.where(Document.id.in_(eligible_ids))
 
     if as_of is not None:
         # Bitemporal point-in-time takes precedence over is_latest and
@@ -247,6 +267,7 @@ async def find_documents(
             primary_entities=_entity_display_names(profile),
             period_label=profile.period_label if profile is not None else None,
             effective_date=profile.effective_date if profile is not None else None,
+            document_number=profile.document_number if profile is not None else None,
             version_label=profile.version_label if profile is not None else None,
             version_signal=signals.get((link.workspace_id, document.id)),
         )
