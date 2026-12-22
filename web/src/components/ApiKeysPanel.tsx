@@ -52,7 +52,7 @@ export function ApiKeysPanel({ onUnauthorized, onNotice }: ApiKeysPanelProps) {
       await api.revokeApiKey(revokeTarget.id)
       setRevokeTarget(null)
       keys.reload()
-      onNotice(`API key "${revokeTarget.name}" revoked. It cannot be used from now on.`)
+      onNotice(`API key "${revokeTarget.name}" revoked.`)
     } catch (caught) {
       if (isUnauthorized(caught)) onUnauthorized()
       else onNotice(getErrorMessage(caught), 'error')
@@ -71,13 +71,6 @@ export function ApiKeysPanel({ onUnauthorized, onNotice }: ApiKeysPanelProps) {
         id="api-keys-title"
         eyebrow="Programmatic access"
         title="API keys"
-        description={
-          <>
-            A key authenticates MCP clients at <code className="font-mono text-[0.85em]">/mcp</code>.
-            It carries your identity, not a fixed scope: your current workspace memberships
-            are checked on every call, so access changes take effect immediately.
-          </>
-        }
         actions={
           <button
             type="button"
@@ -102,7 +95,6 @@ export function ApiKeysPanel({ onUnauthorized, onNotice }: ApiKeysPanelProps) {
         <EmptyState
           icon={<KeyRound aria-hidden="true" size={20} />}
           title="No API keys yet"
-          description="Create one to let an MCP client such as Claude Code or Codex search your workspaces and query row data on your behalf."
         />
       ) : (
         <div className="divide-y divide-line">
@@ -143,7 +135,6 @@ export function ApiKeysPanel({ onUnauthorized, onNotice }: ApiKeysPanelProps) {
         open={createOpen}
         title="Create API key"
         eyebrow="MCP access"
-        description="The key is shown once, right after it is created. Give it a name you will recognise later."
         preventBackdropClose={creating}
         onClose={() => setCreateOpen(false)}
       >
@@ -186,7 +177,7 @@ export function ApiKeysPanel({ onUnauthorized, onNotice }: ApiKeysPanelProps) {
         open={revealed !== null}
         title="API key created"
         eyebrow="One-time display"
-        description="Store this key now. Only its hash is saved, so it cannot be shown again."
+        description="Shown once. Copy it now."
         preventBackdropClose
         onClose={() => setRevealed(null)}
       >
@@ -204,8 +195,7 @@ export function ApiKeysPanel({ onUnauthorized, onNotice }: ApiKeysPanelProps) {
               <code className="font-mono text-[0.85em]">
                 Authorization: Bearer &lt;key&gt;
               </code>{' '}
-              when connecting an MCP client to{' '}
-              <code className="font-mono text-[0.85em]">/mcp</code>.
+              to <code className="font-mono text-[0.85em]">/mcp</code>.
             </p>
             <DialogActions>
               <button
@@ -227,7 +217,7 @@ export function ApiKeysPanel({ onUnauthorized, onNotice }: ApiKeysPanelProps) {
         description={
           revokeTarget === null
             ? ''
-            : `"${revokeTarget.name}" stops working immediately. Any MCP client using it will be rejected on its next request. This cannot be undone.`
+            : `"${revokeTarget.name}" stops working immediately. This cannot be undone.`
         }
         confirmLabel="Revoke key"
         destructive

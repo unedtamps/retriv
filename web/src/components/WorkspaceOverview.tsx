@@ -68,7 +68,7 @@ function StatPane({
 }: {
   label: string
   value: string
-  meta: string
+  meta?: string
   loading?: boolean
   tone?: 'default' | 'danger' | 'accent'
 }) {
@@ -84,7 +84,11 @@ function StatPane({
           {value}
         </p>
       )}
-      <p className="mt-1.5 truncate text-xs text-ink-faint">{loading ? 'Loading…' : meta}</p>
+      {loading ? (
+        <p className="mt-1.5 truncate text-xs text-ink-faint">Loading…</p>
+      ) : meta === undefined ? null : (
+        <p className="mt-1.5 truncate text-xs text-ink-faint">{meta}</p>
+      )}
     </div>
   )
 }
@@ -203,11 +207,11 @@ export function WorkspaceOverview({
             <h1 className="mt-1.5 truncate text-xl font-semibold tracking-[-0.02em] text-ink">
               {workspace.name}
             </h1>
-            <p className="mt-1.5 max-w-2xl text-sm leading-6 text-ink-muted">
-              {restricted
-                ? 'This workspace is visible in the catalogue, but its documents and context are available only to members.'
-                : workspace.description ?? 'Documents, context and access for this workspace.'}
-            </p>
+            {restricted || workspace.description === null ? null : (
+              <p className="mt-1.5 max-w-2xl text-sm leading-6 text-ink-muted">
+                {workspace.description}
+              </p>
+            )}
           </div>
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-2">
@@ -269,7 +273,6 @@ export function WorkspaceOverview({
         <StatPane
           label="Storage"
           value={restricted ? '—' : formatBytes(storage)}
-          meta="in this view"
           loading={!restricted && initialLoading}
         />
       </section>
@@ -345,7 +348,7 @@ export function WorkspaceOverview({
                 </div>
               ) : workspaceRuns.length === 0 ? (
                 <p className="px-4 py-8 text-center text-sm leading-6 text-ink-muted">
-                  No runs yet. Upload a document and the pipeline will report here.
+                  No runs yet.
                 </p>
               ) : (
                 <div className="max-h-72 overflow-y-auto">
@@ -430,7 +433,7 @@ export function WorkspaceOverview({
               </PaneHead>
               {questions.length === 0 ? (
                 <p className="px-4 py-8 text-center text-sm leading-6 text-ink-muted">
-                  No questions yet. Answers you get in the chat are listed here.
+                  No questions yet.
                 </p>
               ) : (
                 <table className="table">
@@ -478,7 +481,7 @@ export function WorkspaceOverview({
                 </table>
               )}
               <p className="border-t border-line px-5 py-2.5 text-xs text-ink-faint">
-                Across workspaces · kept in this browser — the server stores no questions
+                Across workspaces · kept in this browser
               </p>
             </section>
           </div>
@@ -539,8 +542,7 @@ export function EmptyWorkspace({ onCreate }: { onCreate?: () => void }) {
       </span>
       <h1 className="mt-4 text-xl font-semibold tracking-[-0.02em] text-ink">No workspaces yet</h1>
       <p className="mt-2 text-sm leading-6 text-ink-muted">
-        A workspace is the boundary for documents, context and membership. Create the first one to
-        start uploading.
+        Create your first workspace to start uploading.
       </p>
       {onCreate === undefined ? null : (
         <button type="button" className="btn btn-primary mt-5" onClick={onCreate}>

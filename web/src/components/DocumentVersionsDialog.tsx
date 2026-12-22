@@ -293,10 +293,7 @@ export function DocumentVersionsDialog({
               </div>
 
               {profile === null ? (
-                <p className="mt-3 text-xs text-ink-muted">
-                  No intelligence profile extracted yet. Profiles are generated automatically when
-                  document processing completes.
-                </p>
+                <p className="mt-3 text-xs text-ink-muted">No intelligence profile yet.</p>
               ) : (
                 <div className="mt-3 space-y-3">
                   <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
@@ -462,7 +459,7 @@ export function DocumentVersionsDialog({
                           </div>
                         ) : (
                           <p className="mt-2 text-[0.7rem] text-ink-faint">
-                            A workspace editor or owner can confirm or dismiss this suggestion.
+                            An editor or owner can confirm or dismiss this.
                           </p>
                         )}
                       </div>
@@ -495,9 +492,7 @@ export function DocumentVersionsDialog({
               </div>
 
               {group === null ? (
-                <p className="mt-2 text-xs text-ink-muted">
-                  Not linked to any other version in this workspace.
-                </p>
+                <p className="mt-2 text-xs text-ink-muted">Not linked to another version.</p>
               ) : (
                 <div className="mt-3 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-line bg-sunken/40 px-3 py-2">
@@ -612,10 +607,6 @@ export function DocumentVersionsDialog({
             {canManage && linkableDocuments.length > 0 ? (
               <section className="rounded-card border border-line bg-surface p-4">
                 <p className="eyebrow">Manual link</p>
-                <p className="mt-1 text-xs text-ink-muted">
-                  Link another document in {workspace.name} as a previous or newer revision of this
-                  file.
-                </p>
                 <form className="mt-3 space-y-3" onSubmit={(e) => void handleManualLink(e)}>
                   <label className="block text-xs text-ink-muted">
                     Related document

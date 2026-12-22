@@ -400,7 +400,7 @@ export function AppShell({
       <ConfirmDialog
         open={signOutOpen}
         title="Sign out of Retriv?"
-        description="Your session ends in this tab. Unsaved work in an open form is lost, and you will need to sign in again to reach the dashboard."
+        description="Your session ends in this tab. Unsaved work is lost."
         confirmLabel="Sign out"
         destructive
         onClose={() => setSignOutOpen(false)}
@@ -675,11 +675,7 @@ function SidebarNavigation({
         {showChats ? (
           <div className="mt-4 flex min-h-0 flex-1 flex-col border-t border-line pt-3">
             <p className="shrink-0 px-2.5 text-xs font-medium text-ink-faint">Your chats</p>
-            {orderedSessions.length === 0 ? (
-              <p className="px-2.5 pt-2 text-xs leading-5 text-ink-faint">
-                Conversations you start are saved in this browser.
-              </p>
-            ) : (
+            {orderedSessions.length === 0 ? null : (
               <ul
                 aria-label="Chat sessions"
                 className="mt-1.5 min-h-0 flex-1 space-y-0.5 overflow-y-auto overscroll-contain pr-0.5"

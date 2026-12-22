@@ -25,10 +25,6 @@ export function AdminWorkspacesPage({ onUnauthorized, onNotice }: AdminWorkspace
       <header className="border-b border-line pb-5">
         <p className="eyebrow">Platform administration</p>
         <h1 className="mt-1.5 text-xl font-semibold tracking-[-0.02em] text-ink">Workspaces</h1>
-        <p className="mt-1.5 max-w-2xl text-sm leading-6 text-ink-muted">
-          Every workspace on the platform. Open a member register to see who holds access, or
-          grant a new membership.
-        </p>
       </header>
 
       <section className="mt-5 space-y-4" aria-label="All workspaces">
@@ -47,9 +43,6 @@ export function AdminWorkspacesPage({ onUnauthorized, onNotice }: AdminWorkspace
           <div className="flex flex-col items-center rounded-card border border-dashed border-line-strong bg-surface px-6 py-12 text-center">
             <FolderOpen aria-hidden="true" className="text-ink-faint" size={24} />
             <p className="mt-3 text-sm font-medium text-ink">No workspaces yet</p>
-            <p className="mt-1 max-w-sm text-sm leading-6 text-ink-muted">
-              Create the first workspace to start organizing documents and members.
-            </p>
           </div>
         ) : (
           workspaces.map((workspace) => (

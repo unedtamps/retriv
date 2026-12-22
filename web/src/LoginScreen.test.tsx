@@ -190,7 +190,7 @@ describe('login and session handling', () => {
     const dialog = screen.getByRole('dialog', { name: 'Sign out of Retriv?' })
     expect(dialog).toBeInTheDocument()
     expect(
-      within(dialog).getByText(/need to sign in again to reach the dashboard/),
+      within(dialog).getByText(/Your session ends in this tab\. Unsaved work is lost\./),
     ).toBeInTheDocument()
 
     await user.click(within(dialog).getByRole('button', { name: 'Cancel' }))

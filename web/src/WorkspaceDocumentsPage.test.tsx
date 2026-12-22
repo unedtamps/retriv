@@ -78,7 +78,7 @@ describe('workspace and document pages', () => {
 
     const confirm = await screen.findByRole('dialog', { name: 'Reindex this document?' })
     expect(
-      within(confirm).getByText(/replaced once the new run finishes/),
+      within(confirm).getByText(/replaced when the new run finishes/),
     ).toBeInTheDocument()
     expect(fetchMock.mock.calls.filter(([input]) => String(input).includes('/reindex'))).toHaveLength(0)
 

@@ -53,7 +53,7 @@ export function ChangeMemberAccessDialog({
       open={open}
       eyebrow={workspace.name}
       title="Change access"
-      description={`Pick the new role for ${member.username}. The change applies once you save it.`}
+      description={`${member.username} · currently ${member.role}`}
       onClose={onClose}
     >
       <div className="px-5 py-5 sm:px-6">

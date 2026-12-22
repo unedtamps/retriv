@@ -333,7 +333,6 @@ export function Dashboard({
         <PlatformPage
           eyebrow="Programmatic access"
           title="API keys"
-          description="Keys authenticate MCP clients with your identity. Workspace access is checked on every call, so membership changes apply immediately."
         >
           <ApiKeysPanel onUnauthorized={onUnauthorized} onNotice={showNotice} />
         </PlatformPage>
@@ -341,7 +340,6 @@ export function Dashboard({
         <PlatformPage
           eyebrow="Platform administration"
           title="Users"
-          description="Create accounts, reset passwords and keep the platform directory current."
         >
           <AdminUserPanel
             currentUserId={user.id}
@@ -354,7 +352,6 @@ export function Dashboard({
         <PlatformPage
           eyebrow="Platform administration"
           title="Agent harness"
-          description="The one chat model every workspace agent answers with. The connection test proves the endpoint before anyone uses it."
         >
           <div className="grid gap-4">
             <AdminAgentModel onUnauthorized={onUnauthorized} onNotice={showNotice} />
@@ -364,7 +361,6 @@ export function Dashboard({
         <PlatformPage
           eyebrow="Workspace reference"
           title="Help"
-          description="The roles, the document states, and every code the interface will show you."
         >
           <HelpView />
         </PlatformPage>
@@ -438,7 +434,7 @@ export function Dashboard({
           onClose={() => setCreateWorkspaceOpen(false)}
           onCreated={async (workspace) => {
             setCreateWorkspaceOpen(false)
-            showNotice(`${workspace.name} created with its initial owner.`)
+            showNotice(`${workspace.name} created.`)
             await onRefreshWorkspaces()
             setSelectedWorkspaceId(workspace.id)
             setActiveView('overview')
@@ -453,7 +449,6 @@ export function Dashboard({
           drawerWidth="narrow"
           title="Upload document"
           eyebrow={`${selectedWorkspace.name} · ${selectedWorkspace.slug}`}
-          description="Add a file to this workspace. Extraction and indexing continue in the background."
           onClose={() => setUploadOpen(false)}
         >
           <div className="drawer-scroll px-5 py-5 sm:px-6">
@@ -474,7 +469,7 @@ export function Dashboard({
       <ConfirmDialog
         open={reindexTarget !== null}
         title="Reindex this document?"
-        description={`${reindexTarget?.original_filename ?? 'This document'} will be extracted again with the current pipeline. Its existing chunks, tables and image descriptions are replaced once the new run finishes, and it stays unavailable for search while that happens.`}
+        description={`${reindexTarget?.original_filename ?? 'This document'} will be extracted again. Its chunks, tables and image descriptions are replaced when the new run finishes, and search stays unavailable meanwhile.`}
         confirmLabel="Reindex document"
         busy={reindexingId !== null}
         onClose={() => setReindexTarget(null)}
@@ -536,12 +531,10 @@ export function Dashboard({
 function PlatformPage({
   eyebrow,
   title,
-  description,
   children,
 }: {
   eyebrow: string
   title: string
-  description: string
   children: ReactNode
 }) {
   return (
@@ -549,7 +542,6 @@ function PlatformPage({
       <header className="border-b border-line pb-5">
         <p className="eyebrow">{eyebrow}</p>
         <h1 className="mt-1.5 text-xl font-semibold tracking-[-0.02em] text-ink">{title}</h1>
-        <p className="mt-1.5 max-w-2xl text-sm leading-6 text-ink-muted">{description}</p>
       </header>
       <div className="mt-5">{children}</div>
     </div>

@@ -185,7 +185,6 @@ export function AdminUserPanel({
         <EmptyState
           icon={<UserRound aria-hidden="true" size={20} />}
           title="No users match this search"
-          description="Try a different username, or clear the search to list everyone."
         />
       ) : (
         <DataTable
@@ -281,7 +280,7 @@ export function AdminUserPanel({
       <ConfirmDialog
         open={resetTarget !== null}
         title="Reset this password?"
-        description={`A new permanent password will replace the current one for ${resetTarget?.username ?? 'this user'}, and all existing sessions will be invalidated.`}
+        description={`A new password replaces the current one for ${resetTarget?.username ?? 'this user'}, and all existing sessions are signed out.`}
         confirmLabel="Generate new password"
         busy={resetting}
         destructive
@@ -291,7 +290,7 @@ export function AdminUserPanel({
       <ConfirmDialog
         open={deleteTarget !== null}
         title="Delete this user?"
-        description={`${deleteTarget?.username ?? 'This user'} will be permanently removed. Their memberships and API keys are deleted with the account; documents they uploaded stay in their workspaces. This cannot be undone.`}
+        description={`${deleteTarget?.username ?? 'This user'} and their memberships and API keys are permanently removed. Uploaded documents stay in their workspaces. This cannot be undone.`}
         confirmLabel="Delete user"
         busy={deleting}
         destructive

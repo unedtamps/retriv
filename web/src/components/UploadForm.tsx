@@ -168,11 +168,7 @@ export function UploadForm({
                 </option>
               ))}
             </select>
-            {selectedWorkspace === undefined ? (
-              <p className="mt-1.5 text-xs leading-5 text-ink-muted">
-                Only workspaces where you are an owner or editor are shown.
-              </p>
-            ) : (
+            {selectedWorkspace === undefined ? null : (
               <p className="mt-1.5 text-xs leading-5 text-ink-muted">
                 {selectedWorkspace.description ?? selectedWorkspace.slug} · Your role:{' '}
                 {selectedWorkspace.membership_role}
@@ -220,12 +216,7 @@ export function UploadForm({
             />
           </div>
           <p id={helpId} className="mt-2 text-xs leading-5 text-ink-muted">
-            PDF, DOCX, PPTX, XLSX, CSV or JSON. The server validates the file and enforces its
-            size limit. CSV, workbook and JSON data files are stored as rows and queried with SQL
-            rather than indexed for meaning, so the agent can count, total and group their lines
-            but not search their wording; a workbook keeps each sheet as its own table, and JSON
-            must follow the retriv-json v1 protocol. The pictures and charts a workbook holds are
-            described so they can be found too.
+            PDF, DOCX, PPTX, XLSX, CSV or JSON.
           </p>
           {file === null ? null : (
             <div className="mt-3 flex items-center gap-3 rounded-control border border-line bg-surface px-3.5 py-2.5 text-sm">
@@ -237,29 +228,6 @@ export function UploadForm({
             </div>
           )}
         </div>
-
-        <section aria-label="What happens next">
-          <p className="label">What happens next</p>
-          <ol className="space-y-3">
-            {[
-              ['01', 'Scan', 'ClamAV checks the file before anything is stored.'],
-              ['02', 'Extract & chunk', 'The extractor reads pages, tables and pictures.'],
-              ['03', 'Embed & index', 'The text becomes searchable in the workspace.'],
-            ].map(([step, title, description]) => (
-              <li key={step} className="flex items-start gap-3">
-                <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-control bg-sunken font-mono text-[0.625rem] leading-none text-ink-muted">
-                  {step}
-                </span>
-                <span className="min-w-0">
-                  <span className="block text-[0.8125rem] font-medium text-ink">{title}</span>
-                  <span className="mt-0.5 block text-xs leading-5 text-ink-muted">
-                    {description}
-                  </span>
-                </span>
-              </li>
-            ))}
-          </ol>
-        </section>
 
         {error === null ? null : (
           <p className="error-note" role="alert">
@@ -287,9 +255,6 @@ export function UploadForm({
             )}
             {uploading ? 'Uploading…' : 'Upload document'}
           </button>
-          <p className="text-xs leading-5 text-ink-muted">
-            Context indexing continues after upload.
-          </p>
         </div>
       </form>
 
@@ -306,12 +271,7 @@ export function UploadForm({
               <h2 id={`${formId}-result-title`} className="text-sm font-semibold text-success">
                 {confirmation.document.duplicate ? 'Document already exists' : 'Document accepted'}
               </h2>
-              <p className="mt-1 text-sm leading-6 text-success">
-                {confirmation.document.duplicate
-                  ? 'An identical document already exists in this workspace; no new upload was created.'
-                  : 'The file is stored. Extraction and indexing happen asynchronously.'}
-              </p>
-              <p className="mt-2.5 break-all font-mono text-meta text-success">
+              <p className="mt-2 break-all font-mono text-meta text-success">
                 {confirmation.document.original_filename} · {confirmation.workspaceName} · ID{' '}
                 {confirmation.document.id}
               </p>

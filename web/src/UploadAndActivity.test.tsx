@@ -89,7 +89,7 @@ describe('upload and processing activity', () => {
     expect(fetchMock.mock.calls.filter(([input]) => String(input) === '/v1/workspaces/workspace-1/documents')).toHaveLength(1)
 
     expect(await screen.findByRole('heading', { name: 'Document accepted' })).toBeInTheDocument()
-    expect(screen.getByText(/Extraction and indexing happen asynchronously/)).toBeInTheDocument()
+    expect(screen.getByText(/context\.pdf · Launch notes · ID/)).toBeInTheDocument()
     expect(window.location.pathname).toBe('/upload-context')
     const uploadCall = fetchMock.mock.calls.find(([input]) => String(input) === '/v1/workspaces/workspace-1/documents')
     if (uploadCall === undefined) throw new Error('Expected an upload request')
@@ -248,7 +248,7 @@ describe('upload and processing activity', () => {
     expect(screen.queryByText(/\b0 rows\b/)).not.toBeInTheDocument()
   })
 
-  it('no longer tells the user spreadsheets are unsupported', async () => {
+  it('keeps the upload constraint to a single short line', async () => {
     installApi(owner, [workspace])
     const user = userEvent.setup()
     window.history.pushState({}, '', '/upload-context')
@@ -258,11 +258,10 @@ describe('upload and processing activity', () => {
     expect(
       await screen.findByRole('heading', { name: 'Upload context', level: 1 })
     ).toBeInTheDocument()
-    const help = screen.getByText(/PDF, DOCX, PPTX, XLSX, CSV or JSON/)
-    expect(help).toBeInTheDocument()
-    expect(help).toHaveTextContent(/queried with SQL/)
-    expect(help).toHaveTextContent(/each sheet as its own table/)
-    expect(screen.queryByText(/not yet indexed/)).not.toBeInTheDocument()
+    expect(screen.getByText('PDF, DOCX, PPTX, XLSX, CSV or JSON.')).toBeInTheDocument()
+    expect(screen.queryByText(/queried with SQL/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/each sheet as its own table/)).not.toBeInTheDocument()
+    expect(screen.queryByText('What happens next')).not.toBeInTheDocument()
   })
 
   it('navigates to the upload route from the dashboard and follows browser history', async () => {

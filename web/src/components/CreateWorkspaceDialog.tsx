@@ -95,7 +95,6 @@ export function CreateWorkspaceDialog({
       open={open}
       title="Create a workspace"
       eyebrow="Platform admin"
-      description="A workspace must begin with an owner. Ownership can only be assigned by an administrator."
       onClose={onClose}
     >
       <form onSubmit={handleSubmit}>
@@ -149,10 +148,7 @@ export function CreateWorkspaceDialog({
             />
           </div>
           <div>
-            <div className="mb-2 flex items-end justify-between gap-4">
-              <p className="label mb-0">Initial owner</p>
-              <span className="text-xs text-ink-faint">Active non-admin users</span>
-            </div>
+            <p className="label mb-2">Initial owner</p>
             <UserSearchRoster
               id="workspace-owner-search"
               label="Search platform users"

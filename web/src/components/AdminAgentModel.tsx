@@ -105,15 +105,6 @@ export function AdminAgentModel({
           <span className="stamp border-danger/40 text-danger">connection test failed</span>
         ) : null}
       </div>
-      <p className="mt-2 max-w-2xl text-sm leading-relaxed text-ink-faint">
-        One OpenAI-compatible endpoint answers every workspace agent. Pick a
-        provider, paste its API key
-        {settings.api_key_preview !== null ? ` (currently ${settings.api_key_preview})` : ''}
-        , and the server fills in the rest. The key is stored server-side and
-        never shown again; saving runs a live connection test and reports the
-        model that actually answered.
-      </p>
-
       <form
         className="mt-4 grid gap-4 sm:grid-cols-2"
         onSubmit={(event) => {

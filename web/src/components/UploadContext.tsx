@@ -1,4 +1,4 @@
-import { ArrowRight, LockKeyhole, ShieldCheck } from 'lucide-react'
+import { ArrowRight, LockKeyhole } from 'lucide-react'
 import type { Workspace } from '../types'
 import { UploadForm } from './UploadForm'
 import { Panel, PanelHeader } from './ui/Panel'
@@ -25,10 +25,6 @@ export function UploadContext({
       <header className="border-b border-line pb-6">
         <p className="eyebrow">Document intake</p>
         <h1 className="mt-2 text-xl font-semibold tracking-[-0.02em] text-ink">Upload context</h1>
-        <p className="mt-2 max-w-2xl text-sm leading-6 text-ink-muted">
-          Add a document to a workspace. Once accepted, its content is extracted and indexed in
-          the background.
-        </p>
       </header>
 
       {availableWorkspaces.length === 0 ? (
@@ -39,8 +35,7 @@ export function UploadContext({
               No workspaces available for upload
             </h2>
             <p className="mx-auto mt-2 max-w-lg text-sm leading-6 text-ink-muted">
-              Ask a workspace owner for owner or editor access. A platform admin role alone does
-              not grant document access.
+              Ask a workspace owner for editor access. A platform admin role alone is not enough.
             </p>
             <a href="/dashboard" className="btn btn-secondary mt-6">
               View workspaces
@@ -49,31 +44,16 @@ export function UploadContext({
           </div>
         </Panel>
       ) : (
-        <div className="mt-6 grid gap-5 lg:grid-cols-[minmax(0,1fr)_18rem] lg:items-start">
-          <Panel>
-            <PanelHeader eyebrow="New document" title="Select its destination and file" />
-            <div className="px-5 py-6">
-              <UploadForm
-                workspaces={workspaces}
-                initialWorkspaceId={followsSidebar ? selectedWorkspaceId : undefined}
-                onUnauthorized={onUnauthorized}
-              />
-            </div>
-          </Panel>
-
-          <aside className="rounded-card border border-line bg-surface p-5" aria-label="Upload policy">
-            <ShieldCheck aria-hidden="true" className="text-teal" size={22} />
-            <h2 className="mt-3 text-sm font-semibold text-ink">Workspace-first access</h2>
-            <p className="mt-1.5 text-sm leading-6 text-ink-muted">
-              Every document belongs to the workspace you choose. Membership is checked again by
-              the API when you submit.
-            </p>
-            <p className="mt-4 border-t border-line pt-3 font-mono text-meta text-ink-faint">
-              {availableWorkspaces.length} available workspace
-              {availableWorkspaces.length === 1 ? '' : 's'}
-            </p>
-          </aside>
-        </div>
+        <Panel className="mt-6">
+          <PanelHeader eyebrow="New document" title="Destination and file" />
+          <div className="px-5 py-6">
+            <UploadForm
+              workspaces={workspaces}
+              initialWorkspaceId={followsSidebar ? selectedWorkspaceId : undefined}
+              onUnauthorized={onUnauthorized}
+            />
+          </div>
+        </Panel>
       )}
     </div>
   )

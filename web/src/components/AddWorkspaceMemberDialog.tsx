@@ -89,7 +89,6 @@ export function AddWorkspaceMemberDialog({
       open={open}
       eyebrow={workspace.name}
       title="Add a member"
-      description="Grant an existing platform user a role in this workspace. The change applies immediately."
       onClose={onClose}
     >
       <div className="space-y-5 px-5 py-5 sm:px-6">
@@ -102,7 +101,7 @@ export function AddWorkspaceMemberDialog({
           searching={searching}
           selectedId={selectedUserId}
           onSelect={setSelectedUserId}
-          emptyMessage="No matching active user, or everyone found is already a member."
+          emptyMessage="No matching active user."
           total={total}
         />
 

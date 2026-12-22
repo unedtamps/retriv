@@ -225,8 +225,7 @@ export function WorkspaceDocumentsPage({
           <LockKeyhole aria-hidden="true" className="mx-auto text-ink-faint" size={26} />
           <h2 className="mt-3 text-sm font-semibold text-ink">Documents are members-only</h2>
           <p className="mx-auto mt-1.5 max-w-sm text-sm leading-6 text-ink-muted">
-            Ask a workspace owner for viewer, editor or owner access. A platform admin role alone
-            does not grant document access.
+            Ask a workspace owner for access. A platform admin role alone is not enough.
           </p>
         </section>
       ) : (
@@ -239,15 +238,10 @@ export function WorkspaceDocumentsPage({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-2.5">
                   <GitBranch aria-hidden="true" size={15} className="shrink-0 text-blue" />
-                  <p className="text-xs text-ink">
-                    <span className="font-semibold">
-                      {visibleSuggestions.length === 1
-                        ? '1 potential version match detected'
-                        : `${visibleSuggestions.length} potential version matches detected`}
-                    </span>
-                    <span className="text-ink-muted">
-                      {' · '}Review and confirm before linking revisions.
-                    </span>
+                  <p className="text-xs font-semibold text-ink">
+                    {visibleSuggestions.length === 1
+                      ? '1 potential version match detected'
+                      : `${visibleSuggestions.length} potential version matches detected`}
                   </p>
                 </div>
                 <button

@@ -30,8 +30,7 @@ export function WorkspaceMembersPage({
         <section className="mt-4 rounded-card border border-line bg-surface px-6 py-12 text-center">
           <p className="text-sm font-semibold text-ink">Membership management unavailable</p>
           <p className="mx-auto mt-1.5 max-w-sm text-sm leading-6 text-ink-muted">
-            Only workspace owners and platform administrators can view or change this access
-            policy.
+            Only workspace owners and platform admins can view or change it.
           </p>
         </section>
       </div>

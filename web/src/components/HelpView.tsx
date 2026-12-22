@@ -9,14 +9,14 @@ const ROLES: Array<{ role: string; grants: string }> = [
   },
   {
     role: 'VIEWER',
-    grants: 'Search and preview the corpus. No download permission; chat results are read-only.',
+    grants: 'Search and preview the corpus. No download; chat results are read-only.',
   },
 ]
 
 const STATES: Array<{ code: string; meaning: string }> = [
   {
     code: 'QUEUED',
-    meaning: 'Accepted and waiting for a worker slot. Nothing has been read yet.',
+    meaning: 'Waiting for a worker slot. Nothing has been read yet.',
   },
   {
     code: 'FETCHING',
@@ -32,7 +32,7 @@ const STATES: Array<{ code: string; meaning: string }> = [
   },
   {
     code: 'FAILED',
-    meaning: 'Processing stopped — the cause is on the run. Upload the file again to retry.',
+    meaning: 'Processing stopped. The cause is on the run; upload the file again to retry.',
   },
 ]
 
@@ -47,11 +47,11 @@ const CODES: Array<{ code: string; meaning: string }> = [
   },
   {
     code: 'RUN-0231',
-    meaning: 'One processing pass over one document — upload, re-index, or delete.',
+    meaning: 'One processing pass over one document: upload, re-index, or delete.',
   },
   {
     code: 'REV C',
-    meaning: 'Which extraction of a file the index holds; a re-index issues the next letter.',
+    meaning: 'Which extraction of a file the index holds. A re-index issues the next letter.',
   },
 ]
 
@@ -60,22 +60,11 @@ const KEYS: Array<[string, string]> = [
   ['ESC', 'Close the viewer, dialogs, and popovers.'],
 ]
 
-function Section({
-  eyebrow,
-  title,
-  children,
-}: {
-  eyebrow: string
-  title: string
-  children: React.ReactNode
-}) {
+function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <section className="panel overflow-hidden">
       <div className="border-b border-line px-5 py-3.5">
-        <p className="eyebrow">{eyebrow}</p>
-        <h2 className="mt-0.5 text-base font-semibold tracking-[-0.015em] text-ink">
-          {title}
-        </h2>
+        <h2 className="text-base font-semibold tracking-[-0.015em] text-ink">{title}</h2>
       </div>
       {children}
     </section>
@@ -85,7 +74,7 @@ function Section({
 export function HelpView() {
   return (
     <div className="grid gap-4 lg:grid-cols-2">
-      <Section eyebrow="Set by the workspace owner" title="Roles">
+      <Section title="Roles">
         <table className="table">
           <thead>
             <tr>
@@ -106,7 +95,7 @@ export function HelpView() {
         </table>
       </Section>
 
-      <Section eyebrow="The life of one upload" title="Document states">
+      <Section title="Document states">
         <table className="table">
           <thead>
             <tr>
@@ -127,7 +116,7 @@ export function HelpView() {
         </table>
       </Section>
 
-      <Section eyebrow="Every machine identifier you will see" title="The codes">
+      <Section title="The codes">
         <table className="table">
           <thead>
             <tr>
@@ -148,7 +137,7 @@ export function HelpView() {
         </table>
       </Section>
 
-      <Section eyebrow="Two shortcuts carry the whole app" title="Keyboard">
+      <Section title="Keyboard">
         <table className="table">
           <tbody>
             {KEYS.map(([key, meaning]) => (

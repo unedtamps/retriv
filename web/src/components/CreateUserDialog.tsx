@@ -51,7 +51,6 @@ export function CreateUserDialog({
       open={open}
       title="Create a user"
       eyebrow="Platform admin"
-      description="Retriv generates a permanent password and displays it once after creation."
       onClose={onClose}
     >
       <form onSubmit={handleSubmit}>
@@ -89,11 +88,6 @@ export function CreateUserDialog({
                     className="mt-0.5 accent-accent-ink"
                   />
                   <span className="font-medium capitalize text-ink">{value}</span>
-                  <span className="text-xs leading-5 text-ink-muted">
-                    {value === 'admin'
-                      ? 'Can use platform administration.'
-                      : 'Uses assigned workspaces.'}
-                  </span>
                 </label>
               ))}
             </div>

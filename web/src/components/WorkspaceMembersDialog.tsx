@@ -16,14 +16,12 @@ export function WorkspaceMembersDialog({ open, workspace, onClose }: WorkspaceMe
       open={open}
       eyebrow={workspace.name}
       title="Workspace members"
-      description="Roles resolve document permissions on every request, so a change here applies immediately."
       onClose={onClose}
     >
       {workspace.members.length === 0 ? (
         <EmptyState
           icon={<UserRound aria-hidden="true" size={20} />}
           title="No members yet"
-          description="Grant the first membership with the add-member action beside this workspace."
         />
       ) : (
         <ul className="divide-y divide-line px-2 py-1">
