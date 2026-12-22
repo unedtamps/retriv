@@ -14,7 +14,7 @@ from uuid import UUID, uuid4
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import Boolean, Date, String, Uuid, bindparam, text
+from sqlalchemy import Boolean, Date, String, Uuid, bindparam, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.db.models import (
@@ -27,6 +27,8 @@ from app.db.models import (
     ProcessingRun,
 )
 from app.documents.search import find_documents
+from app.documents.version_temporal import resolve_member_valid_from
+from app.documents.versions import link_document_versions
 from app.retrieval.context import _LINK_VISIBILITY_SQL, ContextRetriever
 from tests.conftest import SeededEntities
 
@@ -592,3 +594,128 @@ async def test_retrieve_threads_as_of_and_attaches_temporal_status(
 async def test_invalid_as_of_is_rejected(retriever: ContextRetriever, scenario: Scenario) -> None:
     with pytest.raises(ValueError, match="as_of"):
         await _search(retriever, scenario, as_of="2026-13-40")
+
+
+# ---------------------------------------------------------------------------
+# Period-label fallback for ``valid_from``
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_member_valid_from_falls_back_to_the_period_end() -> None:
+    created = datetime(2026, 11, 2, 10, tzinfo=UTC)
+    linked = datetime(2026, 11, 3, 10, tzinfo=UTC)
+
+    assert resolve_member_valid_from(
+        effective_date=None, period_label="Q1 FY2027", created_at=created, linked_at=linked
+    ) == date(2027, 3, 31)
+    assert resolve_member_valid_from(
+        effective_date=None, period_label="FY2026", created_at=created, linked_at=linked
+    ) == date(2026, 12, 31)
+    # An explicit effective date still outranks the period label.
+    assert resolve_member_valid_from(
+        effective_date="2027-05-15",
+        period_label="Q1 FY2027",
+        created_at=created,
+        linked_at=linked,
+    ) == date(2027, 5, 15)
+    # A year in the filename alone must never outrank when the file arrived.
+    assert (
+        resolve_member_valid_from(
+            effective_date=None,
+            period_label=None,
+            filename="policy-2025.pdf",
+            created_at=created,
+            linked_at=linked,
+        )
+        == created.date()
+    )
+
+
+async def test_period_labels_drive_validity_intervals_for_as_of_queries(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    entities: SeededEntities,
+) -> None:
+    """Fiscal label alone sets ``valid_from``, so ``as_of`` honours filing order."""
+    workspace_id = entities.finance.id
+    async with db_session_factory() as session, session.begin():
+        q1 = await _seed_document(
+            session,
+            workspace_id=workspace_id,
+            user_id=entities.user.id,
+            filename="nvidia-10-q-q1-fy2027.pdf",
+            text="Bitemporal clause: first quarter filing.",
+        )
+        q2 = await _seed_document(
+            session,
+            workspace_id=workspace_id,
+            user_id=entities.user.id,
+            filename="nvidia-10-q-q2-fy2027.pdf",
+            text="Bitemporal clause: second quarter filing.",
+        )
+        session.add_all(
+            [
+                DocumentProfile(
+                    document_id=q1.document_id,
+                    period_label="Q1 FY2027",
+                    search_text="nvidia-10-q-q1-fy2027.pdf",
+                ),
+                DocumentProfile(
+                    document_id=q2.document_id,
+                    period_label="Q2 FY2027",
+                    search_text="nvidia-10-q-q2-fy2027.pdf",
+                ),
+            ]
+        )
+        await session.flush()
+        group = await link_document_versions(
+            session,
+            workspace_id=workspace_id,
+            newer_document_id=q2.document_id,
+            older_document_id=q1.document_id,
+            relation_kind="supersedes",
+            actor_user_id=entities.user.id,
+            commit=False,
+        )
+        group_id = group.id
+
+    async with db_session_factory() as session:
+        members = {
+            member.document_id: member
+            for member in (
+                await session.scalars(
+                    select(DocumentVersionMember).where(DocumentVersionMember.group_id == group_id)
+                )
+            ).all()
+        }
+    assert members[q1.document_id].valid_from == date(2027, 3, 31)
+    assert members[q1.document_id].valid_to == date(2027, 6, 30)
+    assert members[q2.document_id].valid_from == date(2027, 6, 30)
+
+    async with db_session_factory() as session:
+        # Well before either filing period: neither is current yet, even though
+        # both rows already existed in the workspace.
+        before_any, _ = await find_documents(
+            session,
+            [workspace_id],
+            pattern="nvidia-10-q",
+            limit=50,
+            as_of=date(2026, 12, 1),
+        )
+        during_q1, _ = await find_documents(
+            session,
+            [workspace_id],
+            pattern="nvidia-10-q",
+            limit=50,
+            as_of=date(2027, 4, 15),
+        )
+        during_q2, _ = await find_documents(
+            session,
+            [workspace_id],
+            pattern="nvidia-10-q",
+            limit=50,
+            as_of=date(2027, 7, 15),
+        )
+
+    assert before_any == []
+    assert [item.document_id for item in during_q1] == [q1.document_id]
+    assert [item.document_id for item in during_q2] == [q2.document_id]

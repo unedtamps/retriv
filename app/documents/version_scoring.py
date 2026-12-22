@@ -1,6 +1,9 @@
 """Filename, period and version normalization plus candidate pair scoring."""
 
+import calendar
 import re
+from dataclasses import dataclass
+from datetime import date, datetime
 from pathlib import PurePosixPath
 from uuid import UUID
 
@@ -10,6 +13,7 @@ from app.db.models import (
     DocumentProfile,
 )
 from app.documents.intelligence import normalize_entity_name
+from app.documents.version_temporal import parse_effective_date
 from app.documents.version_types import _CandidateDoc
 
 _PERIODIC_CATEGORIES = frozenset({"financial_report", "meeting_memo", "invoice_receipt"})
@@ -58,7 +62,9 @@ _STOPWORDS = frozenset(
 )
 
 _FILENAME_NOISE_RE = re.compile(
-    r"\b(?:fy\s?20\d{2}|q[1-4]\s?20\d{2}|20\d{2}\s?q[1-4]|h[12]\s?20\d{2}|"
+    r"\b(?:fy\s*20\d{2}(?:\s*[-_]?\s*q[1-4])?|q[1-4]\s*(?:fy\s*)?20\d{2}|"
+    r"(?:fy\s*)?20\d{2}\s*[-_]?\s*q[1-4]|20\d{2}\s*[-_]?\s*q[1-4]|"
+    r"h[12]\s*(?:fy\s*)?20\d{2}|(?:fy\s*)?20\d{2}\s*[-_]?\s*h[12]|"
     r"20\d{2}[-_]\d{2}[-_]\d{2}|20\d{2}[-_]\d{2}|20\d{2}|"
     r"v(?:er(?:sion)?)?\.?\s?\d+(?:\.\d+)*|rev(?:ision)?\.?\s?\d+(?:\.\d+)*|"
     r"final|draft\s*\d*|signed|as\s+filed|copy|updated|revised|amended)\b",
@@ -161,21 +167,46 @@ def _title_tokens(candidate: _CandidateDoc) -> set[str]:
 
 
 def _parse_period_key(text: str | None) -> tuple[int, int] | None:
+    """Normalize a period label or filename fragment into ``(year, month)``.
+
+    Fiscal labels come first so ``Q1 FY2027`` is not collapsed into the
+    year-only ``(2027, 12)`` bucket: a quarter maps to the last month of the
+    quarter (``3``/``6``/``9``/``12``) and a half to ``6``/``12``. Calendar
+    formats (``2027-06``, ``June 2027``, ``FY2027``) keep their old meaning.
+    """
     if not text:
         return None
     s = text.replace("_", " ").strip()
+
+    # Q1 FY2027 / Q1 FY 2027 / Q1FY2027 / Q1 2027
+    m = re.search(r"\bq([1-4])\s*(?:fy\s*)?(20\d{2})\b", s, re.IGNORECASE)
+    if m:
+        return (int(m.group(2)), int(m.group(1)) * 3)
+    # FY2027 Q1 / FY2027-Q1
+    m = re.search(r"\bfy\s*(20\d{2})\s*[-_/]?\s*q([1-4])\b", s, re.IGNORECASE)
+    if m:
+        return (int(m.group(1)), int(m.group(2)) * 3)
+    # 2027-Q1 / 2027 Q1 / 2027Q1
+    m = re.search(r"\b(20\d{2})\s*[-_/ ]?\s*q([1-4])\b", s, re.IGNORECASE)
+    if m:
+        return (int(m.group(1)), int(m.group(2)) * 3)
+
+    # H1 FY2027 / H1 2027
+    m = re.search(r"\bh([12])\s*(?:fy\s*)?(20\d{2})\b", s, re.IGNORECASE)
+    if m:
+        return (int(m.group(2)), int(m.group(1)) * 6)
+    # FY2027 H1 / FY2027-H1
+    m = re.search(r"\bfy\s*(20\d{2})\s*[-_/]?\s*h([12])\b", s, re.IGNORECASE)
+    if m:
+        return (int(m.group(1)), int(m.group(2)) * 6)
+    # 2027-H1 / 2027 H1
+    m = re.search(r"\b(20\d{2})\s*[-_/ ]\s*h([12])\b", s, re.IGNORECASE)
+    if m:
+        return (int(m.group(1)), int(m.group(2)) * 6)
+
     m = re.search(r"\b(20\d{2})[-/](\d{1,2})\b", s)
     if m:
         return (int(m.group(1)), min(max(int(m.group(2)), 1), 12))
-    m = re.search(r"\bQ([1-4])\s*(20\d{2})\b", s, re.IGNORECASE)
-    if m:
-        return (int(m.group(2)), int(m.group(1)) * 3)
-    m = re.search(r"\b(20\d{2})\s*Q([1-4])\b", s, re.IGNORECASE)
-    if m:
-        return (int(m.group(1)), int(m.group(2)) * 3)
-    m = re.search(r"\bH([12])\s*(20\d{2})\b", s, re.IGNORECASE)
-    if m:
-        return (int(m.group(2)), int(m.group(1)) * 6)
     m = re.search(r"\b([A-Za-z]{3,10})\s+(20\d{2})\b", s)
     if m and m.group(1).lower() in _MONTH_MAP:
         return (int(m.group(2)), _MONTH_MAP[m.group(1).lower()])
@@ -183,6 +214,16 @@ def _parse_period_key(text: str | None) -> tuple[int, int] | None:
     if m:
         return (int(m.group(1)), 12)
     return None
+
+
+def _period_end_date(period_key: tuple[int, int] | None) -> date | None:
+    """Return the last calendar day of a ``(year, month)`` period key."""
+    if period_key is None:
+        return None
+    year, month = period_key
+    year = min(max(year, 1), 9999)
+    month = min(max(month, 1), 12)
+    return date(year, month, calendar.monthrange(year, month)[1])
 
 
 def _parse_version_key(text: str | None) -> tuple[int, tuple[int, ...]] | None:
@@ -204,33 +245,158 @@ def _parse_version_key(text: str | None) -> tuple[int, tuple[int, ...]] | None:
     return None
 
 
-def _pick_newer_document(a: _CandidateDoc, b: _CandidateDoc) -> UUID:
-    a_date = a.profile.effective_date if a.profile else None
-    b_date = b.profile.effective_date if b.profile else None
-    if a_date and b_date and a_date != b_date:
-        return a.document_id if a_date > b_date else b.document_id
+@dataclass(frozen=True)
+class _Chronology:
+    """Normalized ordering facts for one document, oldest first.
 
-    a_period = _parse_period_key(
-        a.profile.period_label if a.profile else None
-    ) or _parse_period_key(a.filename)
-    b_period = _parse_period_key(
-        b.profile.period_label if b.profile else None
-    ) or _parse_period_key(b.filename)
-    if a_period and b_period and a_period != b_period:
-        return a.document_id if a_period > b_period else b.document_id
+    Every field is optional because a document can be enriched with a period
+    label, a free-text effective date, a version label, or nothing at all.
+    """
 
-    a_ver = _parse_version_key(
-        a.profile.version_label if a.profile else None
-    ) or _parse_version_key(a.filename)
-    b_ver = _parse_version_key(
-        b.profile.version_label if b.profile else None
-    ) or _parse_version_key(b.filename)
-    if a_ver and b_ver and a_ver != b_ver:
-        return a.document_id if a_ver > b_ver else b.document_id
+    effective_date: date | None
+    period_key: tuple[int, int] | None
+    period_end: date | None
+    version_key: tuple[int, tuple[int, ...]] | None
+    created_at: datetime
+    document_id: UUID
 
+    @property
+    def anchor_day(self) -> date:
+        """Best single-day stand-in for the document's chronology."""
+        if self.period_end is not None:
+            return self.period_end
+        if self.effective_date is not None:
+            return self.effective_date
+        return self.created_at.date()
+
+    @property
+    def version_sort_token(self) -> tuple[int, int, tuple[int, ...]]:
+        """Comparable, shape-stable stand-in for the optional version key."""
+        if self.version_key is None:
+            return (0, 0, ())
+        kind, parts = self.version_key
+        return (1, kind, parts)
+
+
+def _build_chronology(
+    *,
+    effective_date: str | None,
+    period_label: str | None,
+    version_label: str | None,
+    filename: str,
+    created_at: datetime,
+    document_id: UUID,
+) -> _Chronology:
+    period_key = _parse_period_key(period_label) or _parse_period_key(filename)
+    return _Chronology(
+        effective_date=parse_effective_date(effective_date),
+        period_key=period_key,
+        period_end=_period_end_date(period_key),
+        version_key=_parse_version_key(version_label) or _parse_version_key(filename),
+        created_at=created_at,
+        document_id=document_id,
+    )
+
+
+def _chronology_sort_key(
+    chronology: _Chronology,
+) -> tuple[date, tuple[int, int, tuple[int, ...]], datetime, str]:
+    """Total order (oldest first) used for group sorting and insertion.
+
+    A parseable period label wins over a free-text effective date on purpose.
+    Fiscal labels do not line up with calendar years (``Q2 FY2027`` ends in
+    mid-2026), so mixing the two would order filings by the wrong calendar.
+    The effective date only anchors documents that carry no period label.
+    """
+    return (
+        chronology.anchor_day,
+        chronology.version_sort_token,
+        chronology.created_at,
+        str(chronology.document_id),
+    )
+
+
+def document_chronology_key(
+    *,
+    effective_date: str | None,
+    period_label: str | None,
+    version_label: str | None,
+    filename: str,
+    created_at: datetime,
+    document_id: UUID,
+) -> tuple[date, tuple[int, int, tuple[int, ...]], datetime, str]:
+    """Pure, total sort key placing a document from oldest to newest.
+
+    The anchor day is the period end when a period label (or filename) parses,
+    else the document's own effective date, else when it entered the workspace.
+    Ties break on the version label, then ``created_at``, then the document id.
+    """
+    return _chronology_sort_key(
+        _build_chronology(
+            effective_date=effective_date,
+            period_label=period_label,
+            version_label=version_label,
+            filename=filename,
+            created_at=created_at,
+            document_id=document_id,
+        )
+    )
+
+
+def _compare_chronology(a: _Chronology, b: _Chronology) -> int:
+    """Pairwise "oldest first" comparison returning ``-1``, ``0`` or ``1``.
+
+    Rules, in order:
+
+    1. When both documents have a parseable ``effective_date``, compare them.
+    2. Otherwise, when both have a parseable period key, compare period keys --
+       this is what keeps ``Q1 FY2027`` (no effective date) older than
+       ``Q2 FY2027`` instead of falling back to upload order.
+    3. Otherwise, when both have a parseable version key, compare versions.
+    4. Otherwise compare the derived anchor day, then ``created_at``, then id.
+    """
+    if a.effective_date is not None and b.effective_date is not None:
+        if a.effective_date != b.effective_date:
+            return -1 if a.effective_date < b.effective_date else 1
+    else:
+        if a.period_key is not None and b.period_key is not None and a.period_key != b.period_key:
+            return -1 if a.period_key < b.period_key else 1
+        if (
+            a.version_key is not None
+            and b.version_key is not None
+            and a.version_key != b.version_key
+        ):
+            return -1 if a.version_key < b.version_key else 1
+
+    if a.anchor_day != b.anchor_day:
+        return -1 if a.anchor_day < b.anchor_day else 1
     if a.created_at != b.created_at:
-        return a.document_id if a.created_at > b.created_at else b.document_id
-    return max(a.document_id, b.document_id)
+        return -1 if a.created_at < b.created_at else 1
+    if a.document_id != b.document_id:
+        return -1 if str(a.document_id) < str(b.document_id) else 1
+    return 0
+
+
+def _candidate_chronology(candidate: _CandidateDoc) -> _Chronology:
+    profile = candidate.profile
+    return _build_chronology(
+        effective_date=profile.effective_date if profile else None,
+        period_label=profile.period_label if profile else None,
+        version_label=profile.version_label if profile else None,
+        filename=candidate.filename,
+        created_at=candidate.created_at,
+        document_id=candidate.document_id,
+    )
+
+
+def _pick_newer_document(a: _CandidateDoc, b: _CandidateDoc) -> UUID:
+    """Return the newer of two candidates using document chronology.
+
+    Upload time is only a last-resort tie-breaker: a late-uploaded
+    ``Q1 FY2027`` filing must still lose to an already-grouped ``Q2 FY2027``.
+    """
+    comparison = _compare_chronology(_candidate_chronology(a), _candidate_chronology(b))
+    return a.document_id if comparison >= 0 else b.document_id
 
 
 def _about_different_subjects(a: _CandidateDoc, b: _CandidateDoc, *, same_doc_number: bool) -> bool:

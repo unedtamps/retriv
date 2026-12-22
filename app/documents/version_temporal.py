@@ -87,21 +87,46 @@ def resolve_member_valid_from(
     effective_date: str | None,
     created_at: datetime | None,
     linked_at: datetime | None,
+    period_label: str | None = None,
+    filename: str | None = None,
 ) -> date:
     """Pick the day a version member became the current version.
 
-    Preference order: the document's own effective date, then when the document
-    entered the workspace, then when the version link was recorded. The last
-    fallback is "now" so a member is never left without a start day.
+    Preference order: the document's own effective date, then the last day of
+    the period named by ``period_label`` (``Q2 FY2027`` -> 2027-06-30), then
+    when the document entered the workspace, then when the version link was
+    recorded. The last fallback is "now" so a member is never left without a
+    start day.
+
+    ``filename`` is accepted for call-site symmetry but deliberately ignored:
+    a year in a bare filename (``policy-2025.pdf``) says nothing reliable about
+    when the document took effect, so it must not outrank ``created_at``.
     """
+    del filename
     parsed = parse_effective_date(effective_date)
     if parsed is not None:
         return parsed
+    period_end = _period_label_end(period_label)
+    if period_end is not None:
+        return period_end
     if created_at is not None:
         return created_at.date()
     if linked_at is not None:
         return linked_at.date()
     return datetime.now(UTC).date()
+
+
+def _period_label_end(period_label: str | None) -> date | None:
+    """Last calendar day of a period label, or ``None`` when it has no period.
+
+    Imported lazily because :mod:`app.documents.version_scoring` imports this
+    module for effective-date parsing.
+    """
+    if not period_label:
+        return None
+    from app.documents.version_scoring import _parse_period_key, _period_end_date
+
+    return _period_end_date(_parse_period_key(period_label))
 
 
 def temporal_status_at(

@@ -22,6 +22,7 @@ from app.api.schemas import (
     DocumentVersionSuggestionListResponse,
     DocumentVersionSuggestionResponse,
     LinkDocumentVersionRequest,
+    UpdateDocumentProfileRequest,
     UpdateVersionGroupRequest,
     VersionRelationKind,
     VersionSuggestionDocResponse,
@@ -40,6 +41,8 @@ from app.documents.versions import (
     link_document_versions,
     list_workspace_suggestions,
     load_document_version_detail,
+    parse_effective_date,
+    refresh_document_version_validity,
     unlink_document_version,
     update_version_group,
 )
@@ -313,6 +316,7 @@ async def patch_version_group(
         name=body.name,
         relation_kind=body.relation_kind,
         member_order=body.member_order,
+        sort_by=body.sort_by,
     )
     from sqlalchemy import select
 
@@ -339,6 +343,53 @@ async def patch_version_group(
     serialized = version_group_response(group_detail)
     assert serialized is not None
     return serialized
+
+
+@router.patch("/{document_id}/profile", response_model=DocumentVersionsDetailResponse)
+async def update_document_profile(
+    body: UpdateDocumentProfileRequest,
+    document: MutableDocumentContext,
+    _current_user: CurrentUser,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> DocumentVersionsDetailResponse:
+    """Edit the chronology fields that drive version ordering and ``valid_from``."""
+    provided = body.model_fields_set
+    profile = await session.get(DocumentProfile, document.document.id)
+    if profile is None:
+        profile = DocumentProfile(document_id=document.document.id, search_text="")
+        session.add(profile)
+
+    if "effective_date" in provided:
+        raw_effective = body.effective_date
+        if raw_effective is None or not raw_effective.strip():
+            profile.effective_date = None
+        else:
+            parsed = parse_effective_date(raw_effective)
+            if parsed is None:
+                raise AppError(
+                    status_code=422,
+                    code="invalid_effective_date",
+                    title="Invalid effective date",
+                    detail=(
+                        "effective_date must be an ISO date in YYYY-MM-DD format, "
+                        "or empty to clear it."
+                    ),
+                )
+            profile.effective_date = parsed.isoformat()
+
+    if "period_label" in provided:
+        raw_period = body.period_label
+        trimmed = raw_period.strip() if raw_period is not None else ""
+        profile.period_label = trimmed[:128] if trimmed else None
+
+    await session.flush()
+    await refresh_document_version_validity(session, document_id=document.document.id)
+    await session.commit()
+    return await _build_document_versions_detail(
+        session,
+        workspace_id=document.link.workspace_id,
+        document_id=document.document.id,
+    )
 
 
 @router.get("/{document_id}/versions", response_model=DocumentVersionsDetailResponse)

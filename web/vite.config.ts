@@ -1,7 +1,19 @@
+import fs from "node:fs";
+import path from "node:path";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vitest/config";
 import type { Plugin } from "vite";
+
+const serverFsAllow = [process.cwd()];
+try {
+  const realNodeModules = fs.realpathSync(path.resolve(process.cwd(), "node_modules"));
+  if (!serverFsAllow.includes(realNodeModules)) {
+    serverFsAllow.push(realNodeModules);
+  }
+} catch {
+  // node_modules not installed yet
+}
 
 const CSP_POLICY = [
   "default-src 'self'",
@@ -43,6 +55,9 @@ export default defineConfig({
   server: {
     host: "127.0.0.1",
     port: 9500,
+    fs: {
+      allow: serverFsAllow,
+    },
     proxy: {
       "/v1": {
         target: "http://127.0.0.1:9000",

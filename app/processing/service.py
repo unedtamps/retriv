@@ -23,6 +23,7 @@ from app.documents.validation import (
     PPTX_MEDIA_TYPE,
     XLSX_MEDIA_TYPE,
 )
+from app.processing.events import notify_processing_change
 
 SUPPORTED_MEDIA_TYPES = frozenset(
     {
@@ -69,6 +70,7 @@ async def enqueue_extract(
     )
     session.add(run)
     document.active_processing_run_id = run.id
+    await notify_processing_change(session)
     return run
 
 
@@ -85,6 +87,7 @@ async def enqueue_reextract(
     )
     session.add(run)
     document.active_processing_run_id = run.id
+    await notify_processing_change(session)
     return run
 
 
@@ -119,6 +122,7 @@ async def enqueue_delete(
         )
     )
     if existing_delete_run is not None:
+        await notify_processing_change(session)
         return None
 
     run = ProcessingRun(
@@ -130,6 +134,7 @@ async def enqueue_delete(
         status=RUN_QUEUED,
     )
     session.add(run)
+    await notify_processing_change(session)
     return run
 
 

@@ -306,24 +306,27 @@ export function ChatAnswerCard({
         )}
 
         {hasAnswer ? (
-          streaming ? (
-            <p className="chat-answer-stream">
-              {answer}
-              <span className="chat-stream-cursor" aria-hidden="true" />
-            </p>
-          ) : (
-            <div className="chat-answer-md">
-              <Suspense fallback={<p className="whitespace-pre-wrap">{answer}</p>}>
-                <MarkdownText
-                  text={answer}
-                  citations={sources.map((source) => source.index)}
-                  citationPrefix={citationPrefix}
-                  citationTitles={citationTitles}
-                  onCitationClick={openOrRevealCitation}
-                />
-              </Suspense>
-            </div>
-          )
+          <div className="chat-answer-md">
+            <Suspense
+              fallback={
+                <p className="chat-answer-stream">
+                  {answer}
+                  {streaming ? (
+                    <span className="chat-stream-cursor" aria-hidden="true" />
+                  ) : null}
+                </p>
+              }
+            >
+              <MarkdownText
+                text={answer}
+                streaming={streaming}
+                citations={sources.map((source) => source.index)}
+                citationPrefix={citationPrefix}
+                citationTitles={citationTitles}
+                onCitationClick={openOrRevealCitation}
+              />
+            </Suspense>
+          </div>
         ) : (
           <p className="chat-working" role="status">
             <span className="chat-working-dot" aria-hidden="true" />

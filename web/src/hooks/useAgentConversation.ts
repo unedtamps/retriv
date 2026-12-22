@@ -131,6 +131,18 @@ export function useAgentConversation(onUnauthorized: () => void, ownerId?: strin
   const onUnauthorizedRef = useRef(onUnauthorized)
   onUnauthorizedRef.current = onUnauthorized
 
+  // Marks every streaming assistant item as settled so partial answers stop
+  // showing the blinking cursor even when a run errors out or disconnects.
+  const settleStreaming = useCallback(() => {
+    setItems((current) =>
+      current.map((item) =>
+        item.kind === 'assistant' && item.streaming === true
+          ? { kind: 'assistant', text: item.text }
+          : item,
+      ),
+    )
+  }, [])
+
   useEffect(() => {
     setHistory((current) =>
       current.ownerId === ownerId ? current : loadChatHistory(ownerId),
@@ -165,16 +177,6 @@ export function useAgentConversation(onUnauthorized: () => void, ownerId?: strin
           current.map((item) =>
             item.kind === 'activity' && item.id === activityId
               ? { kind: 'activity', id: activityId, calls: patch(item.calls) }
-              : item,
-          ),
-        )
-      }
-
-      const settleStreaming = () => {
-        setItems((current) =>
-          current.map((item) =>
-            item.kind === 'assistant' && item.streaming === true
-              ? { kind: 'assistant', text: item.text }
               : item,
           ),
         )
@@ -281,6 +283,7 @@ export function useAgentConversation(onUnauthorized: () => void, ownerId?: strin
           return
         }
         if (event.type === 'error') {
+          streamingRef.current = false
           settleStreaming()
           setItems((current) => [
             ...current,
@@ -317,7 +320,7 @@ export function useAgentConversation(onUnauthorized: () => void, ownerId?: strin
 
       return { onEvent, settleStreaming }
     },
-    [],
+    [settleStreaming],
   )
 
   const attachToRun = useCallback(
@@ -341,6 +344,8 @@ export function useAgentConversation(onUnauthorized: () => void, ownerId?: strin
         })
       } catch (caught) {
         if (epochRef.current !== runEpoch) return
+        streamingRef.current = false
+        settleStreaming()
         if (isUnauthorized(caught)) {
           onUnauthorized()
         } else if ((caught as Error).name !== 'AbortError') {
@@ -348,9 +353,11 @@ export function useAgentConversation(onUnauthorized: () => void, ownerId?: strin
           setItems((current) => [...current, { kind: 'error', text: detail }])
         }
       } finally {
-        if (abortRef.current === controller) abortRef.current = null
+        const ownsRun = abortRef.current === controller
+        if (ownsRun) abortRef.current = null
         if (activeRunIdRef.current === runId) activeRunIdRef.current = null
-        if (epochRef.current === runEpoch) {
+        if (epochRef.current === runEpoch && ownsRun) {
+          streamingRef.current = false
           settleStreaming()
           setBusy(false)
         }
@@ -585,6 +592,8 @@ export function useAgentConversation(onUnauthorized: () => void, ownerId?: strin
         return
       } catch (caught) {
         if (epochRef.current !== sendEpoch) return
+        streamingRef.current = false
+        settleStreaming()
         if (isUnauthorized(caught)) {
           onUnauthorized()
         } else if ((caught as Error).name !== 'AbortError') {
@@ -606,7 +615,7 @@ export function useAgentConversation(onUnauthorized: () => void, ownerId?: strin
     }))
     const controller = new AbortController()
     abortRef.current = controller
-    const { onEvent, settleStreaming } = buildEventHandler(activityId)
+    const { onEvent } = buildEventHandler(activityId)
 
     try {
       const resumeContext = history.conversations.find(
@@ -621,6 +630,8 @@ export function useAgentConversation(onUnauthorized: () => void, ownerId?: strin
         onEvent,
       })
     } catch (caught) {
+      streamingRef.current = false
+      settleStreaming()
       if (isUnauthorized(caught)) {
         onUnauthorized()
       } else if ((caught as Error).name !== 'AbortError') {
@@ -628,9 +639,13 @@ export function useAgentConversation(onUnauthorized: () => void, ownerId?: strin
         setItems((current) => [...current, { kind: 'error', text: detail }])
       }
     } finally {
-      settleStreaming()
-      abortRef.current = null
-      setBusy(false)
+      const ownsRun = abortRef.current === controller
+      if (ownsRun) abortRef.current = null
+      if (ownsRun) {
+        streamingRef.current = false
+        settleStreaming()
+        setBusy(false)
+      }
     }
   }
 

@@ -355,6 +355,18 @@ class UpdateVersionGroupRequest(BaseModel):
     name: str | None = Field(default=None, max_length=255)
     relation_kind: VersionRelationKind | None = None
     member_order: list[UUID] | None = None
+    sort_by: Literal["chronological"] | None = None
+
+
+class UpdateDocumentProfileRequest(BaseModel):
+    """Editable document chronology fields.
+
+    ``model_fields_set`` distinguishes "not provided" from an explicit
+    ``null``/empty string, so a caller can clear either field on its own.
+    """
+
+    effective_date: str | None = Field(default=None, max_length=64)
+    period_label: str | None = Field(default=None, max_length=128)
 
 
 class DocumentSourceRegion(BaseModel):

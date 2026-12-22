@@ -50,6 +50,7 @@ from app.documents.version_scoring import (
     _score_candidate_pair,
     _stripped_filename_stem,
     _title_tokens,
+    document_chronology_key,
 )
 from app.documents.version_temporal import (
     normalize_effective_date,
@@ -98,6 +99,7 @@ __all__ = [
     "confirm_suggestion",
     "detect_version_suggestions_for_document",
     "dismiss_suggestion",
+    "document_chronology_key",
     "link_document_versions",
     "list_workspace_suggestions",
     "load_document_version_detail",

@@ -15,7 +15,7 @@ from datetime import date, datetime
 from typing import Literal
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, String, and_, cast, func, literal, or_, select
+from sqlalchemy import ColumnElement, String, and_, case, cast, func, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import (
@@ -444,30 +444,43 @@ async def find_related_documents(
     )
     as_of_clause = _as_of_sql_filter(as_of_iso)
 
-    # Outbound step: curr_doc_id == source_document_id -> target_document_id
-    outbound_step = (
+    # Single recursive step covering both outbound and inbound edges.
+    # PostgreSQL forbids more than one recursive reference / UNION branch in a
+    # WITH RECURSIVE CTE, so we match either endpoint in one step.
+    is_outbound = DocumentRelation.source_document_id == walk.c.curr_doc_id
+    next_doc_id = case(
+        (is_outbound, DocumentRelation.target_document_id),
+        else_=DocumentRelation.source_document_id,
+    )
+    direction_suffix = case(
+        (is_outbound, literal(":outbound")),
+        else_=literal(":inbound"),
+    )
+
+    recursive_step = (
         select(
             walk.c.workspace_id,
             walk.c.start_doc_id,
-            DocumentRelation.target_document_id.label("curr_doc_id"),
+            next_doc_id.label("curr_doc_id"),
             (walk.c.hop + 1).label("hop"),
-            (
-                walk.c.visited_path
-                + cast(DocumentRelation.target_document_id, String)
-                + literal("|")
-            ).label("visited_path"),
+            (walk.c.visited_path + cast(next_doc_id, String) + literal("|")).label(
+                "visited_path"
+            ),
             (
                 walk.c.edge_chain
                 + literal(",")
                 + cast(DocumentRelation.id, String)
-                + literal(":outbound")
+                + direction_suffix
             ).label("edge_chain"),
         )
         .join(
             DocumentRelation,
             and_(
                 DocumentRelation.workspace_id == walk.c.workspace_id,
-                DocumentRelation.source_document_id == walk.c.curr_doc_id,
+                or_(
+                    DocumentRelation.source_document_id == walk.c.curr_doc_id,
+                    DocumentRelation.target_document_id == walk.c.curr_doc_id,
+                ),
                 rel_filter,
             ),
         )
@@ -475,14 +488,14 @@ async def find_related_documents(
             DocumentWorkspace,
             and_(
                 DocumentWorkspace.workspace_id == DocumentRelation.workspace_id,
-                DocumentWorkspace.document_id == DocumentRelation.target_document_id,
+                DocumentWorkspace.document_id == next_doc_id,
                 DocumentWorkspace.deleted_at.is_(None),
             ),
         )
         .join(
             Document,
             and_(
-                Document.id == DocumentRelation.target_document_id,
+                Document.id == next_doc_id,
                 Document.deleted_at.is_(None),
             ),
         )
@@ -490,65 +503,13 @@ async def find_related_documents(
         .where(
             walk.c.hop < max_hops,
             ~walk.c.visited_path.contains(
-                literal("|") + cast(DocumentRelation.target_document_id, String) + literal("|")
+                literal("|") + cast(next_doc_id, String) + literal("|")
             ),
             as_of_clause,
         )
     )
 
-    # Inbound step: curr_doc_id == target_document_id <- source_document_id
-    inbound_step = (
-        select(
-            walk.c.workspace_id,
-            walk.c.start_doc_id,
-            DocumentRelation.source_document_id.label("curr_doc_id"),
-            (walk.c.hop + 1).label("hop"),
-            (
-                walk.c.visited_path
-                + cast(DocumentRelation.source_document_id, String)
-                + literal("|")
-            ).label("visited_path"),
-            (
-                walk.c.edge_chain
-                + literal(",")
-                + cast(DocumentRelation.id, String)
-                + literal(":inbound")
-            ).label("edge_chain"),
-        )
-        .join(
-            DocumentRelation,
-            and_(
-                DocumentRelation.workspace_id == walk.c.workspace_id,
-                DocumentRelation.target_document_id == walk.c.curr_doc_id,
-                rel_filter,
-            ),
-        )
-        .join(
-            DocumentWorkspace,
-            and_(
-                DocumentWorkspace.workspace_id == DocumentRelation.workspace_id,
-                DocumentWorkspace.document_id == DocumentRelation.source_document_id,
-                DocumentWorkspace.deleted_at.is_(None),
-            ),
-        )
-        .join(
-            Document,
-            and_(
-                Document.id == DocumentRelation.source_document_id,
-                Document.deleted_at.is_(None),
-            ),
-        )
-        .outerjoin(DocumentProfile, DocumentProfile.document_id == Document.id)
-        .where(
-            walk.c.hop < max_hops,
-            ~walk.c.visited_path.contains(
-                literal("|") + cast(DocumentRelation.source_document_id, String) + literal("|")
-            ),
-            as_of_clause,
-        )
-    )
-
-    walk = walk.union_all(outbound_step, inbound_step)
+    walk = walk.union_all(recursive_step)
 
     raw_paths = (
         await session.execute(

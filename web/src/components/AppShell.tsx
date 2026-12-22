@@ -24,7 +24,6 @@ import type { ProcessingRuns } from '../hooks/useProcessingRuns'
 import { ConfirmDialog } from './Dialog'
 import { ThemeMenu } from './ThemeMenu'
 import { DocumentSearch } from './DocumentSearch'
-import { PipelinePopover } from './PipelinePopover'
 import { ProcessingNotifications } from './ProcessingNotifications'
 import { Avatar } from './ui/Avatar'
 import { BrandLockup, BrandMark } from './ui/Brand'
@@ -115,7 +114,7 @@ export function AppShell({
     if (typeof localStorage === 'undefined') return true
     return localStorage.getItem(DESKTOP_SIDEBAR_KEY) !== 'collapsed'
   })
-  const [openPopover, setOpenPopover] = useState<'notifications' | 'pipeline' | null>(null)
+  const [notificationsOpen, setNotificationsOpen] = useState(false)
   const [signOutOpen, setSignOutOpen] = useState(false)
   const [systemDark, setSystemDark] = useState(
     () =>
@@ -377,17 +376,11 @@ export function AppShell({
                 inputRef={searchRef}
               />
             ) : null}
-            <PipelinePopover
-              runs={runs}
-              workspaceId={isChatView ? null : (selectedWorkspace?.id ?? null)}
-              open={openPopover === 'pipeline'}
-              onOpenChange={(open) => setOpenPopover(open ? 'pipeline' : null)}
-            />
             <ProcessingNotifications
               workspaces={workspaces}
               runs={runs}
-              open={openPopover === 'notifications'}
-              onOpenChange={(open) => setOpenPopover(open ? 'notifications' : null)}
+              open={notificationsOpen}
+              onOpenChange={setNotificationsOpen}
             />
           </div>
         </header>
