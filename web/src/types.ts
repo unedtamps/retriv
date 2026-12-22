@@ -196,7 +196,15 @@ export interface LinkDocumentVersionInput {
 export interface UpdateVersionGroupInput {
   name?: string
   relation_kind?: VersionRelationKind
+  /** Oldest-to-newest list of document ids. */
   member_order?: string[]
+  /** Re-derive member order from each document's effective date. */
+  sort_by?: 'chronological'
+}
+
+export interface UpdateDocumentProfileInput {
+  effective_date?: string | null
+  period_label?: string | null
 }
 
 export interface DocumentUpload {

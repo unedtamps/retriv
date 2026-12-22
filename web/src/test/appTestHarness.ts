@@ -1,6 +1,7 @@
 import { screen, within } from '@testing-library/react'
 import type userEvent from '@testing-library/user-event'
 import { expect, vi } from 'vitest'
+import type { ProcessingActivityStreamEvent } from '../api'
 import type { AgentChatSource, CurrentUser, Workspace } from '../types'
 
 export const admin: CurrentUser = {
@@ -80,6 +81,17 @@ export function installApi(
 ) {
   const refreshes: string[] = []
   const logouts: string[] = []
+  const processingStreams: ReadableStreamDefaultController<Uint8Array>[] = []
+  const pushProcessingActivity = (event: ProcessingActivityStreamEvent) => {
+    const encoder = new TextEncoder()
+    for (const controller of processingStreams) {
+      try {
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`))
+      } catch {
+        // The server side of that stream is already closed.
+      }
+    }
+  }
   let meCalls = 0
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)
@@ -296,6 +308,37 @@ export function installApi(
     if (url.startsWith('/v1/documents/search')) {
       return json(documents.search ?? { items: [], total: 0 })
     }
+    if (url === '/v1/processing-runs/stream') {
+      const encoder = new TextEncoder()
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          processingStreams.push(controller)
+          if (init?.signal?.aborted) {
+            controller.close()
+            return
+          }
+          const snapshot = {
+            type: 'snapshot',
+            ...((processingResponses.runs ?? { items: [], total: 0 }) as {
+              items: unknown[]
+              total: number
+            }),
+          }
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify(snapshot)}\n\n`))
+          init?.signal?.addEventListener('abort', () => {
+            try {
+              controller.close()
+            } catch {
+              // Already closed.
+            }
+          })
+        },
+      })
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      })
+    }
     if (url === '/v1/processing-runs' || url.startsWith('/v1/processing-runs?')) {
       return json(processingResponses.runs ?? { items: [], total: 0 })
     }
@@ -353,7 +396,7 @@ export function installApi(
     throw new Error(`Unexpected request: ${url}`)
   })
   vi.stubGlobal('fetch', fetchMock)
-  return Object.assign(fetchMock, { refreshes, logouts })
+  return Object.assign(fetchMock, { refreshes, logouts, pushProcessingActivity })
 }
 
 export function stubViewport(

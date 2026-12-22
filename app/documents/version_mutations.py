@@ -1,7 +1,7 @@
 """Writes that create, reorder, merge and resolve document version groups."""
 
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from uuid import UUID
 
 from sqlalchemy import and_, delete, or_, select
@@ -22,7 +22,7 @@ from app.db.models import (
     DocumentWorkspace,
 )
 from app.documents.version_queries import _require_live_workspace_document
-from app.documents.version_scoring import _PERIODIC_CATEGORIES
+from app.documents.version_scoring import _PERIODIC_CATEGORIES, document_chronology_key
 from app.documents.version_temporal import resolve_member_valid_from
 
 
@@ -131,28 +131,17 @@ async def _normalize_group_ranks(
     return members
 
 
-async def recompute_group_temporal_validity(
-    session: AsyncSession,
-    *,
-    group_id: UUID,
-    now: datetime | None = None,
-) -> list[DocumentVersionMember]:
-    """Recompute ``valid_from``/``valid_to``/``superseded_at`` for one group.
-
-    Ranks are the source of truth: the highest rank is the current member. For
-    ``supersedes`` groups every earlier member is retired on the day the next
-    member becomes valid. ``periodic_series`` members stay valid indefinitely.
-    """
-    group = await session.get(DocumentVersionGroup, group_id)
-    if group is None:
-        return []
-
+async def _load_group_member_rows(
+    session: AsyncSession, *, group_id: UUID
+) -> list[tuple[DocumentVersionMember, str, datetime, DocumentProfile | None]]:
+    """Members of one group in rank order plus the facts ordering needs."""
     rows = (
         await session.execute(
             select(
                 DocumentVersionMember,
+                DocumentWorkspace.filename,
                 DocumentWorkspace.created_at,
-                DocumentProfile.effective_date,
+                DocumentProfile,
             )
             .join(
                 DocumentWorkspace,
@@ -173,15 +162,54 @@ async def recompute_group_temporal_validity(
             )
         )
     ).all()
+    return [(row[0], row[1], row[2], row[3]) for row in rows]
+
+
+def _member_chronology_key(
+    member: DocumentVersionMember,
+    filename: str,
+    created_at: datetime,
+    profile: DocumentProfile | None,
+) -> tuple[date, tuple[int, int, tuple[int, ...]], datetime, str]:
+    """Chronological sort key for a group member (oldest first)."""
+    return document_chronology_key(
+        effective_date=profile.effective_date if profile is not None else None,
+        period_label=profile.period_label if profile is not None else None,
+        version_label=profile.version_label if profile is not None else None,
+        filename=filename,
+        created_at=created_at,
+        document_id=member.document_id,
+    )
+
+
+async def recompute_group_temporal_validity(
+    session: AsyncSession,
+    *,
+    group_id: UUID,
+    now: datetime | None = None,
+) -> list[DocumentVersionMember]:
+    """Recompute ``valid_from``/``valid_to``/``superseded_at`` for one group.
+
+    Ranks are the source of truth: the highest rank is the current member. For
+    ``supersedes`` groups every earlier member is retired on the day the next
+    member becomes valid. ``periodic_series`` members stay valid indefinitely.
+    """
+    group = await session.get(DocumentVersionGroup, group_id)
+    if group is None:
+        return []
+
+    rows = await _load_group_member_rows(session, group_id=group_id)
 
     members = [row[0] for row in rows]
     valid_from_days = [
         resolve_member_valid_from(
-            effective_date=effective_date,
+            effective_date=profile.effective_date if profile is not None else None,
+            period_label=profile.period_label if profile is not None else None,
+            filename=filename,
             created_at=created_at,
             linked_at=member.linked_at,
         )
-        for member, created_at, effective_date in rows
+        for member, filename, created_at, profile in rows
     ]
     supersedes = group.relation_kind == VERSION_RELATION_SUPERSEDES
     stamp = now or datetime.now(UTC)
@@ -313,6 +341,66 @@ async def _create_group_with_pair(
     return group
 
 
+async def _insert_member_chronologically(
+    session: AsyncSession,
+    *,
+    group_id: UUID,
+    workspace_id: UUID,
+    document_id: UUID,
+    version_note: str | None,
+    actor_user_id: UUID | None,
+    now: datetime,
+    must_rank_after: UUID | None = None,
+    must_rank_before: UUID | None = None,
+) -> DocumentVersionMember:
+    """Add ``document_id`` to a group at its chronological position.
+
+    Existing members keep their relative order; only the new document moves.
+    ``must_rank_after`` / ``must_rank_before`` carry the user's explicit pair
+    constraint (the newer document must outrank the older one) and always win
+    over chronology: a user's statement is never overruled by a period label.
+    """
+    existing = await _load_group_member_rows(session, group_id=group_id)
+    link, profile = await _require_live_workspace_document(
+        session, workspace_id=workspace_id, document_id=document_id
+    )
+    new_key = document_chronology_key(
+        effective_date=profile.effective_date if profile is not None else None,
+        period_label=profile.period_label if profile is not None else None,
+        version_label=profile.version_label if profile is not None else None,
+        filename=link.filename,
+        created_at=link.created_at,
+        document_id=document_id,
+    )
+
+    index = sum(1 for row in existing if _member_chronology_key(*row) < new_key)
+    positions = {row[0].document_id: offset for offset, row in enumerate(existing)}
+    if must_rank_after is not None and must_rank_after in positions:
+        index = max(index, positions[must_rank_after] + 1)
+    if must_rank_before is not None and must_rank_before in positions:
+        index = min(index, positions[must_rank_before])
+    index = max(0, min(index, len(existing)))
+
+    total = len(existing) + 1
+    for offset, row in enumerate(existing):
+        member = row[0]
+        member.version_rank = offset + 1 if offset < index else offset + 2
+        member.is_latest = member.version_rank == total
+
+    member = _new_member(
+        workspace_id=workspace_id,
+        document_id=document_id,
+        group_id=group_id,
+        version_rank=index + 1,
+        is_latest=index == len(existing),
+        version_note=_clean_note(version_note),
+        actor_user_id=actor_user_id,
+        now=now,
+    )
+    session.add(member)
+    return member
+
+
 async def _append_newer_to_group(
     session: AsyncSession,
     *,
@@ -332,20 +420,18 @@ async def _append_newer_to_group(
         relation_kind=relation_kind,
         now=now,
     )
-    existing_members = await _normalize_group_ranks(session, group_id=group.id)
-    max_rank = existing_members[-1].version_rank if existing_members else 0
-    session.add(
-        _new_member(
-            workspace_id=workspace_id,
-            document_id=newer_document_id,
-            group_id=group.id,
-            version_rank=max_rank + 1,
-            is_latest=True,
-            version_note=_clean_note(version_note),
-            actor_user_id=actor_user_id,
-            now=now,
-        )
+    await _normalize_group_ranks(session, group_id=group.id)
+    await _insert_member_chronologically(
+        session,
+        group_id=group.id,
+        workspace_id=workspace_id,
+        document_id=newer_document_id,
+        version_note=version_note,
+        actor_user_id=actor_user_id,
+        now=now,
+        must_rank_after=older_member.document_id,
     )
+    await session.flush()
     return group
 
 
@@ -368,26 +454,21 @@ async def _insert_older_into_group(
         relation_kind=relation_kind,
         now=now,
     )
-    existing_members = await _normalize_group_ranks(session, group_id=group.id)
-    insert_rank = newer_member.version_rank
-    for member in existing_members:
-        if member.version_rank >= insert_rank:
-            member.version_rank += 1
+    await _normalize_group_ranks(session, group_id=group.id)
     note = _clean_note(version_note)
     if note:
         newer_member.version_note = note
-    session.add(
-        _new_member(
-            workspace_id=workspace_id,
-            document_id=older_document_id,
-            group_id=group.id,
-            version_rank=insert_rank,
-            is_latest=False,
-            version_note=None,
-            actor_user_id=actor_user_id,
-            now=now,
-        )
+    await _insert_member_chronologically(
+        session,
+        group_id=group.id,
+        workspace_id=workspace_id,
+        document_id=older_document_id,
+        version_note=None,
+        actor_user_id=actor_user_id,
+        now=now,
+        must_rank_before=newer_member.document_id,
     )
+    await session.flush()
     return group
 
 
@@ -721,6 +802,21 @@ async def _apply_member_order(
         member.is_latest = idx == total
 
 
+async def _apply_chronological_order(session: AsyncSession, *, group_id: UUID) -> None:
+    """Rewrite ranks oldest -> newest using document chronology.
+
+    The sort is stable, so documents that carry no chronological signal keep
+    their current relative order instead of being shuffled arbitrarily.
+    """
+    rows = await _load_group_member_rows(session, group_id=group_id)
+    ordered = sorted(rows, key=lambda row: _member_chronology_key(*row))
+    total = len(ordered)
+    for index, row in enumerate(ordered, start=1):
+        member = row[0]
+        member.version_rank = index
+        member.is_latest = index == total
+
+
 async def update_version_group(
     session: AsyncSession,
     *,
@@ -729,8 +825,24 @@ async def update_version_group(
     name: str | None = None,
     relation_kind: str | None = None,
     member_order: Sequence[UUID] | None = None,
+    sort_by: str | None = None,
     commit: bool = True,
 ) -> DocumentVersionGroup:
+    if member_order is not None and sort_by is not None:
+        raise AppError(
+            status_code=422,
+            code="conflicting_group_order",
+            title="Conflicting group order",
+            detail="Provide either member_order or sort_by, not both.",
+        )
+    if sort_by is not None and sort_by != "chronological":
+        raise AppError(
+            status_code=422,
+            code="invalid_sort_by",
+            title="Invalid sort order",
+            detail="sort_by only supports 'chronological'.",
+        )
+
     group = await session.scalar(
         select(DocumentVersionGroup).where(
             DocumentVersionGroup.id == group_id,
@@ -760,9 +872,11 @@ async def update_version_group(
 
     if member_order is not None:
         await _apply_member_order(session, group_id=group_id, member_order=member_order)
+    elif sort_by == "chronological":
+        await _apply_chronological_order(session, group_id=group_id)
 
     group.updated_at = datetime.now(UTC)
-    if member_order is not None or relation_kind is not None:
+    if member_order is not None or sort_by is not None or relation_kind is not None:
         await session.flush()
         await recompute_group_temporal_validity(session, group_id=group_id, now=group.updated_at)
     await _commit_or_flush(session, commit=commit)

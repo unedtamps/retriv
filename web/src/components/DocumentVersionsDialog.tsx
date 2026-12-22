@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
+  ArrowUpDown,
   Check,
+  ChevronDown,
+  ChevronUp,
   Eye,
   GitBranch,
   Link2,
   LoaderCircle,
+  Pencil,
   Sparkles,
   Unlink2,
   X,
@@ -18,6 +22,7 @@ import {
 } from '../lib/visuals'
 import type {
   DocumentUpload,
+  DocumentVersionMember,
   DocumentVersionsDetail,
   DocumentVersionSuggestion,
   VersionRelationKind,
@@ -64,6 +69,10 @@ export function DocumentVersionsDialog({
   const [suggestionRelation, setSuggestionRelation] = useState<
     Record<string, VersionRelationKind>
   >({})
+
+  const [editingProfile, setEditingProfile] = useState(false)
+  const [draftPeriod, setDraftPeriod] = useState('')
+  const [draftDate, setDraftDate] = useState('')
 
   const loadDetail = useCallback(
     async (signal?: AbortSignal) => {
@@ -226,6 +235,77 @@ export function DocumentVersionsDialog({
   const profile = detail?.profile ?? document.profile ?? null
   const group = detail?.group ?? null
   const suggestions = detail?.pending_suggestions ?? []
+  const orderedDesc = group === null ? [] : [...group.members].reverse()
+
+  async function handleSortByDate() {
+    if (group === null) return
+    setBusyAction('sort')
+    try {
+      const updatedGroup = await api.updateVersionGroup(workspace.id, group.group_id, {
+        sort_by: 'chronological',
+      })
+      setDetail((prev) => (prev === null ? prev : { ...prev, group: updatedGroup }))
+      onChanged()
+      onNotice('Version order sorted by date.')
+    } catch (caught) {
+      if (isUnauthorized(caught)) onUnauthorized()
+      else onNotice(getErrorMessage(caught), 'error')
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  async function handleMoveMember(member: DocumentVersionMember, direction: 'newer' | 'older') {
+    if (group === null) return
+    const index = orderedDesc.findIndex((entry) => entry.document_id === member.document_id)
+    const targetIndex = direction === 'newer' ? index - 1 : index + 1
+    if (index < 0 || targetIndex < 0 || targetIndex >= orderedDesc.length) return
+    const reordered = [...orderedDesc]
+    reordered[index] = orderedDesc[targetIndex]
+    reordered[targetIndex] = member
+    const memberOrder = reordered.map((entry) => entry.document_id).reverse()
+    setBusyAction(`order:${member.document_id}`)
+    try {
+      const updatedGroup = await api.updateVersionGroup(workspace.id, group.group_id, {
+        member_order: memberOrder,
+      })
+      setDetail((prev) => (prev === null ? prev : { ...prev, group: updatedGroup }))
+      onChanged()
+      onNotice('Version order updated.')
+    } catch (caught) {
+      if (isUnauthorized(caught)) onUnauthorized()
+      else onNotice(getErrorMessage(caught), 'error')
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  function handleStartProfileEdit() {
+    setDraftPeriod(profile?.period_label ?? '')
+    const effectiveDate = profile?.effective_date ?? ''
+    setDraftDate(/^\d{4}-\d{2}-\d{2}$/.test(effectiveDate) ? effectiveDate : '')
+    setEditingProfile(true)
+  }
+
+  async function handleSaveProfile(event: React.FormEvent) {
+    event.preventDefault()
+    setBusyAction('profile')
+    try {
+      const updated = await api.updateDocumentProfile(workspace.id, document.id, {
+        period_label: draftPeriod.trim() || null,
+        effective_date: draftDate.trim() || null,
+      })
+      setDetail(updated)
+      setEditingProfile(false)
+      onChanged()
+      onNotice('Document date updated.')
+    } catch (caught) {
+      if (isUnauthorized(caught)) onUnauthorized()
+      else onNotice(getErrorMessage(caught), 'error')
+    } finally {
+      setBusyAction(null)
+    }
+  }
 
   return (
     <Dialog
@@ -269,6 +349,18 @@ export function DocumentVersionsDialog({
                       {profile.status}
                     </span>
                   ) : null}
+                  {canManage && profile !== null && !editingProfile ? (
+                    <button
+                      type="button"
+                      className="btn btn-secondary h-7 px-2.5 text-xs"
+                      disabled={busyAction !== null}
+                      title="Edit period label and effective date"
+                      onClick={handleStartProfileEdit}
+                    >
+                      <Pencil aria-hidden="true" size={13} />
+                      Edit date
+                    </button>
+                  ) : null}
                   {canManage ? (
                     <button
                       type="button"
@@ -296,6 +388,53 @@ export function DocumentVersionsDialog({
                 <p className="mt-3 text-xs text-ink-muted">No intelligence profile yet.</p>
               ) : (
                 <div className="mt-3 space-y-3">
+                  {canManage && editingProfile ? (
+                    <form
+                      className="space-y-2 rounded-control border border-line bg-sunken/40 p-3"
+                      onSubmit={(e) => void handleSaveProfile(e)}
+                    >
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        <label className="text-[0.7rem] text-ink-muted">
+                          Period
+                          <input
+                            type="text"
+                            className="field mt-1 py-1 text-xs"
+                            placeholder="e.g. Q1 FY2027"
+                            maxLength={120}
+                            value={draftPeriod}
+                            onChange={(e) => setDraftPeriod(e.target.value)}
+                          />
+                        </label>
+                        <label className="text-[0.7rem] text-ink-muted">
+                          Effective date
+                          <input
+                            type="date"
+                            className="field mt-1 py-1 text-xs"
+                            value={draftDate}
+                            onChange={(e) => setDraftDate(e.target.value)}
+                          />
+                        </label>
+                      </div>
+                      <div className="flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          className="btn btn-secondary h-7 px-2.5 text-xs"
+                          disabled={busyAction !== null}
+                          onClick={() => setEditingProfile(false)}
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          className="btn btn-primary h-7 px-2.5 text-xs"
+                          disabled={busyAction !== null}
+                        >
+                          <Check aria-hidden="true" size={13} />
+                          Save
+                        </button>
+                      </div>
+                    </form>
+                  ) : null}
                   <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
                     <div>
                       <dt className="font-condensed text-[0.65rem] font-bold uppercase tracking-[0.08em] text-ink-faint">
@@ -505,39 +644,53 @@ export function DocumentVersionsDialog({
                       </span>
                     </div>
                     {canManage ? (
-                      <div className="flex items-center gap-1">
-                        <button
-                          type="button"
-                          className={`rounded-stamp border px-2 py-0.5 text-[0.65rem] font-semibold uppercase tracking-wider ${
-                            group.relation_kind === 'supersedes'
-                              ? 'border-accent bg-accent/10 text-ink'
-                              : 'border-line bg-surface text-ink-muted hover:text-ink'
-                          }`}
-                          disabled={busyAction !== null || group.relation_kind === 'supersedes'}
-                          onClick={() => void handleToggleRelationKind('supersedes')}
-                        >
-                          Supersedes
-                        </button>
-                        <button
-                          type="button"
-                          className={`rounded-stamp border px-2 py-0.5 text-[0.65rem] font-semibold uppercase tracking-wider ${
-                            group.relation_kind === 'periodic_series'
-                              ? 'border-accent bg-accent/10 text-ink'
-                              : 'border-line bg-surface text-ink-muted hover:text-ink'
-                          }`}
-                          disabled={
-                            busyAction !== null || group.relation_kind === 'periodic_series'
-                          }
-                          onClick={() => void handleToggleRelationKind('periodic_series')}
-                        >
-                          Periodic series
-                        </button>
+                      <div className="flex items-center gap-2">
+                        {group.members.length > 1 ? (
+                          <button
+                            type="button"
+                            className="btn btn-secondary h-6 px-2 text-[0.65rem]"
+                            disabled={busyAction !== null}
+                            title="Reorder versions by effective date"
+                            onClick={() => void handleSortByDate()}
+                          >
+                            <ArrowUpDown aria-hidden="true" size={12} />
+                            Sort by date
+                          </button>
+                        ) : null}
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            className={`rounded-stamp border px-2 py-0.5 text-[0.65rem] font-semibold uppercase tracking-wider ${
+                              group.relation_kind === 'supersedes'
+                                ? 'border-accent bg-accent/10 text-ink'
+                                : 'border-line bg-surface text-ink-muted hover:text-ink'
+                            }`}
+                            disabled={busyAction !== null || group.relation_kind === 'supersedes'}
+                            onClick={() => void handleToggleRelationKind('supersedes')}
+                          >
+                            Supersedes
+                          </button>
+                          <button
+                            type="button"
+                            className={`rounded-stamp border px-2 py-0.5 text-[0.65rem] font-semibold uppercase tracking-wider ${
+                              group.relation_kind === 'periodic_series'
+                                ? 'border-accent bg-accent/10 text-ink'
+                                : 'border-line bg-surface text-ink-muted hover:text-ink'
+                            }`}
+                            disabled={
+                              busyAction !== null || group.relation_kind === 'periodic_series'
+                            }
+                            onClick={() => void handleToggleRelationKind('periodic_series')}
+                          >
+                            Periodic series
+                          </button>
+                        </div>
                       </div>
                     ) : null}
                   </div>
 
                   <ol className="divide-y divide-line rounded-control border border-line">
-                    {[...group.members].reverse().map((member) => {
+                    {orderedDesc.map((member, index) => {
                       const isCurrent = member.document_id === document.id
                       const isSuperseded =
                         group.relation_kind === 'supersedes' && !member.is_latest
@@ -586,16 +739,44 @@ export function DocumentVersionsDialog({
                                 .join(' · ')}
                             </p>
                           </div>
-                          {canView && !isCurrent && onOpenDocument !== undefined ? (
-                            <button
-                              type="button"
-                              className="btn-icon shrink-0"
-                              aria-label={`Preview ${member.filename}`}
-                              onClick={() => onOpenDocument(member.document_id)}
-                            >
-                              <Eye aria-hidden="true" size={14} />
-                            </button>
-                          ) : null}
+                          <div className="flex shrink-0 items-center gap-1">
+                            {canManage && group.members.length > 1 ? (
+                              <>
+                                <button
+                                  type="button"
+                                  className="btn-icon"
+                                  title="Move newer"
+                                  aria-label={`Move ${member.filename} up`}
+                                  disabled={busyAction !== null || index === 0}
+                                  onClick={() => void handleMoveMember(member, 'newer')}
+                                >
+                                  <ChevronUp aria-hidden="true" size={14} />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn-icon"
+                                  title="Move older"
+                                  aria-label={`Move ${member.filename} down`}
+                                  disabled={
+                                    busyAction !== null || index === orderedDesc.length - 1
+                                  }
+                                  onClick={() => void handleMoveMember(member, 'older')}
+                                >
+                                  <ChevronDown aria-hidden="true" size={14} />
+                                </button>
+                              </>
+                            ) : null}
+                            {canView && !isCurrent && onOpenDocument !== undefined ? (
+                              <button
+                                type="button"
+                                className="btn-icon"
+                                aria-label={`Preview ${member.filename}`}
+                                onClick={() => onOpenDocument(member.document_id)}
+                              >
+                                <Eye aria-hidden="true" size={14} />
+                              </button>
+                            ) : null}
+                          </div>
                         </li>
                       )
                     })}

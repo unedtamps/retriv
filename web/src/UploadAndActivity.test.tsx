@@ -335,6 +335,19 @@ describe('upload and processing activity', () => {
     expect(window.location.pathname).toBe('/upload-context')
   })
 
+  it('keeps the notifications bell in the header without a pipeline status pill', async () => {
+    window.history.replaceState(null, '', '/dashboard')
+    writeSessionToken('member-token')
+    installApi(owner)
+    const user = userEvent.setup()
+
+    render(<App />)
+
+    await gotoOverview(user)
+    expect(screen.queryByRole('button', { name: 'Pipeline status' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Open processing notifications' })).toBeInTheDocument()
+  })
+
   it('shows the in-flight processes in the notifications popover', async () => {
     window.history.replaceState(null, '', '/dashboard')
     writeSessionToken('member-token')
@@ -374,28 +387,101 @@ describe('upload and processing activity', () => {
     ).not.toBeInTheDocument()
   })
 
-  it('stops requesting processing runs once loaded instead of polling', async () => {
+  it('loads processing activity from the SSE stream instead of polling', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
     try {
       window.history.replaceState(null, '', '/dashboard')
       writeSessionToken('member-token')
       const fetchMock = installApi(owner, [workspace])
-      const countProcessingRequests = () =>
+      const countStream = () =>
+        fetchMock.mock.calls.filter(
+          ([input]) => String(input) === '/v1/processing-runs/stream',
+        ).length
+      const countPolling = () =>
         fetchMock.mock.calls.filter(([input]) => String(input) === '/v1/processing-runs').length
 
       render(<App />)
 
-      await waitFor(() => expect(countProcessingRequests()).toBeGreaterThan(0))
-      const afterMount = countProcessingRequests()
+      await waitFor(() => expect(countStream()).toBe(1))
+      expect(countPolling()).toBe(0)
 
       await act(async () => {
         await vi.advanceTimersByTimeAsync(120_000)
       })
 
-      expect(countProcessingRequests()).toBe(afterMount)
+      expect(countStream()).toBe(1)
+      expect(countPolling()).toBe(0)
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('applies server-pushed processing updates to the bell and popover', async () => {
+    window.history.replaceState(null, '', '/dashboard')
+    writeSessionToken('member-token')
+    const firstRun = {
+      id: 'run-first',
+      workspace_id: workspace.id,
+      document_id: 'document-first',
+      filename: 'first-upload.pdf',
+      job_kind: 'extract',
+      status: 'embedding',
+      attempts: 1,
+      chunk_count: 0,
+      embedded_chunk_count: 0,
+      row_count: 0,
+      created_at: '2026-09-24T08:00:00Z',
+      started_at: '2026-09-24T08:00:01Z',
+      completed_at: null,
+    }
+    const fetchMock = installApi(owner, [workspace], undefined, {
+      runs: { items: [firstRun], total: 1 },
+    })
+    const user = userEvent.setup()
+
+    render(<App />)
+
+    await user.click(
+      await screen.findByRole('button', {
+        name: 'Open processing notifications, 1 active run',
+      }),
+    )
+    expect(
+      await within(
+        screen.getByRole('dialog', { name: 'Processing activity' }),
+      ).findByText('first-upload.pdf'),
+    ).toBeInTheDocument()
+
+    const processingRequests = () =>
+      fetchMock.mock.calls.filter(([input]) => {
+        const url = String(input)
+        return url === '/v1/processing-runs' || url === '/v1/processing-runs/stream'
+      }).length
+    const before = processingRequests()
+
+    const secondRun = {
+      ...firstRun,
+      id: 'run-second',
+      document_id: 'document-second',
+      filename: 'second-upload.pdf',
+    }
+    await act(async () => {
+      fetchMock.pushProcessingActivity({
+        type: 'snapshot',
+        items: [firstRun, secondRun],
+        total: 2,
+      })
+    })
+
+    expect(
+      await screen.findByRole('button', {
+        name: 'Open processing notifications, 2 active runs',
+      }),
+    ).toBeInTheDocument()
+    const dialog = screen.getByRole('dialog', { name: 'Processing activity' })
+    expect(within(dialog).getByText('first-upload.pdf')).toBeInTheDocument()
+    expect(within(dialog).getByText('second-upload.pdf')).toBeInTheDocument()
+    expect(processingRequests()).toBe(before)
   })
 
   it('reloads processing activity only when Refresh is pressed', async () => {
@@ -418,7 +504,9 @@ describe('upload and processing activity', () => {
     const processingResponses = {
       runs: { items: [firstRun], total: 1 },
     }
-    installApi(owner, [workspace], undefined, processingResponses)
+    const fetchMock = installApi(owner, [workspace], undefined, processingResponses)
+    const countReloads = () =>
+      fetchMock.mock.calls.filter(([input]) => String(input) === '/v1/processing-runs').length
     const user = userEvent.setup()
 
     render(<App />)
@@ -427,6 +515,7 @@ describe('upload and processing activity', () => {
       name: 'Open processing notifications, 1 active run',
     }))
     expect((await screen.findAllByText('first-upload.pdf')).length).toBeGreaterThanOrEqual(1)
+    expect(countReloads()).toBe(0)
 
     processingResponses.runs = {
       items: [{
@@ -443,5 +532,6 @@ describe('upload and processing activity', () => {
     const dialog = screen.getByRole('dialog', { name: 'Processing activity' })
     expect(await within(dialog).findByText('second-upload.pdf')).toBeInTheDocument()
     expect(within(dialog).queryByText('first-upload.pdf')).not.toBeInTheDocument()
+    expect(countReloads()).toBe(1)
   })
 })

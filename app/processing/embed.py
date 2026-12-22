@@ -31,6 +31,7 @@ from app.processing.base import (
     WorkerStage,
     utcnow,
 )
+from app.processing.events import notify_processing_change
 
 _tracer = get_tracer(__name__)
 
@@ -215,6 +216,7 @@ class EmbedStage(WorkerStage):
             if getattr(result, "rowcount", 0) != len(chunk_ids):
                 raise LeaseLostError()
             run.embedded_chunk_count = (run.embedded_chunk_count or 0) + len(chunk_ids)
+            await notify_processing_change(session)
 
     async def _activate_embedded_run(self, run_id: UUID, lease_token: UUID) -> bool:
         now = utcnow()
@@ -233,6 +235,7 @@ class EmbedStage(WorkerStage):
                 run.lease_until = None
                 run.lease_token = None
                 run.completed_at = now
+                await notify_processing_change(session)
                 return False
             chunk_count = await session.scalar(
                 select(func.count())
@@ -264,6 +267,7 @@ class EmbedStage(WorkerStage):
             run.completed_at = now
             document.active_processing_run_id = run.id
             document_id = run.document_id
+            await notify_processing_change(session)
         if document_id is not None:
             await self._sweep_superseded_artifacts(document_id, run_id)
             await self._enrich_and_detect_versions(document_id, run_id)

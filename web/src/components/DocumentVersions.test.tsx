@@ -169,6 +169,74 @@ const docCandidate: DocumentUpload = {
   pending_version_suggestions: 1,
 }
 
+function quarterlyFiling(rank: number, isLatest: boolean): DocumentUpload {
+  return {
+    id: `doc-q${rank}-q${rank}q${rank}`,
+    workspace_id: 'ws-1',
+    original_filename: `Q${rank}_Filing_2026.pdf`,
+    detected_media_type: 'application/pdf',
+    size_bytes: 30000 + rank * 1024,
+    sha256: String(rank).repeat(64),
+    status: 'ready',
+    created_by_user_id: 'user-1',
+    created_at: `2026-0${rank}-15T00:00:00Z`,
+    duplicate: false,
+    row_count: 0,
+    profile: {
+      status: 'enriched',
+      title: `Quarterly filing Q${rank} 2026`,
+      doc_category: 'financial_report',
+      doc_subtype: 'Quarterly report',
+      primary_entities: [{ name: 'PT Nusantara', type: 'company', aliases: [] }],
+      counterparties: [],
+      effective_date: `2026-0${rank}-01`,
+      period_label: `Q${rank} 2026`,
+      document_number: 'FR-2026-Q',
+      version_label: `Q${rank}`,
+      language: 'id',
+      summary: null,
+      topics: [],
+      model: 'gpt-4o-mini',
+      updated_at: `2026-0${rank}-15T00:05:00Z`,
+    },
+    version: {
+      group_id: 'grp-q',
+      group_name: 'PT Nusantara — Quarterly filings 2026',
+      relation_kind: 'periodic_series',
+      version_rank: rank,
+      version_count: 3,
+      is_latest: isLatest,
+      is_superseded: false,
+      latest_document_id: 'doc-q3-q3q3',
+      latest_filename: 'Q3_Filing_2026.pdf',
+      latest_period_label: 'Q3 2026',
+      version_note: null,
+    },
+    pending_version_suggestions: 0,
+  }
+}
+
+const q1Filing = quarterlyFiling(1, false)
+const q2Filing = quarterlyFiling(2, false)
+const q3Filing = quarterlyFiling(3, true)
+
+const annualReview: DocumentUpload = {
+  id: 'doc-annual-9999',
+  workspace_id: 'ws-1',
+  original_filename: 'Annual_Review_2026.pdf',
+  detected_media_type: 'application/pdf',
+  size_bytes: 51200,
+  sha256: 'd'.repeat(64),
+  status: 'ready',
+  created_by_user_id: 'user-1',
+  created_at: '2026-12-01T00:00:00Z',
+  duplicate: false,
+  row_count: 0,
+  profile: null,
+  version: null,
+  pending_version_suggestions: 0,
+}
+
 const pendingSuggestion: DocumentVersionSuggestion = {
   id: 'sug-1',
   workspace_id: 'ws-1',
@@ -254,9 +322,24 @@ describe('document intelligence and versioning UI', () => {
     )
 
     const table = screen.getByRole('table')
+
+    // Latest version sits on top; the superseded 2024 file stays collapsed.
+    expect(within(table).getByText('SOP_Cuti_2026.pdf')).toBeInTheDocument()
+    expect(within(table).getByRole('button', { name: 'Latest · v2/2' })).toBeInTheDocument()
+    expect(within(table).queryByText('SOP_Cuti_2024.pdf')).not.toBeInTheDocument()
+    expect(
+      within(table).queryByText('PT Nusantara · HR Leave Policy · FY2024'),
+    ).not.toBeInTheDocument()
+
+    // Expanding the dropdown reveals the older version with its own metadata.
+    await user.click(within(table).getByRole('button', { name: '1 superseded' }))
+    expect(within(table).getByText('SOP_Cuti_2024.pdf')).toBeInTheDocument()
     expect(within(table).getByText('PT Nusantara · HR Leave Policy · FY2024')).toBeInTheDocument()
     expect(within(table).getByRole('button', { name: 'Superseded · v1/2' })).toBeInTheDocument()
-    expect(within(table).getByRole('button', { name: 'Latest · v2/2' })).toBeInTheDocument()
+
+    // Collapsing it tucks the older version away again.
+    await user.click(within(table).getByRole('button', { name: '1 superseded' }))
+    expect(within(table).queryByText('SOP_Cuti_2024.pdf')).not.toBeInTheDocument()
 
     const banner = await screen.findByRole('region', { name: 'Pending version suggestions' })
     expect(within(banner).getByText('1 potential version match detected')).toBeInTheDocument()
@@ -272,17 +355,101 @@ describe('document intelligence and versioning UI', () => {
     })
     expect(onNotice).toHaveBeenCalledWith('Version link confirmed.')
 
+    // Hiding superseded files removes the older version and its dropdown entirely.
     const hideBtn = screen.getByRole('button', { name: 'Hide superseded (1)' })
     await user.click(hideBtn)
     expect(within(table).queryByText('SOP_Cuti_2024.pdf')).not.toBeInTheDocument()
+    expect(within(table).queryByRole('button', { name: '1 superseded' })).not.toBeInTheDocument()
     expect(within(table).getByText('SOP_Cuti_2026.pdf')).toBeInTheDocument()
     await user.click(hideBtn)
-    expect(within(table).getByText('SOP_Cuti_2024.pdf')).toBeInTheDocument()
+    expect(within(table).getByRole('button', { name: '1 superseded' })).toBeInTheDocument()
+    expect(within(table).queryByText('SOP_Cuti_2024.pdf')).not.toBeInTheDocument()
 
+    // Searching an older version's metadata surfaces it as its own visible row.
     const searchInput = screen.getByLabelText('Filter documents by name, entity, type, or period')
     await user.type(searchInput, 'FY2024')
     expect(within(table).getByText('SOP_Cuti_2024.pdf')).toBeInTheDocument()
     expect(within(table).queryByText('SOP_Cuti_2026.pdf')).not.toBeInTheDocument()
+  })
+
+  it('groups periodic series with the latest period on top and older periods nested newest-first', async () => {
+    const user = userEvent.setup()
+    const documents = makeResource([q1Filing, q2Filing, q3Filing, annualReview])
+    vi.spyOn(api, 'listVersionSuggestions').mockResolvedValue({ items: [], total: 0 })
+
+    render(
+      <WorkspaceDocumentsPage
+        workspace={workspace}
+        documents={documents}
+        canView
+        onView={vi.fn()}
+        onUpload={vi.fn()}
+        onDeleteDocument={vi.fn()}
+        onNotice={vi.fn()}
+      />,
+    )
+
+    const table = screen.getByRole('table')
+    expect(within(table).getByText('Q3_Filing_2026.pdf')).toBeInTheDocument()
+    expect(within(table).getByRole('button', { name: 'Series · latest (3)' })).toBeInTheDocument()
+    expect(within(table).queryByText('Q2_Filing_2026.pdf')).not.toBeInTheDocument()
+    expect(within(table).queryByText('Q1_Filing_2026.pdf')).not.toBeInTheDocument()
+
+    await user.click(within(table).getByRole('button', { name: '2 earlier periods' }))
+
+    const expandedNames = within(table)
+      .getAllByText(/^(Q[123]_Filing_2026|Annual_Review_2026)\.pdf$/)
+      .map((node) => node.textContent)
+    expect(expandedNames).toEqual([
+      'Q3_Filing_2026.pdf',
+      'Q2_Filing_2026.pdf',
+      'Q1_Filing_2026.pdf',
+      'Annual_Review_2026.pdf',
+    ])
+    expect(within(table).getByText('Series · #2/3')).toBeInTheDocument()
+    expect(within(table).getByText('Series · #1/3')).toBeInTheDocument()
+
+    // Sorting re-orders groups without breaking the nested older periods.
+    await user.click(within(table).getByRole('button', { name: 'Name' }))
+    const sortedNames = within(table)
+      .getAllByText(/^(Q[123]_Filing_2026|Annual_Review_2026)\.pdf$/)
+      .map((node) => node.textContent)
+    expect(sortedNames).toEqual([
+      'Annual_Review_2026.pdf',
+      'Q3_Filing_2026.pdf',
+      'Q2_Filing_2026.pdf',
+      'Q1_Filing_2026.pdf',
+    ])
+  })
+
+  it('auto-expands a collapsed group when focusDocumentId targets an older version and still allows collapsing it', async () => {
+    const user = userEvent.setup()
+    const documents = makeResource([docV1, docV2])
+    vi.spyOn(api, 'listVersionSuggestions').mockResolvedValue({ items: [], total: 0 })
+
+    render(
+      <WorkspaceDocumentsPage
+        workspace={workspace}
+        documents={documents}
+        canView
+        onView={vi.fn()}
+        onUpload={vi.fn()}
+        onDeleteDocument={vi.fn()}
+        onNotice={vi.fn()}
+        focusDocumentId={docV1.id}
+      />,
+    )
+
+    const table = screen.getByRole('table')
+    expect(within(table).getByText('SOP_Cuti_2024.pdf')).toBeInTheDocument()
+    expect(table.querySelector(`[data-document-id="${docV1.id}"]`)).not.toBeNull()
+    const collapseBtn = within(table).getByRole('button', {
+      name: 'Hide 1 older version of SOP_Cuti_2026.pdf',
+    })
+    expect(collapseBtn).toHaveAttribute('aria-expanded', 'true')
+
+    await user.click(collapseBtn)
+    expect(within(table).queryByText('SOP_Cuti_2024.pdf')).not.toBeInTheDocument()
   })
 
   it('opens DocumentVersionsDialog and supports inspecting history and switching relation mode', async () => {

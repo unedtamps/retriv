@@ -20,6 +20,7 @@ from app.mcp.endpoint import McpEndpointMiddleware
 from app.mcp.runtime import McpRuntime, McpRuntimeBox
 from app.mcp.server import build_mcp_server
 from app.observability.tracing import configure_tracing, shutdown_tracing
+from app.processing.events import get_processing_event_hub
 from app.retrieval.context import ContextRetriever
 from app.retrieval.navigation import DocumentNavigator
 from app.retrieval.sql import CatalogueReader, RowQuery, RowQueryError
@@ -121,6 +122,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if telegram_bot is not None:
                 await telegram_bot.aclose()
             await run_manager.aclose()
+            await get_processing_event_hub().aclose()
             application.state.mcp.set(None)
             await retriever.aclose()
             if rows is not None:
@@ -138,6 +140,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     configure_tracing(settings, "retriv-api", app=application, engine=engine)
     application.state.mcp = mcp_box
     application.state.mcp_server = mcp_server
+    application.state.processing_events = get_processing_event_hub()
     if settings is not None:
         application.dependency_overrides[get_settings] = lambda: settings
     application.add_middleware(

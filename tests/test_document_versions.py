@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
+import httpx
 import pytest
 import sqlalchemy as sa
 from alembic.migration import MigrationContext
@@ -29,10 +30,15 @@ from app.db.models import (
     DocumentWorkspace,
 )
 from app.documents.versions import (
+    _CandidateDoc,
+    _parse_period_key,
+    _pick_newer_document,
+    _stripped_filename_stem,
     cleanup_document_versions_on_unlink,
     confirm_suggestion,
     detect_version_suggestions_for_document,
     dismiss_suggestion,
+    document_chronology_key,
     link_document_versions,
     load_document_version_detail,
     load_document_version_signals_for_workspace,
@@ -1013,3 +1019,528 @@ def test_migration_0014_backfills_validity_and_downgrades(tmp_path: Path) -> Non
         assert "ix_document_version_members_workspace_validity" not in member_indexes
 
     engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Chronological ordering of out-of-order uploads
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Q1 FY2027", (2027, 3)),
+        ("Q2 FY2027", (2027, 6)),
+        ("Q3 FY2027", (2027, 9)),
+        ("Q4 FY 2027", (2027, 12)),
+        ("Q1FY2027", (2027, 3)),
+        ("FY2026", (2026, 12)),
+        ("FY2027 Q1", (2027, 3)),
+        ("FY2028-Q2", (2028, 6)),
+        ("2027-Q4", (2027, 12)),
+        ("Q2 2027", (2027, 6)),
+        ("2027 Q2", (2027, 6)),
+        ("H1 FY2027", (2027, 6)),
+        ("H2 2027", (2027, 12)),
+        ("FY2027 H2", (2027, 12)),
+        ("2027-H1", (2027, 6)),
+        ("2027-06", (2027, 6)),
+        ("June 2027", (2027, 6)),
+        ("FY 2027", (2027, 12)),
+        ("2027", (2027, 12)),
+        ("NVIDIA annual filing", None),
+        (None, None),
+    ],
+)
+def test_parse_period_key_recognizes_fiscal_periods(
+    text: str | None, expected: tuple[int, int] | None
+) -> None:
+    assert _parse_period_key(text) == expected
+
+
+def test_filename_stem_ignores_fiscal_quarter_markers() -> None:
+    q1 = _stripped_filename_stem("NVIDIA-10-Q-Q1-FY2027.pdf")
+    q3 = _stripped_filename_stem("NVIDIA 10-Q Q3 FY2027.pdf")
+    quarter_first = _stripped_filename_stem("NVIDIA-10-Q-2027-Q1.pdf")
+
+    assert q1 == q3 == quarter_first == "nvidia 10 q"
+
+
+def _candidate(
+    *,
+    document_id: UUID,
+    filename: str,
+    created_at: datetime,
+    period_label: str | None = None,
+    effective_date: str | None = None,
+    version_label: str | None = None,
+) -> _CandidateDoc:
+    return _CandidateDoc(
+        document_id=document_id,
+        filename=filename,
+        created_at=created_at,
+        profile=DocumentProfile(
+            document_id=document_id,
+            doc_category="financial_report",
+            period_label=period_label,
+            effective_date=effective_date,
+            version_label=version_label,
+            search_text="",
+        ),
+    )
+
+
+def test_pick_newer_document_prefers_period_chronology_over_upload_time() -> None:
+    q1_id, q2_id = uuid4(), uuid4()
+    q2 = _candidate(
+        document_id=q2_id,
+        filename="NVIDIA-10-Q-Q2-FY2027.pdf",
+        created_at=datetime(2026, 8, 1, tzinfo=UTC),
+        period_label="Q2 FY2027",
+        effective_date="2026-07-26",
+    )
+    q1 = _candidate(
+        document_id=q1_id,
+        filename="NVIDIA-10-Q-Q1-FY2027.pdf",
+        created_at=datetime(2026, 11, 2, tzinfo=UTC),
+        period_label="Q1 FY2027",
+    )
+
+    assert _pick_newer_document(q1, q2) == q2_id
+    assert _pick_newer_document(q2, q1) == q2_id
+
+
+def test_document_chronology_key_orders_fiscal_filings_oldest_first() -> None:
+    created = datetime(2026, 11, 2, tzinfo=UTC)
+    keys = [
+        document_chronology_key(
+            effective_date=effective_date,
+            period_label=period_label,
+            version_label=None,
+            filename=filename,
+            created_at=created,
+            document_id=uuid4(),
+        )
+        for filename, period_label, effective_date in [
+            ("NVIDIA-10-K-FY2026.pdf", "FY2026", None),
+            ("NVIDIA-10-Q-Q1-FY2027.pdf", "Q1 FY2027", None),
+            ("NVIDIA-10-Q-Q2-FY2027.pdf", "Q2 FY2027", "2026-07-26"),
+            ("NVIDIA-10-Q-Q3-FY2027.pdf", "Q3 FY2027", None),
+        ]
+    ]
+
+    assert keys == sorted(keys)
+    assert [key[0] for key in keys] == [
+        date(2026, 12, 31),
+        date(2027, 3, 31),
+        date(2027, 6, 30),
+        date(2027, 9, 30),
+    ]
+
+
+async def test_out_of_order_linking_orders_filings_by_chronology(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    entities: SeededEntities,
+) -> None:
+    ws_id = entities.finance.id
+    async with db_session_factory() as session:
+        fy2026 = await _seed_doc_with_profile(
+            session,
+            workspace_id=ws_id,
+            uploader_id=entities.user.id,
+            filename="NVIDIA-10-K-FY2026.pdf",
+            title="NVIDIA Form 10-K",
+            doc_category="financial_report",
+            period_label="FY2026",
+        )
+        q2_fy2027 = await _seed_doc_with_profile(
+            session,
+            workspace_id=ws_id,
+            uploader_id=entities.user.id,
+            filename="NVIDIA-10-Q-Q2-FY2027.pdf",
+            title="NVIDIA Form 10-Q",
+            doc_category="financial_report",
+            period_label="Q2 FY2027",
+            effective_date="2026-07-26",
+        )
+        q1_fy2027 = await _seed_doc_with_profile(
+            session,
+            workspace_id=ws_id,
+            uploader_id=entities.user.id,
+            filename="NVIDIA-10-Q-Q1-FY2027.pdf",
+            title="NVIDIA Form 10-Q",
+            doc_category="financial_report",
+            period_label="Q1 FY2027",
+        )
+        q3_fy2027 = await _seed_doc_with_profile(
+            session,
+            workspace_id=ws_id,
+            uploader_id=entities.user.id,
+            filename="NVIDIA-10-Q-Q3-FY2027.pdf",
+            title="NVIDIA Form 10-Q",
+            doc_category="financial_report",
+            period_label="Q3 FY2027",
+        )
+        # Upload order deliberately disagrees with fiscal chronology.
+        for offset, document_id in enumerate([q1_fy2027, fy2026, q2_fy2027, q3_fy2027]):
+            link = await session.get(DocumentWorkspace, (ws_id, document_id))
+            assert link is not None
+            link.created_at = datetime(2026, 11, 1 + offset, tzinfo=UTC)
+        await session.commit()
+
+        group = await link_document_versions(
+            session,
+            workspace_id=ws_id,
+            newer_document_id=q2_fy2027,
+            older_document_id=fy2026,
+            relation_kind=VERSION_RELATION_PERIODIC_SERIES,
+            actor_user_id=entities.user.id,
+        )
+        await link_document_versions(
+            session,
+            workspace_id=ws_id,
+            newer_document_id=q1_fy2027,
+            older_document_id=fy2026,
+            actor_user_id=entities.user.id,
+        )
+        await link_document_versions(
+            session,
+            workspace_id=ws_id,
+            newer_document_id=q3_fy2027,
+            older_document_id=q2_fy2027,
+            actor_user_id=entities.user.id,
+        )
+        group_id = group.id
+
+    async with db_session_factory() as session:
+        detail, _ = await load_document_version_detail(
+            session, workspace_id=ws_id, document_id=q1_fy2027
+        )
+        assert detail is not None
+        assert [member.document_id for member in detail.members] == [
+            fy2026,
+            q1_fy2027,
+            q2_fy2027,
+            q3_fy2027,
+        ]
+        assert [member.version_rank for member in detail.members] == [1, 2, 3, 4]
+        assert detail.members[-1].document_id == q3_fy2027
+        assert detail.members[-1].is_latest is True
+
+        members = await _load_group_members(session, workspace_id=ws_id, group_id=group_id)
+        # valid_from falls back to the period end when effective_date is absent.
+        assert members[fy2026].valid_from == date(2026, 12, 31)
+        assert members[q1_fy2027].valid_from == date(2027, 3, 31)
+        assert members[q2_fy2027].valid_from == date(2026, 7, 26)
+        assert members[q3_fy2027].valid_from == date(2027, 9, 30)
+
+
+async def test_update_version_group_sorts_members_chronologically(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    entities: SeededEntities,
+) -> None:
+    ws_id = entities.finance.id
+    async with db_session_factory() as session:
+        fy2026 = await _seed_doc_with_profile(
+            session,
+            workspace_id=ws_id,
+            uploader_id=entities.user.id,
+            filename="NVIDIA-10-K-FY2026.pdf",
+            title="NVIDIA Form 10-K",
+            doc_category="financial_report",
+            period_label="FY2026",
+        )
+        q2_fy2027 = await _seed_doc_with_profile(
+            session,
+            workspace_id=ws_id,
+            uploader_id=entities.user.id,
+            filename="NVIDIA-10-Q-Q2-FY2027.pdf",
+            title="NVIDIA Form 10-Q",
+            doc_category="financial_report",
+            period_label="Q2 FY2027",
+        )
+        q1_fy2027 = await _seed_doc_with_profile(
+            session,
+            workspace_id=ws_id,
+            uploader_id=entities.user.id,
+            filename="NVIDIA-10-Q-Q1-FY2027.pdf",
+            title="NVIDIA Form 10-Q",
+            doc_category="financial_report",
+            period_label="Q1 FY2027",
+        )
+        group = await link_document_versions(
+            session,
+            workspace_id=ws_id,
+            newer_document_id=q2_fy2027,
+            older_document_id=fy2026,
+            relation_kind=VERSION_RELATION_PERIODIC_SERIES,
+            actor_user_id=entities.user.id,
+        )
+        # The user explicitly claims Q1 supersedes Q2; the pair constraint wins
+        # over chronology, leaving the group out of chronological order.
+        await link_document_versions(
+            session,
+            workspace_id=ws_id,
+            newer_document_id=q1_fy2027,
+            older_document_id=q2_fy2027,
+            actor_user_id=entities.user.id,
+        )
+        group_id = group.id
+        detail, _ = await load_document_version_detail(
+            session, workspace_id=ws_id, document_id=fy2026
+        )
+        assert detail is not None
+        assert [member.document_id for member in detail.members] == [
+            fy2026,
+            q2_fy2027,
+            q1_fy2027,
+        ]
+
+        await update_version_group(
+            session,
+            workspace_id=ws_id,
+            group_id=group_id,
+            sort_by="chronological",
+        )
+
+    async with db_session_factory() as session:
+        detail, _ = await load_document_version_detail(
+            session, workspace_id=ws_id, document_id=fy2026
+        )
+        assert detail is not None
+        assert [member.document_id for member in detail.members] == [
+            fy2026,
+            q1_fy2027,
+            q2_fy2027,
+        ]
+        assert [member.version_rank for member in detail.members] == [1, 2, 3]
+        assert [member.is_latest for member in detail.members] == [False, False, True]
+
+        with pytest.raises(AppError) as conflict:
+            await update_version_group(
+                session,
+                workspace_id=ws_id,
+                group_id=group_id,
+                member_order=[fy2026, q1_fy2027, q2_fy2027],
+                sort_by="chronological",
+            )
+        assert conflict.value.status_code == 422
+
+        with pytest.raises(AppError) as invalid:
+            await update_version_group(
+                session,
+                workspace_id=ws_id,
+                group_id=group_id,
+                sort_by="alphabetical",
+            )
+        assert invalid.value.status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# Editable chronology fields (PATCH /documents/{id}/profile)
+# ---------------------------------------------------------------------------
+
+
+async def test_patch_document_profile_updates_dates_and_recomputes_valid_from(
+    client: httpx.AsyncClient,
+    auth_headers: dict[str, str],
+    db_session_factory: async_sessionmaker[AsyncSession],
+    entities: SeededEntities,
+) -> None:
+    ws_id = entities.finance.id
+    async with db_session_factory() as session:
+        q2_fy2027 = await _seed_doc_with_profile(
+            session,
+            workspace_id=ws_id,
+            uploader_id=entities.user.id,
+            filename="NVIDIA-10-Q-Q2-FY2027.pdf",
+            title="NVIDIA Form 10-Q",
+            doc_category="financial_report",
+            period_label="Q2 FY2027",
+        )
+        q3_fy2027 = await _seed_doc_with_profile(
+            session,
+            workspace_id=ws_id,
+            uploader_id=entities.user.id,
+            filename="NVIDIA-10-Q-Q3-FY2027.pdf",
+            title="NVIDIA Form 10-Q",
+            doc_category="financial_report",
+            period_label="Q3 FY2027",
+        )
+        await link_document_versions(
+            session,
+            workspace_id=ws_id,
+            newer_document_id=q3_fy2027,
+            older_document_id=q2_fy2027,
+            relation_kind=VERSION_RELATION_SUPERSEDES,
+            actor_user_id=entities.user.id,
+        )
+
+    url = f"/v1/workspaces/{ws_id}/documents/{q2_fy2027}/profile"
+    patched = await client.patch(
+        url,
+        headers=auth_headers,
+        json={"effective_date": " 2027-06-30T00:00:00Z ", "period_label": " Q2 FY2027 "},
+    )
+    assert patched.status_code == 200, patched.text
+    payload = patched.json()
+    assert payload["profile"]["effective_date"] == "2027-06-30"
+    assert payload["profile"]["period_label"] == "Q2 FY2027"
+    members = payload["group"]["members"]
+    assert [member["document_id"] for member in members] == [str(q2_fy2027), str(q3_fy2027)]
+    assert members[0]["valid_from"] == "2027-06-30"
+    assert members[0]["valid_to"] == "2027-09-30"
+    assert members[1]["valid_from"] == "2027-09-30"
+
+    cleared = await client.patch(
+        url,
+        headers=auth_headers,
+        json={"effective_date": "", "period_label": None},
+    )
+    assert cleared.status_code == 200, cleared.text
+    cleared_payload = cleared.json()
+    assert cleared_payload["profile"]["effective_date"] is None
+    assert cleared_payload["profile"]["period_label"] is None
+    # With both fields cleared, valid_from falls back to the upload day.
+    assert cleared_payload["group"]["members"][0]["valid_from"] is not None
+
+    invalid = await client.patch(
+        url,
+        headers=auth_headers,
+        json={"effective_date": "Q1 FY2027"},
+    )
+    assert invalid.status_code == 422
+    assert invalid.json()["code"] == "invalid_effective_date"
+
+    period_only = await client.patch(
+        url,
+        headers=auth_headers,
+        json={"period_label": "Q1 FY2027"},
+    )
+    assert period_only.status_code == 200, period_only.text
+    # period_label drives valid_from even with no effective_date.
+    assert period_only.json()["group"]["members"][0]["valid_from"] == "2027-03-31"
+
+
+async def test_patch_version_group_chronological_sort_endpoint(
+    client: httpx.AsyncClient,
+    auth_headers: dict[str, str],
+    db_session_factory: async_sessionmaker[AsyncSession],
+    entities: SeededEntities,
+) -> None:
+    ws_id = entities.finance.id
+    async with db_session_factory() as session:
+        fy2026 = await _seed_doc_with_profile(
+            session,
+            workspace_id=ws_id,
+            uploader_id=entities.user.id,
+            filename="NVIDIA-10-K-FY2026.pdf",
+            title="NVIDIA Form 10-K",
+            doc_category="financial_report",
+            period_label="FY2026",
+        )
+        q2_fy2027 = await _seed_doc_with_profile(
+            session,
+            workspace_id=ws_id,
+            uploader_id=entities.user.id,
+            filename="NVIDIA-10-Q-Q2-FY2027.pdf",
+            title="NVIDIA Form 10-Q",
+            doc_category="financial_report",
+            period_label="Q2 FY2027",
+        )
+        q1_fy2027 = await _seed_doc_with_profile(
+            session,
+            workspace_id=ws_id,
+            uploader_id=entities.user.id,
+            filename="NVIDIA-10-Q-Q1-FY2027.pdf",
+            title="NVIDIA Form 10-Q",
+            doc_category="financial_report",
+            period_label="Q1 FY2027",
+        )
+        group = await link_document_versions(
+            session,
+            workspace_id=ws_id,
+            newer_document_id=q2_fy2027,
+            older_document_id=fy2026,
+            relation_kind=VERSION_RELATION_PERIODIC_SERIES,
+            actor_user_id=entities.user.id,
+        )
+        await link_document_versions(
+            session,
+            workspace_id=ws_id,
+            newer_document_id=q1_fy2027,
+            older_document_id=q2_fy2027,
+            actor_user_id=entities.user.id,
+        )
+        group_id = group.id
+
+    url = f"/v1/workspaces/{ws_id}/documents/version-groups/{group_id}"
+    sorted_resp = await client.patch(
+        url,
+        headers=auth_headers,
+        json={"sort_by": "chronological"},
+    )
+    assert sorted_resp.status_code == 200, sorted_resp.text
+    members = sorted_resp.json()["members"]
+    assert [member["document_id"] for member in members] == [
+        str(fy2026),
+        str(q1_fy2027),
+        str(q2_fy2027),
+    ]
+    assert [member["is_latest"] for member in members] == [False, False, True]
+
+    conflict = await client.patch(
+        url,
+        headers=auth_headers,
+        json={
+            "sort_by": "chronological",
+            "member_order": [str(fy2026), str(q1_fy2027), str(q2_fy2027)],
+        },
+    )
+    assert conflict.status_code == 422
+    assert conflict.json()["code"] == "conflicting_group_order"
+
+
+async def test_patch_document_profile_creates_the_profile_row(
+    client: httpx.AsyncClient,
+    auth_headers: dict[str, str],
+    db_session_factory: async_sessionmaker[AsyncSession],
+    entities: SeededEntities,
+) -> None:
+    ws_id = entities.legal.id
+    document_id = uuid4()
+    async with db_session_factory() as session:
+        session.add(
+            Document(
+                id=document_id,
+                origin_workspace_id=ws_id,
+                original_filename="Bare_Filing.pdf",
+                detected_media_type="application/pdf",
+                size_bytes=1024,
+                sha256=uuid4().hex + uuid4().hex,
+                bucket="raw",
+                object_key=f"raw/{document_id}",
+                created_by_user_id=entities.user.id,
+            )
+        )
+        session.add(
+            DocumentWorkspace(
+                workspace_id=ws_id,
+                document_id=document_id,
+                filename="Bare_Filing.pdf",
+                created_by_user_id=entities.user.id,
+            )
+        )
+        await session.commit()
+        assert await session.get(DocumentProfile, document_id) is None
+
+    response = await client.patch(
+        f"/v1/workspaces/{ws_id}/documents/{document_id}/profile",
+        headers=auth_headers,
+        json={"effective_date": "2027-01-31", "period_label": "Q4 FY2026"},
+    )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["profile"]["effective_date"] == "2027-01-31"
+    assert payload["profile"]["period_label"] == "Q4 FY2026"
+    assert payload["profile"]["status"] == "basic"

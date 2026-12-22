@@ -47,6 +47,7 @@ from app.processing.base import (
     WorkerStage,
     utcnow,
 )
+from app.processing.events import notify_processing_change
 from app.vision.base import VisionProviderError
 
 logger = logging.getLogger(__name__)
@@ -199,6 +200,8 @@ class LeaseStage(WorkerStage):
                             last_error="Worker stopped before finishing",
                         )
                     )
+                    if getattr(result, "rowcount", 0) == 1:
+                        await notify_processing_change(session)
                     await session.commit()
                     if getattr(result, "rowcount", 0) == 1:
                         released += 1
@@ -297,6 +300,7 @@ class LeaseStage(WorkerStage):
                         updated_at=now,
                     )
                 )
+            await notify_processing_change(session)
 
     async def _reconcile_deleted_artifacts(self) -> None:
         now = utcnow()
@@ -422,6 +426,7 @@ class LeaseStage(WorkerStage):
                     .with_for_update(of=ProcessingRun, skip_locked=True)
                 )
             ).all()
+            queued_any = False
             for run in runs:
                 chunks = (
                     await session.execute(
@@ -485,6 +490,9 @@ class LeaseStage(WorkerStage):
                 run.available_at = now
                 run.completed_at = None
                 run.last_error = None
+                queued_any = True
+            if queued_any:
+                await notify_processing_change(session)
 
     async def _claim_one(self) -> ProcessingRun | None:
         now = utcnow()
@@ -517,6 +525,7 @@ class LeaseStage(WorkerStage):
             run.lease_token = uuid4()
             run.started_at = run.started_at or now
             run.last_error = None
+            await notify_processing_change(session)
             return run
 
     async def _record_failure(
@@ -567,6 +576,7 @@ class LeaseStage(WorkerStage):
                     error_message,
                     exc_info=True,
                 )
+                await notify_processing_change(session)
                 return
             exponent = min(run.attempts - 1, 20)
             delay = min(
@@ -601,3 +611,4 @@ class LeaseStage(WorkerStage):
                         updated_at=utcnow(),
                     )
                 )
+            await notify_processing_change(session)

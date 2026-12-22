@@ -1,3 +1,4 @@
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -112,6 +113,7 @@ class OpenAICompatibleChatProvider:
         api_key: str,
         model: str,
         timeout_seconds: float = 180.0,
+        stream_idle_timeout_seconds: float | None = 45.0,
         session_header: str | None = None,
         session_id: str | None = None,
         prompt_cache_key: str | None = None,
@@ -121,6 +123,17 @@ class OpenAICompatibleChatProvider:
         self._model = model
         self._prompt_cache_key = prompt_cache_key or None
         self._stream_options_supported = True
+        # Time-to-first-token is allowed the full ``timeout_seconds``: thinking
+        # models on large tool contexts can legitimately take a while before the
+        # first frame. Once the stream is flowing, a silent gap means the
+        # connection died mid-answer, so fail fast instead of waiting out the
+        # (much longer) request timeout. ``None`` or a non-positive value
+        # disables the idle check.
+        self._stream_idle_timeout_seconds = (
+            float(stream_idle_timeout_seconds)
+            if stream_idle_timeout_seconds is not None and stream_idle_timeout_seconds > 0
+            else None
+        )
         headers = {"Authorization": f"Bearer {api_key}"}
         if session_header and session_id:
             headers[session_header] = session_id
@@ -201,19 +214,40 @@ class OpenAICompatibleChatProvider:
                             else:
                                 raise self._error_for_status(response)
                         if not retry_without_stream_options:
-                            async for line in response.aiter_lines():
+                            lines = response.aiter_lines()
+                            idle_timeout = self._stream_idle_timeout_seconds
+                            first_frame_seen = False
+                            while True:
+                                try:
+                                    if first_frame_seen and idle_timeout is not None:
+                                        line = await asyncio.wait_for(
+                                            anext(lines), timeout=idle_timeout
+                                        )
+                                    else:
+                                        line = await anext(lines)
+                                except StopAsyncIteration:
+                                    return
+                                except TimeoutError as exc:
+                                    raise ChatProviderError(
+                                        "The model endpoint stalled while streaming",
+                                        retryable=True,
+                                    ) from exc
                                 if not line.startswith("data:"):
                                     continue
                                 payload = line[len("data:") :].strip()
                                 if not payload or payload == "[DONE]":
                                     continue
                                 try:
-                                    yield json.loads(payload)
+                                    frame = json.loads(payload)
                                 except ValueError as exc:
                                     raise ChatProviderError(
                                         "The model endpoint streamed a frame that is not JSON",
                                         retryable=True,
                                     ) from exc
+                                # From here on the stream is expected to keep
+                                # producing frames; a long silence is a stall.
+                                first_frame_seen = True
+                                yield frame
                             return
             except httpx.TimeoutException as exc:
                 raise ChatProviderError("The model endpoint timed out", retryable=True) from exc

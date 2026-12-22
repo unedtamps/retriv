@@ -12,6 +12,7 @@ import type {
   AgentSessionList,
   AgentSessionSummary,
   ProcessingActivity,
+  ProcessingRun,
   ApiKeyList,
   ChunkRegions,
   ConfirmVersionSuggestionInput,
@@ -31,6 +32,7 @@ import type {
   ProblemDetail,
   SessionToken,
   SetupStatus,
+  UpdateDocumentProfileInput,
   UpdateVersionGroupInput,
   Workspace,
   WorkspaceList,
@@ -601,6 +603,20 @@ export const api = {
     )
   },
 
+  updateDocumentProfile(
+    workspaceId: string,
+    documentId: string,
+    input: UpdateDocumentProfileInput,
+  ): Promise<DocumentVersionsDetail> {
+    return request<DocumentVersionsDetail>(
+      `/v1/workspaces/${encodeURIComponent(workspaceId)}/documents/${encodeURIComponent(documentId)}/profile`,
+      {
+        method: 'PATCH',
+        ...jsonOptions(input),
+      },
+    )
+  },
+
   listAgentSessions(
     options?: { includeArchived?: boolean; offset?: number; limit?: number; signal?: AbortSignal },
   ): Promise<AgentSessionList> {
@@ -816,6 +832,77 @@ export async function streamAgentRunEvents(input: {
     throw new ApiError(response.status, payload as ProblemDetail | null)
   }
   await consumeAgentEventStream(response, input.onEvent)
+}
+
+export interface ProcessingActivityStreamEvent {
+  type: 'snapshot'
+  items: ProcessingRun[]
+  total: number
+}
+
+/**
+ * Follow the server-pushed processing activity feed.
+ *
+ * The response is an SSE stream: frames separated by a blank line, JSON on
+ * `data:` lines, and `:` comment lines (keepalives) that carry nothing. The
+ * promise resolves when the server ends the stream and rejects when the
+ * connection fails, so the caller decides whether to reconnect.
+ */
+export async function streamProcessingActivity(input: {
+  signal?: AbortSignal
+  onEvent: (event: ProcessingActivityStreamEvent) => void
+}): Promise<void> {
+  const response = await send('/v1/processing-runs/stream', {
+    method: 'GET',
+    headers: { Accept: 'text/event-stream' },
+    signal: input.signal,
+  })
+  if (!response.ok) {
+    const isJson = response.headers.get('content-type')?.includes('json') ?? false
+    const payload = isJson ? ((await response.json()) as unknown) : null
+    throw new ApiError(response.status, payload as ProblemDetail | null)
+  }
+  const body = response.body
+  if (body === null) throw new ApiError(response.status, null)
+
+  const reader = body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+
+  function dispatch(frame: string): void {
+    for (const rawLine of frame.split('\n')) {
+      const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
+      if (line.startsWith(':')) continue
+      if (!line.startsWith('data:')) continue
+      const payload = line.slice(5).trim()
+      if (payload === '') continue
+      try {
+        input.onEvent(JSON.parse(payload) as ProcessingActivityStreamEvent)
+      } catch {
+        // Ignore frames that are not valid JSON.
+      }
+    }
+  }
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      buffer = buffer.replaceAll('\r\n', '\n')
+      let boundary = buffer.indexOf('\n\n')
+      while (boundary !== -1) {
+        dispatch(buffer.slice(0, boundary))
+        buffer = buffer.slice(boundary + 2)
+        boundary = buffer.indexOf('\n\n')
+      }
+    }
+    buffer += decoder.decode()
+    buffer = buffer.replaceAll('\r\n', '\n')
+    if (buffer.trim() !== '') dispatch(buffer)
+  } finally {
+    reader.releaseLock()
+  }
 }
 
 async function consumeAgentEventStream(
