@@ -8,15 +8,27 @@ from pathlib import PurePosixPath
 from uuid import UUID
 
 from app.db.models import (
+    RELATION_AMENDS,
+    RELATION_RENEWS,
+    RELATION_SUPERSEDES,
     VERSION_RELATION_PERIODIC_SERIES,
     VERSION_RELATION_SUPERSEDES,
     DocumentProfile,
 )
 from app.documents.intelligence import normalize_entity_name
 from app.documents.version_temporal import parse_effective_date
-from app.documents.version_types import _CandidateDoc
+from app.documents.version_types import _CandidateDoc, _PairRelationSignal
+
+VERSION_RELATION_TYPES = frozenset({RELATION_SUPERSEDES, RELATION_AMENDS, RELATION_RENEWS})
+
+_RELATION_SIGNAL_REASONS: dict[str, str] = {
+    RELATION_SUPERSEDES: "Explicit supersedes reference between documents",
+    RELATION_AMENDS: "Explicit amendment reference between documents",
+    RELATION_RENEWS: "Explicit renewal reference between documents",
+}
 
 _PERIODIC_CATEGORIES = frozenset({"financial_report", "meeting_memo", "invoice_receipt"})
+_PERIODIC_OR_DECK_CATEGORIES = _PERIODIC_CATEGORIES | {"presentation_deck"}
 _SUGGESTION_THRESHOLD = 0.55
 _MAX_SUGGESTIONS_PER_DOC = 3
 
@@ -237,6 +249,8 @@ def _parse_version_key(text: str | None) -> tuple[int, tuple[int, ...]] | None:
     if m:
         parts = tuple(int(p) for p in m.group(1).split("."))
         return (2, parts)
+    if "restated" in s or "reissued" in s:
+        return (1, (2,))
     if "final" in s or "signed" in s or "as filed" in s:
         return (1, (1,))
     if "draft" in s:
@@ -267,6 +281,15 @@ class _Chronology:
             return self.period_end
         if self.effective_date is not None:
             return self.effective_date
+        return self.created_at.date()
+
+    @property
+    def fallback_day(self) -> date:
+        """Calendar-preferring day used when comparing mixed dated/undated docs."""
+        if self.effective_date is not None:
+            return self.effective_date
+        if self.period_end is not None:
+            return self.period_end
         return self.created_at.date()
 
     @property
@@ -343,33 +366,52 @@ def document_chronology_key(
     )
 
 
+def _calibrated_sort_key(
+    chronology: _Chronology,
+) -> tuple[date, tuple[int, int, tuple[int, ...]], datetime, str]:
+    """Strict total-order key for calibrated group members (oldest first).
+
+    Prefers ``effective_date`` (which group calibration fills for fiscal-period
+    siblings) over raw ``period_end`` so mixed fiscal-period, dated, and
+    undated documents sort transitively and identically across all input
+    permutations.
+    """
+    return (
+        chronology.fallback_day,
+        chronology.version_sort_token,
+        chronology.created_at,
+        str(chronology.document_id),
+    )
+
+
 def _compare_chronology(a: _Chronology, b: _Chronology) -> int:
     """Pairwise "oldest first" comparison returning ``-1``, ``0`` or ``1``.
 
     Rules, in order:
 
-    1. When both documents have a parseable ``effective_date``, compare them.
-    2. Otherwise, when both have a parseable period key, compare period keys --
-       this is what keeps ``Q1 FY2027`` (no effective date) older than
-       ``Q2 FY2027`` instead of falling back to upload order.
-    3. Otherwise, when both have a parseable version key, compare versions.
-    4. Otherwise compare the derived anchor day, then ``created_at``, then id.
+    1. When both documents have a parseable ``effective_date`` and they differ,
+       compare them.
+    2. Otherwise, when both have a parseable ``period_key`` and they differ,
+       compare period keys -- this is what keeps ``Q1 FY2027`` (no effective
+       date) older than ``Q2 FY2027`` instead of falling back to upload order.
+    3. When both have a parseable ``version_key`` and they differ, compare
+       versions (even when both share an ``effective_date`` or ``period_key``).
+    4. Otherwise compare ``fallback_day`` (``effective_date`` -> ``period_end``
+       -> ``created_at.date()``), then ``created_at``, then id.
     """
-    if a.effective_date is not None and b.effective_date is not None:
-        if a.effective_date != b.effective_date:
-            return -1 if a.effective_date < b.effective_date else 1
-    else:
-        if a.period_key is not None and b.period_key is not None and a.period_key != b.period_key:
-            return -1 if a.period_key < b.period_key else 1
-        if (
-            a.version_key is not None
-            and b.version_key is not None
-            and a.version_key != b.version_key
-        ):
-            return -1 if a.version_key < b.version_key else 1
+    if (
+        a.effective_date is not None
+        and b.effective_date is not None
+        and a.effective_date != b.effective_date
+    ):
+        return -1 if a.effective_date < b.effective_date else 1
+    if a.period_key is not None and b.period_key is not None and a.period_key != b.period_key:
+        return -1 if a.period_key < b.period_key else 1
+    if a.version_key is not None and b.version_key is not None and a.version_key != b.version_key:
+        return -1 if a.version_key < b.version_key else 1
 
-    if a.anchor_day != b.anchor_day:
-        return -1 if a.anchor_day < b.anchor_day else 1
+    if a.fallback_day != b.fallback_day:
+        return -1 if a.fallback_day < b.fallback_day else 1
     if a.created_at != b.created_at:
         return -1 if a.created_at < b.created_at else 1
     if a.document_id != b.document_id:
@@ -389,30 +431,143 @@ def _candidate_chronology(candidate: _CandidateDoc) -> _Chronology:
     )
 
 
-def _pick_newer_document(a: _CandidateDoc, b: _CandidateDoc) -> UUID:
-    """Return the newer of two candidates using document chronology.
+def _is_version_relation_signal(relation_signal: _PairRelationSignal | None) -> bool:
+    return relation_signal is not None and relation_signal.relation_type in VERSION_RELATION_TYPES
 
-    Upload time is only a last-resort tie-breaker: a late-uploaded
+
+def _pick_newer_document(
+    a: _CandidateDoc,
+    b: _CandidateDoc,
+    *,
+    relation_signal: _PairRelationSignal | None = None,
+) -> UUID:
+    """Return the newer of two candidates using explicit relation or chronology.
+
+    When an explicit ``SUPERSEDES`` / ``AMENDS`` / ``RENEWS`` relation connects
+    the pair, its source document is always newer than its target. Otherwise
+    upload time is only a last-resort tie-breaker: a late-uploaded
     ``Q1 FY2027`` filing must still lose to an already-grouped ``Q2 FY2027``.
     """
+    if (
+        _is_version_relation_signal(relation_signal)
+        and relation_signal is not None
+        and relation_signal.source_document_id in (a.document_id, b.document_id)
+    ):
+        return relation_signal.source_document_id
     comparison = _compare_chronology(_candidate_chronology(a), _candidate_chronology(b))
     return a.document_id if comparison >= 0 else b.document_id
 
 
-def _about_different_subjects(a: _CandidateDoc, b: _CandidateDoc, *, same_doc_number: bool) -> bool:
+def _about_different_subjects(
+    a: _CandidateDoc,
+    b: _CandidateDoc,
+    *,
+    same_doc_number: bool,
+    has_relation_signal: bool = False,
+) -> bool:
+    if same_doc_number or has_relation_signal:
+        return False
     entities_a = _entity_set(a.profile)
     entities_b = _entity_set(b.profile)
     if not entities_a or not entities_b:
         return False
-    return not (entities_a & entities_b) and not same_doc_number
+    return not (entities_a & entities_b)
+
+
+def _classify_relation_kind(
+    a: _CandidateDoc,
+    b: _CandidateDoc,
+    *,
+    has_relation_signal: bool,
+    cat_a: str,
+    cat_b: str,
+) -> str:
+    if has_relation_signal:
+        return VERSION_RELATION_SUPERSEDES
+
+    period_a = _parse_period_key(a.profile.period_label if a.profile else None)
+    if period_a is None:
+        period_a = _parse_period_key(a.filename)
+    period_b = _parse_period_key(b.profile.period_label if b.profile else None)
+    if period_b is None:
+        period_b = _parse_period_key(b.filename)
+    ver_a = _parse_version_key(a.profile.version_label if a.profile else None)
+    if ver_a is None:
+        ver_a = _parse_version_key(a.filename)
+    ver_b = _parse_version_key(b.profile.version_label if b.profile else None)
+    if ver_b is None:
+        ver_b = _parse_version_key(b.filename)
+
+    if period_a is not None and period_a == period_b and ver_a != ver_b:
+        return VERSION_RELATION_SUPERSEDES
+
+    if (
+        period_a is not None
+        and period_b is not None
+        and period_a != period_b
+        and (cat_a in _PERIODIC_OR_DECK_CATEGORIES or cat_b in _PERIODIC_OR_DECK_CATEGORIES)
+    ):
+        return VERSION_RELATION_PERIODIC_SERIES
+
+    return (
+        VERSION_RELATION_PERIODIC_SERIES
+        if cat_a in _PERIODIC_CATEGORIES or cat_b in _PERIODIC_CATEGORIES
+        else VERSION_RELATION_SUPERSEDES
+    )
+
+
+_GENERIC_ENTITY_TOKENS = frozenset(
+    {
+        "inc",
+        "corp",
+        "corporation",
+        "ltd",
+        "limited",
+        "llc",
+        "llp",
+        "plc",
+        "gmbh",
+        "company",
+        "group",
+        "holdings",
+        "holding",
+        "international",
+        "global",
+        "tbk",
+        "persero",
+        "department",
+        "division",
+        "team",
+    }
+)
+
+
+def _entity_distinctive_tokens(entities: set[str]) -> set[str]:
+    tokens: set[str] = set()
+    for entity in entities:
+        for tok in re.findall(r"[a-z0-9]+", entity.lower()):
+            if len(tok) >= 3 and tok not in _GENERIC_ENTITY_TOKENS and not tok.isdigit():
+                tokens.add(tok)
+    return tokens
+
+
+def _has_partial_entity_overlap(entities_a: set[str], entities_b: set[str]) -> bool:
+    tokens_a = _entity_distinctive_tokens(entities_a)
+    tokens_b = _entity_distinctive_tokens(entities_b)
+    return bool(tokens_a & tokens_b)
 
 
 def _score_candidate_pair(
     a: _CandidateDoc,
     b: _CandidateDoc,
+    *,
+    relation_signal: _PairRelationSignal | None = None,
+    content_similarity: float | None = None,
 ) -> tuple[float, list[str], str]:
     reasons: list[str] = []
     score = 0.0
+
+    has_relation_signal = _is_version_relation_signal(relation_signal)
 
     num_a = _normalize_identifier(a.profile.document_number if a.profile else None)
     num_b = _normalize_identifier(b.profile.document_number if b.profile else None)
@@ -422,8 +577,31 @@ def _score_candidate_pair(
     entities_b = _entity_set(b.profile)
     shared_entities = entities_a & entities_b
 
-    if _about_different_subjects(a, b, same_doc_number=same_doc_number):
-        return 0.0, [], VERSION_RELATION_SUPERSEDES
+    stem_a = _stripped_filename_stem(a.filename)
+    stem_b = _stripped_filename_stem(b.filename)
+    stem_len = len(stem_a.replace(" ", ""))
+    matching_stem = bool(stem_a and stem_a == stem_b)
+
+    if _about_different_subjects(
+        a,
+        b,
+        same_doc_number=same_doc_number,
+        has_relation_signal=has_relation_signal,
+    ):
+        near_identical_content = content_similarity is not None and content_similarity >= 0.96
+        stem_with_partial_entity = bool(
+            matching_stem
+            and stem_len >= 6
+            and (content_similarity is None or content_similarity >= 0.96)
+            and _has_partial_entity_overlap(entities_a, entities_b)
+        )
+        if not (near_identical_content or stem_with_partial_entity):
+            return 0.0, [], VERSION_RELATION_SUPERSEDES
+        score -= 0.25
+
+    if has_relation_signal and relation_signal is not None:
+        score += 0.60
+        reasons.append(_RELATION_SIGNAL_REASONS[relation_signal.relation_type])
 
     if same_doc_number:
         score += 0.55
@@ -443,12 +621,8 @@ def _score_candidate_pair(
                         break
         reasons.append(f"Same primary entity ({display_entity})")
 
-    stem_a = _stripped_filename_stem(a.filename)
-    stem_b = _stripped_filename_stem(b.filename)
-    stem_len = len(stem_a.replace(" ", ""))
     if (
-        stem_a
-        and stem_a == stem_b
+        matching_stem
         and stem_len >= 4
         and (stem_len >= 6 or shared_entities or same_doc_number)
     ):
@@ -492,9 +666,24 @@ def _score_candidate_pair(
         score += 0.15
         reasons.append("Different period or version marker")
 
-    suggested_relation = (
-        VERSION_RELATION_PERIODIC_SERIES
-        if cat_a in _PERIODIC_CATEGORIES or cat_b in _PERIODIC_CATEGORIES
-        else VERSION_RELATION_SUPERSEDES
+    if content_similarity is not None:
+        if content_similarity >= 0.96:
+            score += 0.35
+            reasons.append("Near-identical document content")
+        elif content_similarity >= 0.90:
+            score += 0.22
+            reasons.append("Very high content similarity")
+        elif content_similarity >= 0.82:
+            score += 0.10
+            reasons.append("Similar document content")
+        elif content_similarity < 0.72 and not same_doc_number and not has_relation_signal:
+            score -= 0.25
+
+    suggested_relation = _classify_relation_kind(
+        a,
+        b,
+        has_relation_signal=has_relation_signal,
+        cat_a=cat_a,
+        cat_b=cat_b,
     )
-    return min(round(score, 3), 0.99), reasons, suggested_relation
+    return max(0.0, min(round(score, 3), 0.99)), reasons, suggested_relation

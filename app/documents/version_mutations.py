@@ -1,7 +1,8 @@
 """Writes that create, reorder, merge and resolve document version groups."""
 
 from collections.abc import Sequence
-from datetime import UTC, date, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from sqlalchemy import and_, delete, or_, select
@@ -22,7 +23,12 @@ from app.db.models import (
     DocumentWorkspace,
 )
 from app.documents.version_queries import _require_live_workspace_document
-from app.documents.version_scoring import _PERIODIC_CATEGORIES, document_chronology_key
+from app.documents.version_scoring import (
+    _PERIODIC_CATEGORIES,
+    _build_chronology,
+    _calibrated_sort_key,
+    _Chronology,
+)
 from app.documents.version_temporal import resolve_member_valid_from
 
 
@@ -165,14 +171,14 @@ async def _load_group_member_rows(
     return [(row[0], row[1], row[2], row[3]) for row in rows]
 
 
-def _member_chronology_key(
+def _member_chronology(
     member: DocumentVersionMember,
     filename: str,
     created_at: datetime,
     profile: DocumentProfile | None,
-) -> tuple[date, tuple[int, int, tuple[int, ...]], datetime, str]:
-    """Chronological sort key for a group member (oldest first)."""
-    return document_chronology_key(
+) -> _Chronology:
+    """Normalized chronology for a group member (oldest first)."""
+    return _build_chronology(
         effective_date=profile.effective_date if profile is not None else None,
         period_label=profile.period_label if profile is not None else None,
         version_label=profile.version_label if profile is not None else None,
@@ -180,6 +186,32 @@ def _member_chronology_key(
         created_at=created_at,
         document_id=member.document_id,
     )
+
+
+def _calibrate_group_chronologies(chronologies: Sequence[_Chronology]) -> list[_Chronology]:
+    """Align fiscal-period-only members onto the group's calendar timeline.
+
+    A company like NVIDIA has ``Q2 FY2027`` ending ``2026-07-26`` (roughly
+    -339 days from calendar ``2027-06-30``). When one group member has both a
+    ``period_end`` and an ``effective_date``, that observed offset lets us
+    project period-only siblings (such as an undated ``Q1 FY2027``) onto the
+    same calendar scale so sorting against undated-label dated docs stays
+    transitive and order-independent.
+    """
+    offsets = sorted(
+        (c.effective_date - c.period_end).days
+        for c in chronologies
+        if c.effective_date is not None and c.period_end is not None
+    )
+    if not offsets:
+        return list(chronologies)
+    median_offset = offsets[len(offsets) // 2]
+    return [
+        replace(c, effective_date=c.period_end + timedelta(days=median_offset))
+        if c.effective_date is None and c.period_end is not None
+        else c
+        for c in chronologies
+    ]
 
 
 async def recompute_group_temporal_validity(
@@ -364,7 +396,7 @@ async def _insert_member_chronologically(
     link, profile = await _require_live_workspace_document(
         session, workspace_id=workspace_id, document_id=document_id
     )
-    new_key = document_chronology_key(
+    new_chronology = _build_chronology(
         effective_date=profile.effective_date if profile is not None else None,
         period_label=profile.period_label if profile is not None else None,
         version_label=profile.version_label if profile is not None else None,
@@ -373,7 +405,13 @@ async def _insert_member_chronologically(
         document_id=document_id,
     )
 
-    index = sum(1 for row in existing if _member_chronology_key(*row) < new_key)
+    calibrated = _calibrate_group_chronologies(
+        [*(_member_chronology(*row) for row in existing), new_chronology]
+    )
+    existing_keys = [_calibrated_sort_key(c) for c in calibrated[:-1]]
+    new_key = _calibrated_sort_key(calibrated[-1])
+
+    index = sum(1 for existing_key in existing_keys if existing_key < new_key)
     positions = {row[0].document_id: offset for offset, row in enumerate(existing)}
     if must_rank_after is not None and must_rank_after in positions:
         index = max(index, positions[must_rank_after] + 1)
@@ -809,7 +847,10 @@ async def _apply_chronological_order(session: AsyncSession, *, group_id: UUID) -
     their current relative order instead of being shuffled arbitrarily.
     """
     rows = await _load_group_member_rows(session, group_id=group_id)
-    ordered = sorted(rows, key=lambda row: _member_chronology_key(*row))
+    calibrated = _calibrate_group_chronologies([_member_chronology(*row) for row in rows])
+    paired = list(zip(rows, calibrated, strict=True))
+    paired.sort(key=lambda item: _calibrated_sort_key(item[1]))
+    ordered = [row for row, _ in paired]
     total = len(ordered)
     for index, row in enumerate(ordered, start=1):
         member = row[0]

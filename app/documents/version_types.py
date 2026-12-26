@@ -88,3 +88,11 @@ class _CandidateDoc:
     filename: str
     created_at: datetime
     profile: DocumentProfile | None
+
+
+@dataclass(frozen=True)
+class _PairRelationSignal:
+    relation_type: str  # "SUPERSEDES" | "AMENDS" | "RENEWS"
+    source_document_id: UUID
+    target_document_id: UUID
+    confidence: float
