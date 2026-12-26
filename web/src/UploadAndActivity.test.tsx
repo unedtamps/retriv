@@ -53,11 +53,8 @@ describe('upload and processing activity', () => {
     render(<App />)
 
     expect(await screen.findByRole('heading', { name: 'Upload context', level: 1 })).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: 'Open navigation' }))
-    await user.click(
-      screen.getByRole('button', { name: 'Current workspace Launch notes, switch workspace' }),
-    )
-    await user.click(screen.getByRole('menuitemradio', { name: 'Switch to Second space' }))
+    const workspaceTabs = screen.getByRole('tablist', { name: 'Workspaces' })
+    await user.click(within(workspaceTabs).getByRole('tab', { name: /Second space/ }))
     expect(screen.getByRole('heading', { name: 'Upload context', level: 1 })).toBeInTheDocument()
     expect(screen.getByRole('combobox', { name: 'Workspace' })).toHaveValue('workspace-2')
     expect(window.location.pathname).toBe('/upload-context')

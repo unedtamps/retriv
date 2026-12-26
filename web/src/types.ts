@@ -597,3 +597,75 @@ export interface AgentMessageStartResponse {
   user_message: AgentSessionMessage
   run: AgentRunSummary
 }
+
+/** A typed, directed edge between two documents in the same workspace. */
+export type DocumentRelationType =
+  | 'AMENDS'
+  | 'REFERENCES'
+  | 'SUPERSEDES'
+  | 'EXHIBITS_OF'
+  | 'RENEWS'
+
+export type DocumentGraphEdgeKind =
+  | 'version_supersedes'
+  | 'version_periodic_series'
+  | 'relation'
+  | 'suggestion'
+
+export interface DocumentGraphNode {
+  document_id: string
+  filename: string
+  title: string | null
+  doc_category: string
+  doc_subtype: string | null
+  period_label: string | null
+  effective_date: string | null
+  status: string
+  primary_entity: string | null
+  version_group_id: string | null
+  version_group_name: string | null
+  version_relation_kind: VersionRelationKind | null
+  version_rank: number | null
+  version_count: number | null
+  is_latest: boolean | null
+  is_superseded: boolean
+}
+
+export interface DocumentGraphEdge {
+  id: string
+  kind: DocumentGraphEdgeKind
+  source_document_id: string
+  target_document_id: string
+  relation_type: string
+  confidence: number | null
+  label: string | null
+  group_id: string | null
+  relation_id: string | null
+  suggestion_id: string | null
+  suggested_relation: VersionRelationKind | null
+  reasons: string[]
+}
+
+export interface DocumentGraph {
+  workspace_id: string
+  nodes: DocumentGraphNode[]
+  edges: DocumentGraphEdge[]
+}
+
+export interface CreateDocumentRelationInput {
+  source_document_id: string
+  target_document_id: string
+  relation_type: DocumentRelationType
+  evidence_note?: string
+}
+
+export interface DocumentRelationItem {
+  id: string
+  workspace_id: string
+  source_document_id: string
+  target_document_id: string
+  relation_type: DocumentRelationType
+  confidence: number
+  evidence_note: string | null
+  created_at: string
+}

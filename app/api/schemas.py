@@ -369,6 +369,73 @@ class UpdateDocumentProfileRequest(BaseModel):
     period_label: str | None = Field(default=None, max_length=128)
 
 
+DocumentRelationType = Literal["AMENDS", "REFERENCES", "SUPERSEDES", "EXHIBITS_OF", "RENEWS"]
+DocumentGraphEdgeKind = Literal[
+    "version_supersedes",
+    "version_periodic_series",
+    "relation",
+    "suggestion",
+]
+
+
+class DocumentGraphNodeResponse(BaseModel):
+    document_id: UUID
+    filename: str
+    title: str | None = None
+    doc_category: str = "other"
+    doc_subtype: str | None = None
+    period_label: str | None = None
+    effective_date: str | None = None
+    status: str
+    primary_entity: str | None = None
+    version_group_id: UUID | None = None
+    version_group_name: str | None = None
+    version_relation_kind: VersionRelationKind | None = None
+    version_rank: int | None = None
+    version_count: int | None = None
+    is_latest: bool | None = None
+    is_superseded: bool = False
+
+
+class DocumentGraphEdgeResponse(BaseModel):
+    id: str
+    kind: DocumentGraphEdgeKind
+    source_document_id: UUID
+    target_document_id: UUID
+    relation_type: str
+    confidence: float | None = None
+    label: str | None = None
+    group_id: UUID | None = None
+    relation_id: UUID | None = None
+    suggestion_id: UUID | None = None
+    suggested_relation: VersionRelationKind | None = None
+    reasons: list[str] = Field(default_factory=list)
+
+
+class DocumentGraphResponse(BaseModel):
+    workspace_id: UUID
+    nodes: list[DocumentGraphNodeResponse]
+    edges: list[DocumentGraphEdgeResponse]
+
+
+class CreateDocumentRelationRequest(BaseModel):
+    source_document_id: UUID
+    target_document_id: UUID
+    relation_type: DocumentRelationType
+    evidence_note: str | None = Field(default=None, max_length=500)
+
+
+class DocumentRelationResponse(BaseModel):
+    id: UUID
+    workspace_id: UUID
+    source_document_id: UUID
+    target_document_id: UUID
+    relation_type: DocumentRelationType
+    confidence: float
+    evidence_note: str | None = None
+    created_at: datetime
+
+
 class DocumentSourceRegion(BaseModel):
     """One source region or block anchor a chunk was extracted from."""
 

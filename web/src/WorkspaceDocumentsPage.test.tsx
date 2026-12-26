@@ -47,12 +47,14 @@ describe('workspace and document pages', () => {
     render(<App />)
 
     expect(await gotoOverview(user)).toBeInTheDocument()
+    const workspaceTabs = screen.getByRole('tablist', { name: 'Workspaces' })
+    expect(within(workspaceTabs).getByRole('tab', { name: /Launch notes/ })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    )
     await user.click(screen.getByRole('button', { name: 'Open navigation' }))
     expect(screen.queryByRole('button', { name: 'New workspace' })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Users' })).not.toBeInTheDocument()
-    expect(
-      screen.getByRole('button', { name: 'Current workspace Launch notes, switch workspace' }),
-    ).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Close navigation drawer' }))
     await user.click(screen.getByRole('button', { name: 'Manage access' }))
     expect(await screen.findByRole('heading', { name: 'Members', level: 1 })).toBeInTheDocument()
@@ -231,12 +233,13 @@ describe('workspace and document pages', () => {
     render(<App />)
 
     expect(await screen.findByRole('heading', { name: 'Documents', level: 1 })).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: 'Open navigation' }))
-    await user.click(
-      screen.getByRole('button', { name: 'Current workspace Launch notes, switch workspace' }),
-    )
-    await user.click(screen.getByRole('menuitemradio', { name: 'Switch to Read only' }))
+    const workspaceTabs = screen.getByRole('tablist', { name: 'Workspaces' })
+    await user.click(within(workspaceTabs).getByRole('tab', { name: /Read only/ }))
     expect(await screen.findByRole('heading', { name: 'Documents', level: 1 })).toBeInTheDocument()
+    expect(within(workspaceTabs).getByRole('tab', { name: /Read only/ })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    )
     await user.click(screen.getByRole('button', { name: 'Open navigation' }))
     const navigation = screen.getByRole('navigation', { name: 'Main navigation' })
     expect(within(navigation).getByRole('button', { name: 'Documents' })).toHaveClass('nav-link-active')
@@ -257,8 +260,8 @@ describe('workspace and document pages', () => {
     expect(window.location.search).toContain('view=overview')
   })
 
-  it('stays on the api keys view when the workspace is switched', async () => {
-    window.history.replaceState(null, '', '/dashboard?view=api-keys')
+  it('preserves the chosen workspace tab across documents, members, overview, and api keys', async () => {
+    window.history.replaceState(null, '', '/dashboard?view=documents')
     writeSessionToken('member-token')
     installApi(owner, [
       workspace,
@@ -268,13 +271,26 @@ describe('workspace and document pages', () => {
 
     render(<App />)
 
-    expect(await screen.findByRole('heading', { name: 'API keys', level: 1 })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: 'Documents', level: 1 })).toBeInTheDocument()
+    const workspaceTabs = screen.getByRole('tablist', { name: 'Workspaces' })
+    await user.click(within(workspaceTabs).getByRole('tab', { name: /Read only/ }))
+    expect(window.location.search).toContain('ws=workspace-2')
 
+    // Navigating to Members preserves the selected workspace tab.
     await user.click(screen.getByRole('button', { name: 'Open navigation' }))
-    await user.click(screen.getByRole('button', { name: /switch workspace/ }))
-    await user.click(screen.getByRole('menuitemradio', { name: 'Switch to Read only' }))
+    await user.click(screen.getByRole('button', { name: 'Members' }))
+    expect(await screen.findByRole('heading', { name: 'Members', level: 1 })).toBeInTheDocument()
+    expect(
+      within(screen.getByRole('tablist', { name: 'Workspaces' })).getByRole('tab', {
+        name: /Read only/,
+      }),
+    ).toHaveAttribute('aria-selected', 'true')
 
+    // Platform pages hide the workspace tab bar but preserve the workspace selection on return.
+    await user.click(screen.getByRole('button', { name: 'Open navigation' }))
+    await user.click(screen.getByRole('button', { name: 'API keys' }))
     expect(await screen.findByRole('heading', { name: 'API keys', level: 1 })).toBeInTheDocument()
+    expect(screen.queryByRole('tablist', { name: 'Workspaces' })).not.toBeInTheDocument()
     expect(window.location.search).toContain('view=api-keys')
     expect(window.location.search).toContain('ws=workspace-2')
   })
