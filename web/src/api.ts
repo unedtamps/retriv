@@ -16,10 +16,13 @@ import type {
   ApiKeyList,
   ChunkRegions,
   ConfirmVersionSuggestionInput,
+  CreateDocumentRelationInput,
   CreatedApiKey,
   CreatedUser,
   CurrentUser,
+  DocumentGraph,
   DocumentList,
+  DocumentRelationItem,
   DocumentSearchResponse,
   DocumentTextLayer,
   DocumentUpload,
@@ -614,6 +617,34 @@ export const api = {
         method: 'PATCH',
         ...jsonOptions(input),
       },
+    )
+  },
+
+  /** Everything the Obsidian-style graph needs, in one workspace-scoped read. */
+  getDocumentGraph(workspaceId: string, signal?: AbortSignal): Promise<DocumentGraph> {
+    return request<DocumentGraph>(
+      `/v1/workspaces/${encodeURIComponent(workspaceId)}/documents/graph`,
+      { signal },
+    )
+  },
+
+  createDocumentRelation(
+    workspaceId: string,
+    input: CreateDocumentRelationInput,
+  ): Promise<DocumentRelationItem> {
+    return request<DocumentRelationItem>(
+      `/v1/workspaces/${encodeURIComponent(workspaceId)}/documents/relations`,
+      {
+        method: 'POST',
+        ...jsonOptions(input),
+      },
+    )
+  },
+
+  deleteDocumentRelation(workspaceId: string, relationId: string): Promise<void> {
+    return request<void>(
+      `/v1/workspaces/${encodeURIComponent(workspaceId)}/documents/relations/${encodeURIComponent(relationId)}`,
+      { method: 'DELETE' },
     )
   },
 

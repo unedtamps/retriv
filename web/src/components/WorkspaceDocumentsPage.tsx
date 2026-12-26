@@ -1,5 +1,16 @@
-import { useDeferredValue, useEffect, useState } from 'react'
-import { Check, ChevronDown, ChevronUp, FileUp, GitBranch, LockKeyhole, Search, X } from 'lucide-react'
+import { lazy, Suspense, useDeferredValue, useEffect, useState } from 'react'
+import {
+  Check,
+  ChevronDown,
+  ChevronUp,
+  FileUp,
+  GitBranch,
+  List,
+  LockKeyhole,
+  Search,
+  Workflow,
+  X,
+} from 'lucide-react'
 import { api, getErrorMessage, isUnauthorized } from '../api'
 import type { ApiResource } from '../hooks/useApiResource'
 import type { ProcessingRuns } from '../hooks/useProcessingRuns'
@@ -16,6 +27,12 @@ import type { DocumentUpload, DocumentVersionSuggestion, Workspace } from '../ty
 import { DocumentTable } from './DocumentTable'
 import { DocumentVersionsDialog } from './DocumentVersionsDialog'
 import { RefreshButton } from './ui/RefreshButton'
+
+const DocumentGraphView = lazy(() =>
+  import('./DocumentGraphView').then((module) => ({ default: module.DocumentGraphView })),
+)
+
+type DocumentsTab = 'list' | 'graph'
 
 type StatusFilter = 'all' | 'ready' | 'active' | 'failed'
 
@@ -56,6 +73,17 @@ function matchesSearchQuery(document: DocumentUpload, query: string): boolean {
   return false
 }
 
+function GraphPanelFallback() {
+  return (
+    <div
+      aria-label="Loading document canvas"
+      className="flex h-[min(74vh,720px)] min-h-[500px] items-center justify-center rounded-card border border-line bg-surface"
+    >
+      <span className="text-xs text-ink-muted">Loading canvas…</span>
+    </div>
+  )
+}
+
 export function WorkspaceDocumentsPage({
   workspace,
   documents,
@@ -80,10 +108,12 @@ export function WorkspaceDocumentsPage({
   const [typeFilter, setTypeFilter] = useState<(typeof TYPE_CHIPS)[number] | 'all'>('all')
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all')
   const [hideSuperseded, setHideSuperseded] = useState(false)
+  const [activeTab, setActiveTab] = useState<DocumentsTab>('list')
   const [inspectDocumentId, setInspectDocumentId] = useState<string | null>(null)
   const [suggestions, setSuggestions] = useState<DocumentVersionSuggestion[]>([])
   const [suggestionsExpanded, setSuggestionsExpanded] = useState(false)
   const [suggestionsTick, setSuggestionsTick] = useState(0)
+  const [graphRefreshTick, setGraphRefreshTick] = useState(0)
   const [busySuggestionId, setBusySuggestionId] = useState<string | null>(null)
   const deferredName = useDeferredValue(nameFilter.trim().toLowerCase())
 
@@ -92,6 +122,8 @@ export function WorkspaceDocumentsPage({
     setStatusFilter('all')
     setNameFilter('')
     setHideSuperseded(false)
+    // Deliberately keep `activeTab`: the List/Graph choice belongs to the user,
+    // not the workspace, so switching workspaces stays on the Graph tab.
     setInspectDocumentId(null)
     setSuggestions([])
     setSuggestionsExpanded(false)
@@ -192,6 +224,12 @@ export function WorkspaceDocumentsPage({
   function handleRefreshAll() {
     documents.reload()
     setSuggestionsTick((tick) => tick + 1)
+    setGraphRefreshTick((tick) => tick + 1)
+  }
+
+  function handleCanvasChanged() {
+    documents.reload()
+    setSuggestionsTick((tick) => tick + 1)
   }
 
   return (
@@ -204,6 +242,46 @@ export function WorkspaceDocumentsPage({
           </span>
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-2">
+          {restricted ? null : (
+            <div
+              role="tablist"
+              aria-label="Documents view"
+              className="inline-flex items-center rounded-full border border-line bg-sunken p-0.5"
+            >
+              <button
+                type="button"
+                role="tab"
+                id="documents-tab-list"
+                aria-selected={activeTab === 'list'}
+                aria-controls="documents-list-panel"
+                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent ${
+                  activeTab === 'list'
+                    ? 'bg-surface text-ink shadow-card'
+                    : 'text-ink-muted hover:text-ink'
+                }`}
+                onClick={() => setActiveTab('list')}
+              >
+                <List aria-hidden="true" size={13} strokeWidth={1.8} />
+                List
+              </button>
+              <button
+                type="button"
+                role="tab"
+                id="documents-tab-graph"
+                aria-selected={activeTab === 'graph'}
+                aria-controls="documents-graph-panel"
+                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent ${
+                  activeTab === 'graph'
+                    ? 'bg-surface text-ink shadow-card'
+                    : 'text-ink-muted hover:text-ink'
+                }`}
+                onClick={() => setActiveTab('graph')}
+              >
+                <Workflow aria-hidden="true" size={13} strokeWidth={1.8} />
+                Canvas
+              </button>
+            </div>
+          )}
           {restricted ? null : (
             <RefreshButton
               label="Refresh document status"
@@ -228,8 +306,8 @@ export function WorkspaceDocumentsPage({
             Ask a workspace owner for access. A platform admin role alone is not enough.
           </p>
         </section>
-      ) : (
-        <>
+      ) : activeTab === 'list' ? (
+        <div role="tabpanel" id="documents-list-panel" aria-labelledby="documents-tab-list">
           {visibleSuggestions.length > 0 ? (
             <section
               aria-label="Pending version suggestions"
@@ -428,7 +506,38 @@ export function WorkspaceDocumentsPage({
               onDelete={onDeleteDocument}
             />
           </div>
-        </>
+        </div>
+      ) : (
+        <div
+          role="tabpanel"
+          id="documents-graph-panel"
+          aria-labelledby="documents-tab-graph"
+          className="mt-5"
+        >
+          <Suspense fallback={<GraphPanelFallback />}>
+            <DocumentGraphView
+              key={workspace.id}
+              workspace={workspace}
+              refreshKey={graphRefreshTick}
+              filteredDocumentIds={filtered.map((document) => document.id)}
+              hasActiveFilters={hasActiveFilters}
+              canManage={workspace.can_delete}
+              canView={Boolean(canView)}
+              onPreview={(documentId) => {
+                const target = items.find((item) => item.id === documentId)
+                if (target !== undefined && onView !== undefined) {
+                  onView(target)
+                  return
+                }
+                onOpenDocumentById?.(documentId)
+              }}
+              onInspectVersions={(documentId) => setInspectDocumentId(documentId)}
+              onChanged={handleCanvasChanged}
+              onUnauthorized={onUnauthorized}
+              onNotice={onNotice}
+            />
+          </Suspense>
+        </div>
       )}
 
       {inspectDocument !== null ? (

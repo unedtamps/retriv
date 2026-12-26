@@ -90,4 +90,50 @@ describe('app shell', () => {
     await user.click(screen.getByRole('button', { name: 'Close navigation' }))
     expect(screen.queryByRole('dialog', { name: 'Primary navigation' })).not.toBeInTheDocument()
   })
+
+  it('switches workspaces directly via the page tab bar and preserves the active tab across pages', async () => {
+    window.history.replaceState(null, '', '/dashboard?view=documents')
+    writeSessionToken('member-token')
+    const secondWorkspace = {
+      ...workspace,
+      id: 'workspace-2',
+      slug: 'legal',
+      name: 'Legal',
+      membership_role: 'editor' as const,
+    }
+    installApi(owner, [workspace, secondWorkspace])
+    const user = userEvent.setup()
+
+    render(<App />)
+
+    expect(await screen.findByRole('heading', { name: 'Documents', level: 1 })).toBeInTheDocument()
+    const tablist = screen.getByRole('tablist', { name: 'Workspaces' })
+    expect(within(tablist).getByRole('tab', { name: /Launch notes/ })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    )
+
+    await user.click(within(tablist).getByRole('tab', { name: /Legal/ }))
+    expect(within(tablist).getByRole('tab', { name: /Legal/ })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    )
+    expect(localStorage.getItem('retriv.workspace')).toBe('workspace-2')
+
+    // Switch to Overview -> Legal remains selected.
+    await user.click(screen.getByRole('button', { name: 'Open navigation' }))
+    await user.click(screen.getByRole('button', { name: 'Overview' }))
+    expect(await screen.findByRole('heading', { name: 'Legal', level: 1 })).toBeInTheDocument()
+    expect(
+      within(screen.getByRole('tablist', { name: 'Workspaces' })).getByRole('tab', {
+        name: /Legal/,
+      }),
+    ).toHaveAttribute('aria-selected', 'true')
+
+    // Switch to Upload -> Legal remains selected and pre-fills the destination.
+    await user.click(screen.getByRole('button', { name: 'Open navigation' }))
+    await user.click(screen.getByRole('link', { name: 'Upload context' }))
+    expect(await screen.findByRole('heading', { name: 'Upload context', level: 1 })).toBeInTheDocument()
+    expect(screen.getByRole('combobox', { name: 'Workspace' })).toHaveValue('workspace-2')
+  })
 })

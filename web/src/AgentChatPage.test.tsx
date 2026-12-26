@@ -405,12 +405,11 @@ describe('agent chat', () => {
     await screen.findByText('The workspace holds one report.')
 
     await user.click(screen.getByRole('button', { name: 'Open navigation' }))
-    await user.click(
-      screen.getByRole('button', { name: 'Current workspace Launch notes, switch workspace' }),
-    )
-    await user.click(screen.getByRole('menuitemradio', { name: 'Switch to Other notes' }))
-    const close = screen.queryByRole('button', { name: 'Close navigation drawer' })
-    if (close !== null) await user.click(close)
+    await user.click(screen.getByRole('button', { name: 'Overview' }))
+    const workspaceTabs = await screen.findByRole('tablist', { name: 'Workspaces' })
+    await user.click(within(workspaceTabs).getByRole('tab', { name: /Other notes/ }))
+    await user.click(screen.getByRole('button', { name: 'Open navigation' }))
+    await user.click(screen.getByRole('button', { name: 'Chat' }))
 
     expect(await screen.findByText('The workspace holds one report.')).toBeInTheDocument()
     expect(screen.getByText('What is in this workspace?')).toBeInTheDocument()

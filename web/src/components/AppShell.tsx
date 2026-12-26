@@ -1,7 +1,5 @@
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react'
 import {
-  Check,
-  ChevronDown,
   FileText,
   FileUp,
   HelpCircle,
@@ -263,9 +261,7 @@ export function AppShell({
             workspaces={workspaces}
             memberWorkspaces={memberWorkspaces}
             documentCount={documentCount}
-            selectedWorkspace={selectedWorkspace}
             conversation={conversation}
-            onSelectWorkspace={selectWorkspace}
             onSelectView={selectView}
             onNavigate={navigateFromNav}
             onCreateWorkspace={() => {
@@ -351,16 +347,6 @@ export function AppShell({
                     : selectedWorkspace?.name ?? 'All workspaces'}
                 </span>
               </div>
-            ) : isWorkspaceScopedView && !adminMode ? (
-              <div className="flex min-w-0 items-center gap-2 text-sm">
-                <span className="truncate font-medium text-ink">
-                  {selectedWorkspace?.name ?? 'Select a workspace'}
-                </span>
-                <span className="hidden text-line-strong sm:inline" aria-hidden="true">
-                  /
-                </span>
-                <span className="hidden truncate text-ink-muted sm:inline">{currentLabel}</span>
-              </div>
             ) : (
               <span className="truncate text-sm font-medium text-ink">{currentLabel}</span>
             )}
@@ -384,6 +370,16 @@ export function AppShell({
             />
           </div>
         </header>
+
+        {isWorkspaceScopedView && !adminMode && memberWorkspaces.length > 0 ? (
+          <WorkspaceTabBar
+            workspaces={memberWorkspaces}
+            selectedWorkspace={selectedWorkspace}
+            isAdmin={isAdmin}
+            onSelect={selectWorkspace}
+            onCreateWorkspace={onCreateWorkspace}
+          />
+        ) : null}
 
         <main id="main-content" inert={!isDesktop && navigationOpen}>
           {children}
@@ -414,9 +410,7 @@ interface SidebarNavigationProps {
   workspaces: Workspace[]
   memberWorkspaces: Workspace[]
   documentCount: number | null
-  selectedWorkspace: Workspace | null
   conversation?: AgentConversation
-  onSelectWorkspace: (workspaceId: string) => void
   onSelectView: (view: DashboardView) => void
   onNavigate: (event: MouseEvent<HTMLAnchorElement>, destination: AppRoute) => void
   onCreateWorkspace: () => void
@@ -442,9 +436,7 @@ function SidebarNavigation({
   workspaces,
   memberWorkspaces,
   documentCount,
-  selectedWorkspace,
   conversation,
-  onSelectWorkspace,
   onSelectView,
   onNavigate,
   onCreateWorkspace,
@@ -533,13 +525,6 @@ function SidebarNavigation({
         {adminMode ? null : (
           <div className={`shrink-0 ${hasMembership ? 'border-t border-line pt-3' : ''}`}>
             <p className="px-2.5 text-xs font-medium text-ink-faint">Workspace</p>
-            <div className="mt-1">
-              <WorkspaceSwitcher
-                workspaces={memberWorkspaces}
-                selectedWorkspace={selectedWorkspace}
-                onSelect={onSelectWorkspace}
-              />
-            </div>
 
             <ul className="mt-1.5 space-y-0.5">
               {WORKSPACE_SCOPED_NAV.map((item) => {
@@ -763,111 +748,64 @@ function SidebarNavigation({
   )
 }
 
-interface WorkspaceSwitcherProps {
+interface WorkspaceTabBarProps {
   workspaces: Workspace[]
   selectedWorkspace: Workspace | null
+  isAdmin: boolean
   onSelect: (workspaceId: string) => void
+  onCreateWorkspace: () => void
 }
 
-function WorkspaceSwitcher({
+function WorkspaceTabBar({
   workspaces,
   selectedWorkspace,
+  isAdmin,
   onSelect,
-}: WorkspaceSwitcherProps) {
-  const [open, setOpen] = useState(false)
-  const containerRef = useRef<HTMLDivElement>(null)
-
-  useEffect(() => {
-    if (!open) return
-
-    function closeOnEscape(event: KeyboardEvent) {
-      if (event.key === 'Escape') setOpen(false)
-    }
-    function closeOnPointerDown(event: PointerEvent) {
-      if (containerRef.current?.contains(event.target as Node)) return
-      setOpen(false)
-    }
-
-    window.addEventListener('keydown', closeOnEscape)
-    document.addEventListener('pointerdown', closeOnPointerDown)
-    return () => {
-      window.removeEventListener('keydown', closeOnEscape)
-      document.removeEventListener('pointerdown', closeOnPointerDown)
-    }
-  }, [open])
-
-  const canOpen = workspaces.length > 0
-
+  onCreateWorkspace,
+}: WorkspaceTabBarProps) {
   return (
-    <div ref={containerRef} className="relative">
-      <button
-        type="button"
-        className="flex w-full items-center gap-2.5 rounded-lg border border-transparent bg-transparent px-2.5 py-2 text-left transition-colors hover:bg-[var(--color-nav-hover)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
-        aria-haspopup={canOpen ? 'menu' : undefined}
-        aria-expanded={canOpen ? open : undefined}
-        aria-label={`Current workspace ${selectedWorkspace?.name ?? 'none'}, switch workspace`}
-        disabled={!canOpen}
-        onClick={() => setOpen((current) => !current)}
-      >
-        <Avatar
-          name={selectedWorkspace?.name ?? 'Retriv'}
-          seed={selectedWorkspace?.id ?? 'retriv'}
-          size="xs"
-        />
-        <span className="min-w-0 flex-1">
-          <span className="block truncate text-[0.875rem] font-medium text-ink">
-            {selectedWorkspace?.name ?? 'No workspace'}
-          </span>
-          <span className="block text-[0.6875rem] capitalize text-ink-faint">
-            {selectedWorkspace?.membership_role ?? 'Not assigned'}
-          </span>
-        </span>
-        {canOpen ? (
-          <ChevronDown
-            aria-hidden="true"
-            strokeWidth={1.65}
-            className={`shrink-0 transition-transform duration-150 ${
-              open ? 'rotate-180 text-ink' : 'text-ink-faint'
-            }`}
-            size={15}
-          />
-        ) : null}
-      </button>
-
-      {open && canOpen ? (
-        <div
-          role="menu"
-          aria-label="Switch workspace"
-          className="popover-enter absolute inset-x-0 top-[calc(100%+4px)] z-40 overflow-hidden rounded-card border border-line bg-surface p-1 shadow-raised"
-        >
+    <div className="sticky top-[3.25rem] z-10 border-b border-line bg-paper/95 backdrop-blur-sm">
+      <div className="flex items-center gap-1 overflow-x-auto px-4 scrollbar-none lg:px-5">
+        <div role="tablist" aria-label="Workspaces" className="flex items-center gap-1">
           {workspaces.map((workspace) => {
             const active = workspace.id === selectedWorkspace?.id
             return (
               <button
                 key={workspace.id}
                 type="button"
-                role="menuitemradio"
-                aria-checked={active}
-                className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm transition-colors hover:bg-[var(--color-nav-hover)] ${
-                  active ? 'font-medium text-ink' : 'text-ink-muted'
+                role="tab"
+                aria-selected={active}
+                className={`relative -mb-px inline-flex shrink-0 items-center gap-2 border-b-2 px-2.5 py-2 text-[0.8125rem] whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent ${
+                  active
+                    ? 'border-ink font-medium text-ink'
+                    : 'border-transparent text-ink-muted hover:border-line-strong hover:text-ink'
                 }`}
-                aria-label={`Switch to ${workspace.name}`}
-                onClick={() => {
-                  setOpen(false)
-                  onSelect(workspace.id)
-                }}
+                onClick={() => onSelect(workspace.id)}
               >
                 <Avatar name={workspace.name} seed={workspace.id} size="xs" />
-                <span className="min-w-0 flex-1 truncate">{workspace.name}</span>
-                <span className="shrink-0 text-[0.6875rem] capitalize text-ink-faint">
-                  {workspace.membership_role}
-                </span>
-                {active ? <Check aria-hidden="true" size={14} strokeWidth={1.75} /> : null}
+                <span>{workspace.name}</span>
+                {active && workspace.membership_role !== null ? (
+                  <span className="hidden text-[0.6875rem] font-normal capitalize text-ink-faint sm:inline">
+                    {workspace.membership_role}
+                  </span>
+                ) : null}
               </button>
             )
           })}
         </div>
-      ) : null}
+
+        {isAdmin ? (
+          <button
+            type="button"
+            className="btn-icon ml-1 h-7 w-7 shrink-0"
+            aria-label="Create workspace"
+            title="New workspace"
+            onClick={onCreateWorkspace}
+          >
+            <Plus aria-hidden="true" size={14} strokeWidth={1.8} />
+          </button>
+        ) : null}
+      </div>
     </div>
   )
 }

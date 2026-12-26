@@ -55,6 +55,19 @@ interface Notice {
   tone: 'success' | 'error'
 }
 
+const WORKSPACE_STORAGE_KEY = 'retriv.workspace'
+
+function readStoredWorkspaceId(workspaces: Workspace[]): string | null {
+  if (typeof localStorage === 'undefined') return null
+  const stored = localStorage.getItem(WORKSPACE_STORAGE_KEY)
+  if (stored === null) return null
+  return workspaces.some(
+    (workspace) => workspace.id === stored && workspace.membership_role !== null,
+  )
+    ? stored
+    : null
+}
+
 export function Dashboard({
   route,
   onNavigate,
@@ -74,8 +87,8 @@ export function Dashboard({
       readDashboardView(window.location.search, isAdmin, adminMode) ??
       (adminMode ? 'admin-overview' : 'overview'),
   )
-  const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string | null>(() =>
-    readDashboardWorkspaceId(window.location.search, workspaces),
+  const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string | null>(
+    () => readDashboardWorkspaceId(window.location.search, workspaces) ?? readStoredWorkspaceId(workspaces),
   )
   const [searchQuery, setSearchQuery] = useState('')
   const [focusDocumentId, setFocusDocumentId] = useState<string | null>(null)
@@ -104,6 +117,11 @@ export function Dashboard({
   const documents = useWorkspaceDocuments(selectedWorkspace, onUnauthorized)
   const runs = useProcessingRuns(onUnauthorized)
   const conversation = useAgentConversation(onUnauthorized, user.id)
+
+  useEffect(() => {
+    if (typeof localStorage === 'undefined' || selectedWorkspaceId === null) return
+    localStorage.setItem(WORKSPACE_STORAGE_KEY, selectedWorkspaceId)
+  }, [selectedWorkspaceId])
 
   useEffect(() => {
     if (route !== '/dashboard') return
