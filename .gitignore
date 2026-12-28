@@ -11,6 +11,7 @@ htmlcov/
 data
 .zcode/
 .impeccable/
+.spannercg/
 
 # local model/tessdata caches used by offline diagnostics
 .cache/

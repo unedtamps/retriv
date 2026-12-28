@@ -113,6 +113,9 @@ def _engine(model_path: str | None) -> Any:
     global _ENGINE, _ENGINE_KEY
     if _ENGINE is not None and model_path == _ENGINE_KEY:
         return _ENGINE
+    from app.extraction.markdown_ir import _pin_onnx_threads
+
+    _pin_onnx_threads()
     try:
         from rapid_layout import ModelType, RapidLayout
 

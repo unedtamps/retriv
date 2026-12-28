@@ -70,11 +70,17 @@ async def revoke_api_key(session: AsyncSession, *, key_id: UUID, user_id: UUID) 
 async def authenticate_api_key(session: AsyncSession, key: str) -> User | None:
     if not looks_like_api_key(key):
         return None
-    record = await session.scalar(select(ApiKey).where(ApiKey.key_hash == hash_api_key(key)))
-    if record is None or record.revoked_at is not None:
+    row = (
+        await session.execute(
+            select(ApiKey, User)
+            .join(User, User.id == ApiKey.user_id)
+            .where(ApiKey.key_hash == hash_api_key(key))
+        )
+    ).first()
+    if row is None:
         return None
-    user = await session.get(User, record.user_id)
-    if user is None or not user.is_active:
+    record, user = row
+    if record.revoked_at is not None or not user.is_active:
         return None
     await touch_api_key(session, record)
     return user

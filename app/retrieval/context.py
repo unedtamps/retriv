@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import logging
 import math
@@ -168,16 +169,7 @@ _SEARCH_VECTORS_SQL = """
     SELECT
         nearest.score,
         chunk.id AS chunk_id,
-        (
-            SELECT link.workspace_id
-            FROM document_workspaces AS link
-            WHERE link.document_id = chunk.document_id
-              AND link.workspace_id IN :workspace_ids
-              AND link.deleted_at IS NULL
-              AND {_LINK_VISIBILITY_SQL}
-            ORDER BY link.workspace_id
-            LIMIT 1
-        ) AS workspace_id,
+        link.workspace_id AS workspace_id,
         chunk.origin_workspace_id AS origin_workspace_id,
         chunk.document_id,
         chunk.processing_run_id,
@@ -189,21 +181,22 @@ _SEARCH_VECTORS_SQL = """
         chunk.section_key,
         chunk.is_heading_only,
         chunk.page_numbers,
-        (
-            SELECT link.filename
-            FROM document_workspaces AS link
-            WHERE link.document_id = chunk.document_id
-              AND link.workspace_id IN :workspace_ids
-              AND link.deleted_at IS NULL
-              AND {_LINK_VISIBILITY_SQL}
-            ORDER BY link.workspace_id
-            LIMIT 1
-        ) AS filename
+        link.filename AS filename
     FROM nearest
     JOIN document_chunks AS chunk
       ON chunk.id = nearest.chunk_id
     JOIN documents AS document
       ON document.id = chunk.document_id
+    JOIN LATERAL (
+        SELECT link.workspace_id, link.filename
+        FROM document_workspaces AS link
+        WHERE link.document_id = chunk.document_id
+          AND link.workspace_id IN :workspace_ids
+          AND link.deleted_at IS NULL
+          AND {_LINK_VISIBILITY_SQL}
+        ORDER BY link.workspace_id
+        LIMIT 1
+    ) AS link ON TRUE
     WHERE chunk.content_hash = nearest.embedding_content_hash
       AND document.deleted_at IS NULL
       AND document.active_processing_run_id = chunk.processing_run_id
@@ -211,14 +204,6 @@ _SEARCH_VECTORS_SQL = """
       AND (
           :filter_document_ids_active = FALSE
           OR chunk.document_id IN :eligible_document_ids
-      )
-      AND EXISTS (
-          SELECT 1
-          FROM document_workspaces AS link
-          WHERE link.document_id = chunk.document_id
-            AND link.workspace_id IN :workspace_ids
-            AND link.deleted_at IS NULL
-            AND {_LINK_VISIBILITY_SQL}
       )
     ORDER BY nearest.score DESC
     LIMIT :limit
@@ -420,10 +405,11 @@ class ContextRetriever:
             headers={"Authorization": f"Bearer {settings.embedding_api_key.get_secret_value()}"},
             timeout=settings.embedding_timeout_seconds,
         )
-        self._bm25_available = False
+        self._bm25_available: bool | None = False if not self._is_postgres else None
         self._query_cache: OrderedDict[tuple[str, str, int, str], tuple[list[float], float]] = (
             OrderedDict()
         )
+        self._inflight_embeds: dict[tuple[str, str, int, str], asyncio.Future[list[float]]] = {}
 
     async def retrieve(
         self,
@@ -617,7 +603,7 @@ class ContextRetriever:
             return sources
 
     async def _has_bm25(self) -> bool:
-        if not self._is_postgres or self._bm25_available:
+        if self._bm25_available is not None:
             return self._bm25_available
         try:
             async with self._sessions() as session:
@@ -864,11 +850,12 @@ class ContextRetriever:
             raise RetrievalUnavailable("Scoped text search failed validation") from exc
 
     async def _embed_query(self, query: str) -> list[float]:
+        normalized = query.strip()
         key = (
             self._settings.embedding_model,
             self._settings.embedding_profile,
             self._settings.embedding_dimensions,
-            query,
+            normalized,
         )
         now = monotonic()
         cached = self._query_cache.get(key)
@@ -876,40 +863,60 @@ class ContextRetriever:
             self._query_cache.move_to_end(key)
             return cached[0]
 
-        response = await self._embedding_client.post(
-            "embeddings",
-            json={"model": self._settings.embedding_model, "input": [query]},
-        )
-        response.raise_for_status()
-        payload: Any = response.json()
-        if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
-            raise ValueError("Embedding response is missing its data array")
-        data = payload["data"]
-        if len(data) != 1 or not isinstance(data[0], dict):
-            raise ValueError("Embedding response must contain exactly one vector")
-        if data[0].get("index") != 0:
-            raise ValueError("Embedding response has an invalid vector index")
-        raw_vector = data[0].get("embedding")
-        if (
-            not isinstance(raw_vector, list)
-            or len(raw_vector) < self._settings.embedding_dimensions
-        ):
-            raise ValueError("Embedding response dimensions do not match the configured profile")
-        vector: list[float] = []
-        for value in raw_vector:
-            if isinstance(value, bool) or not isinstance(value, int | float):
-                raise ValueError("Embedding response contains a non-numeric vector value")
-            number = float(value)
-            if not math.isfinite(number):
-                raise ValueError("Embedding response contains a non-finite vector value")
-            vector.append(number)
-        vector = truncate_normalize(vector, self._settings.embedding_dimensions)
+        # Singleflight coalescing: concurrent parallel tool calls with the same
+        # query share one embedding HTTP roundtrip.
+        inflight = self._inflight_embeds.get(key)
+        if inflight is not None:
+            return await asyncio.shield(inflight)
 
-        self._query_cache[key] = (vector, now + QUERY_CACHE_TTL_SECONDS)
-        self._query_cache.move_to_end(key)
-        while len(self._query_cache) > QUERY_CACHE_MAX_ENTRIES:
-            self._query_cache.popitem(last=False)
-        return vector
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[list[float]] = loop.create_future()
+        self._inflight_embeds[key] = future
+        try:
+            response = await self._embedding_client.post(
+                "embeddings",
+                json={"model": self._settings.embedding_model, "input": [query]},
+            )
+            response.raise_for_status()
+            payload: Any = response.json()
+            if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+                raise ValueError("Embedding response is missing its data array")
+            data = payload["data"]
+            if len(data) != 1 or not isinstance(data[0], dict):
+                raise ValueError("Embedding response must contain exactly one vector")
+            if data[0].get("index") != 0:
+                raise ValueError("Embedding response has an invalid vector index")
+            raw_vector = data[0].get("embedding")
+            if (
+                not isinstance(raw_vector, list)
+                or len(raw_vector) < self._settings.embedding_dimensions
+            ):
+                raise ValueError(
+                    "Embedding response dimensions do not match the configured profile"
+                )
+            vector: list[float] = []
+            for value in raw_vector:
+                if isinstance(value, bool) or not isinstance(value, int | float):
+                    raise ValueError("Embedding response contains a non-numeric vector value")
+                number = float(value)
+                if not math.isfinite(number):
+                    raise ValueError("Embedding response contains a non-finite vector value")
+                vector.append(number)
+            vector = truncate_normalize(vector, self._settings.embedding_dimensions)
+
+            self._query_cache[key] = (vector, monotonic() + QUERY_CACHE_TTL_SECONDS)
+            self._query_cache.move_to_end(key)
+            while len(self._query_cache) > QUERY_CACHE_MAX_ENTRIES:
+                self._query_cache.popitem(last=False)
+            if not future.done():
+                future.set_result(vector)
+            return vector
+        except BaseException as exc:
+            if not future.done():
+                future.set_exception(exc)
+            raise
+        finally:
+            self._inflight_embeds.pop(key, None)
 
     async def _search_vectors(
         self,

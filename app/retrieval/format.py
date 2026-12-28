@@ -217,16 +217,22 @@ class CitationIndex:
     def seen_docs(self) -> set[tuple[UUID, UUID]]:
         return set(self._seen_docs)
 
+    def register_chunk(self, chunk_id: UUID, workspace_id: UUID, document_id: UUID) -> int:
+        """Assign or reuse the canonical citation label for one chunk."""
+        label = self._by_chunk.get(chunk_id)
+        if label is None:
+            label = self._next
+            self._next += 1
+            self._by_chunk[chunk_id] = label
+        self._seen_docs.add((workspace_id, document_id))
+        return label
+
     def indices_for(self, sources: Iterable[ContextSource]) -> dict[UUID, int]:
         indices: dict[UUID, int] = {}
         for source in sources:
-            label = self._by_chunk.get(source.chunk_id)
-            if label is None:
-                label = self._next
-                self._next += 1
-                self._by_chunk[source.chunk_id] = label
-            self._seen_docs.add((source.workspace_id, source.document_id))
-            indices[source.chunk_id] = label
+            indices[source.chunk_id] = self.register_chunk(
+                source.chunk_id, source.workspace_id, source.document_id
+            )
         return indices
 
     def assign(self, sources: Iterable[ContextSource]) -> tuple[dict[UUID, int], set[UUID]]:

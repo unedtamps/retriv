@@ -23,7 +23,7 @@ import logging
 import posixpath
 import re
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from pathlib import Path
@@ -584,9 +584,10 @@ def _draw_charts(pending: list[tuple[str, bytes]], workbook: Any) -> tuple[list[
 
 
 def _stream_sheet(
-    source: Iterator[tuple],
+    path: Path,
     buffered: list[list[object]],
     *,
+    more_rows_in_sheet: bool,
     start: int,
     name: str,
     columns: list[str],
@@ -596,16 +597,36 @@ def _stream_sheet(
 ) -> Iterator[dict[str, str]]:
     sheet_row = start + 1
     count = 0
-    for row in [*buffered[start:], *source]:
+
+    def _emit_row(row: Sequence[object]) -> dict[str, str] | None:
+        nonlocal sheet_row, count
         if not any(value is not None and str(value).strip() for value in row):
-            continue
+            return None
         count += 1
         if count > max_rows:
             raise WorkbookTooLargeError(f'Sheet "{name}" has more than {max_rows} data rows.')
         values = list(row[:width]) + [None] * max(0, width - len(row))
         filled = filler.apply(sheet_row, values)
         sheet_row += 1
-        yield {columns[column]: _render_value(filled[column]) for column in range(width)}
+        return {columns[column]: _render_value(filled[column]) for column in range(width)}
+
+    for row in buffered[start:]:
+        rendered = _emit_row(row)
+        if rendered is not None:
+            yield rendered
+
+    if not more_rows_in_sheet:
+        return
+
+    wb = load_workbook(path, read_only=True, data_only=True)
+    try:
+        sheet = wb[name]
+        for row in sheet.iter_rows(min_row=len(buffered) + 1, values_only=True):
+            rendered = _emit_row(row)
+            if rendered is not None:
+                yield rendered
+    finally:
+        wb.close()
 
 
 def read_workbook(
@@ -657,10 +678,12 @@ def read_workbook(
             sheet = workbook[spec.name]
             rows = sheet.iter_rows(values_only=True)
             buffer: list[list[object]] = []
+            more_rows_in_sheet = False
             for index, row in enumerate(rows):
-                buffer.append(list(row))
-                if index + 1 >= HEADER_SCAN_ROWS:
+                if index >= HEADER_SCAN_ROWS:
+                    more_rows_in_sheet = True
                     break
+                buffer.append(list(row))
             header_index = _find_header(buffer)
             if header_index is None:
                 skipped.append(
@@ -684,8 +707,9 @@ def read_workbook(
                     columns=columns,
                     header_row=header_index + 1,
                     rows=_stream_sheet(
-                        rows,
+                        path,
                         buffer,
+                        more_rows_in_sheet=more_rows_in_sheet,
                         start=header_index + 1,
                         name=spec.name,
                         columns=columns,

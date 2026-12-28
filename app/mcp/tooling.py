@@ -10,7 +10,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agents.toolkit import AgentToolKit, ToolOutcome, ToolRejection
 from app.core.errors import AppError
-from app.mcp.auth import McpPrincipal, principal_from_headers
+from app.mcp.auth import (
+    INTERNAL_PRINCIPAL_TOKEN_HEADER,
+    McpPrincipal,
+    pop_request_principal,
+    principal_from_headers,
+)
 from app.mcp.runtime import McpNotReadyError, McpRuntime
 from app.retrieval.context import RetrievalUnavailable
 from app.retrieval.navigation import DocumentNotFound, DocumentNotNavigable
@@ -43,6 +48,12 @@ async def principal(
     session_factory: async_sessionmaker[AsyncSession],
     headers: Mapping[str, str] | None,
 ) -> McpPrincipal:
+    if headers:
+        nonce = headers.get(INTERNAL_PRINCIPAL_TOKEN_HEADER)
+        if nonce:
+            cached = pop_request_principal(nonce)
+            if cached is not None:
+                return cached
     async with session_factory() as session:
         return await principal_from_headers(headers, session)
 

@@ -250,6 +250,12 @@ class DocumentChunk(Base):
             "section_key",
             postgresql_ops={"section_key": "text_pattern_ops"},
         ),
+        Index(
+            "ix_document_chunks_run_section_ordinal",
+            "processing_run_id",
+            "section_key",
+            "ordinal",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
@@ -995,4 +1001,129 @@ class TelegramProcessedUpdate(Base):
     update_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     processed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+DATABASE_ENGINE_POSTGRESQL = "postgresql"
+DATABASE_ENGINE_SQLITE = "sqlite"
+DATABASE_ENGINES: tuple[str, ...] = (DATABASE_ENGINE_POSTGRESQL, DATABASE_ENGINE_SQLITE)
+
+
+class WorkspaceDatabaseConnection(Base):
+    """An external read-only SQL database connected to a workspace."""
+
+    __tablename__ = "workspace_database_connections"
+    __table_args__ = (
+        CheckConstraint(
+            "engine IN ('postgresql', 'sqlite')",
+            name="workspace_db_connection_engine",
+        ),
+        UniqueConstraint("workspace_id", "slug", name="uq_workspace_db_connections_ws_slug"),
+        Index("ix_workspace_db_connections_workspace", "workspace_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    workspace_id: Mapped[UUID] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
+    )
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    slug: Mapped[str] = mapped_column(String(80), nullable=False)
+    engine: Mapped[str] = mapped_column(String(32), nullable=False)
+    description: Mapped[str] = mapped_column(Text, default="", server_default="", nullable=False)
+    encrypted_dsn: Mapped[str] = mapped_column(Text, nullable=False)
+    host_summary: Mapped[str] = mapped_column(
+        String(255), default="", server_default="", nullable=False
+    )
+    ssl_mode: Mapped[str] = mapped_column(
+        String(32), default="prefer", server_default="prefer", nullable=False
+    )
+    allowed_schemas: Mapped[list[str]] = mapped_column(
+        JSON_TYPE, default=lambda: ["public"], server_default="[]", nullable=False
+    )
+    allowed_tables: Mapped[list[str]] = mapped_column(
+        JSON_TYPE, default=list, server_default="[]", nullable=False
+    )
+    denied_columns: Mapped[list[str]] = mapped_column(
+        JSON_TYPE, default=list, server_default="[]", nullable=False
+    )
+    statement_timeout_ms: Mapped[int] = mapped_column(
+        Integer, default=10_000, server_default="10000", nullable=False
+    )
+    max_rows: Mapped[int] = mapped_column(
+        Integer, default=200, server_default="200", nullable=False
+    )
+    business_glossary: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSON_TYPE, default=list, server_default="[]", nullable=False
+    )
+    verified_queries: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSON_TYPE, default=list, server_default="[]", nullable=False
+    )
+    default_rules: Mapped[str] = mapped_column(Text, default="", server_default="", nullable=False)
+    is_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default="true", nullable=False
+    )
+    last_tested_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_test_ok: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    last_test_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_introspected_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_by_user_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+class DatabaseTableDoc(Base):
+    """Introspected physical metadata + human-curated semantic docs for one table/view."""
+
+    __tablename__ = "database_table_docs"
+    __table_args__ = (
+        UniqueConstraint(
+            "connection_id",
+            "schema_name",
+            "table_name",
+            name="uq_database_table_docs_conn_schema_table",
+        ),
+        Index("ix_database_table_docs_connection", "connection_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    connection_id: Mapped[UUID] = mapped_column(
+        ForeignKey("workspace_database_connections.id", ondelete="CASCADE"), nullable=False
+    )
+    schema_name: Mapped[str] = mapped_column(
+        String(128), default="public", server_default="public", nullable=False
+    )
+    table_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    table_type: Mapped[str] = mapped_column(
+        String(32), default="table", server_default="table", nullable=False
+    )
+    row_estimate: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    is_exposed: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default="true", nullable=False
+    )
+    business_summary: Mapped[str] = mapped_column(
+        Text, default="", server_default="", nullable=False
+    )
+    grain: Mapped[str] = mapped_column(Text, default="", server_default="", nullable=False)
+    caveats: Mapped[str] = mapped_column(Text, default="", server_default="", nullable=False)
+    columns_meta: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSON_TYPE, default=list, server_default="[]", nullable=False
+    )
+    join_hints: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSON_TYPE, default=list, server_default="[]", nullable=False
+    )
+    sample_rows: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSON_TYPE, default=list, server_default="[]", nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
     )

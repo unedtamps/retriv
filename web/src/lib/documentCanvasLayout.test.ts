@@ -3,15 +3,22 @@ import type { DocumentGraphEdge, DocumentGraphNode } from '../types'
 import {
   CARD_HEIGHT,
   CARD_WIDTH,
+  GRID_GAP_X,
+  GRID_GAP_Y,
   canvasToScreen,
   chooseBestPorts,
+  collectDocumentCategories,
+  collectDocumentFileTypes,
   computeArrowGeometry,
   computeCanvasLayout,
   computeDraftArrowGeometry,
   computeDynamicGroupFrames,
   computeFitCamera,
+  computeVisibleNodeIds,
+  filterCanvasGraph,
   hitTestCard,
   mergeWithSavedPositions,
+  normalizeDocCategory,
   screenToCanvas,
 } from './documentCanvasLayout'
 
@@ -170,6 +177,151 @@ describe('computeCanvasLayout', () => {
     expect(frames[0].x).toBeLessThan(100)
     expect(frames[0].x + frames[0].width).toBeGreaterThan(520 + CARD_WIDTH)
     expect(frames[0].y + frames[0].height).toBeGreaterThan(240 + CARD_HEIGHT)
+  })
+})
+
+describe('canvas filtering and bucketing helpers', () => {
+  it('normalizes document categories and maps blanks to uncategorized', () => {
+    expect(normalizeDocCategory('  Financial_Report  ')).toBe('financial_report')
+    expect(normalizeDocCategory('Contract_Agreement')).toBe('contract_agreement')
+    expect(normalizeDocCategory(null)).toBe('uncategorized')
+    expect(normalizeDocCategory(undefined)).toBe('uncategorized')
+    expect(normalizeDocCategory('')).toBe('uncategorized')
+    expect(normalizeDocCategory('   ')).toBe('uncategorized')
+  })
+
+  it('collects document categories sorted by count with uncategorized last on ties', () => {
+    const nodes = [
+      makeNode('a', 'report_a.pdf', { doc_category: 'financial_report' }),
+      makeNode('b', 'report_b.pdf', { doc_category: ' FINANCIAL_REPORT ' }),
+      makeNode('c', 'contract_a.pdf', { doc_category: 'contract_agreement' }),
+      makeNode('d', 'custom_a.pdf', { doc_category: 'custom_type' }),
+      makeNode('e', 'plain_a.pdf', { doc_category: '' }),
+      makeNode('f', 'plain_b.pdf', { doc_category: '   ' }),
+    ]
+    const options = collectDocumentCategories(nodes)
+    expect(options.map((option) => option.key)).toEqual([
+      'financial_report',
+      'uncategorized',
+      'contract_agreement',
+      'custom_type',
+    ])
+    expect(options.map((option) => option.label)).toEqual([
+      'Financial report',
+      'Uncategorized',
+      'Contract',
+      'custom type',
+    ])
+    expect(options.map((option) => option.count)).toEqual([2, 2, 1, 1])
+  })
+
+  it('collects file types from filenames and media types, sorted by count then label', () => {
+    const nodes = [
+      makeNode('a', 'report.pdf'),
+      makeNode('b', 'data.csv'),
+      makeNode('c', 'notes.txt'),
+      makeNode('d', 'extensionless', { document_id: 'd' }),
+      makeNode('e', 'extensionless_two', { document_id: 'e' }),
+      makeNode('f', 'table.csv'),
+    ]
+    const mediaTypes = new Map<string, string>([
+      ['d', 'application/pdf'],
+      ['e', 'application/octet-stream'],
+    ])
+    const options = collectDocumentFileTypes(nodes, mediaTypes)
+    expect(options).toEqual([
+      { key: 'CSV', label: 'CSV', count: 2 },
+      { key: 'PDF', label: 'PDF', count: 2 },
+      { key: 'FILE', label: 'FILE', count: 1 },
+      { key: 'TXT', label: 'TXT', count: 1 },
+    ])
+  })
+
+  it('prunes non-matching nodes and any edge touching a removed node', () => {
+    const nodes = [makeNode('a', 'a.pdf'), makeNode('b', 'b.pdf'), makeNode('c', 'c.pdf')]
+    const edges = [
+      makeEdge('ab', 'a', 'b'),
+      makeEdge('ba', 'b', 'a'),
+      makeEdge('ac', 'a', 'c'),
+      makeEdge('cb', 'c', 'b'),
+      makeEdge('cc', 'c', 'c'),
+    ]
+    const filtered = filterCanvasGraph(nodes, edges, new Set(['a', 'b']))
+    expect(filtered.nodes.map((node) => node.document_id)).toEqual(['a', 'b'])
+    expect(filtered.edges.map((edge) => edge.id)).toEqual(['ab', 'ba'])
+  })
+
+  it('recomputes a compact grid without empty holes for a filtered subset', () => {
+    const allNodes = [
+      makeNode('a', 'Alpha.pdf'),
+      makeNode('b', 'Beta.pdf'),
+      makeNode('c', 'Gamma.pdf'),
+      makeNode('d', 'Delta.pdf'),
+      makeNode('e', 'Epsilon.pdf'),
+      makeNode('f', 'Zeta.pdf'),
+    ]
+    const filtered = filterCanvasGraph(allNodes, [], new Set(['c', 'f']))
+    const layout = computeCanvasLayout(filtered.nodes, filtered.edges)
+    expect(Object.keys(layout.positions).sort()).toEqual(['c', 'f'])
+    // Filtered subset starts at the top-left origin and fills columns without holes.
+    expect(layout.positions.c).toEqual({ x: 48, y: 48 })
+    expect(layout.positions.f).toEqual({ x: 48 + CARD_WIDTH + GRID_GAP_X, y: 48 })
+
+    const five = filterCanvasGraph(allNodes, [], new Set(['a', 'b', 'c', 'd', 'e']))
+    const layoutFive = computeCanvasLayout(five.nodes, five.edges)
+    expect(Object.keys(layoutFive.positions)).toHaveLength(5)
+    expect(layoutFive.positions.a).toEqual({ x: 48, y: 48 })
+    expect(layoutFive.positions.b).toEqual({ x: 48 + CARD_WIDTH + GRID_GAP_X, y: 48 })
+    // Sorted alphabetically: Alpha, Beta, Delta, Epsilon fill row one; Gamma wraps.
+    expect(layoutFive.positions.e).toEqual({
+      x: 48 + 3 * (CARD_WIDTH + GRID_GAP_X),
+      y: 48,
+    })
+    expect(layoutFive.positions.c).toEqual({
+      x: 48,
+      y: 48 + CARD_HEIGHT + GRID_GAP_Y,
+    })
+  })
+
+  it('culls far off-screen cards while keeping cards inside the padded viewport', () => {
+    const positions = {
+      near: { x: 100, y: 100 },
+      padded: { x: 900, y: 100 },
+      farRight: { x: 2000, y: 100 },
+      farLeft: { x: -2000, y: 100 },
+      farBelow: { x: 100, y: 2000 },
+      farAbove: { x: 100, y: -2000 },
+    }
+    const camera = { x: 0, y: 0, zoom: 1 }
+    const visible = computeVisibleNodeIds(positions, camera, 800, 600)
+    expect(Array.from(visible).sort()).toEqual(['near', 'padded'])
+
+    // Without padding, the card just beyond the right edge is culled too.
+    const tight = computeVisibleNodeIds(positions, camera, 800, 600, 0)
+    expect(Array.from(tight)).toEqual(['near'])
+
+    // Respects camera translation/zoom when building the world rect.
+    const shifted = computeVisibleNodeIds(
+      { ...positions, worldShift: { x: 1500, y: 1500 } },
+      { x: -1500, y: -1500, zoom: 1 },
+      800,
+      600,
+    )
+    expect(shifted.has('worldShift')).toBe(true)
+    expect(shifted.has('farRight')).toBe(false)
+  })
+
+  it('falls back to all positions when viewport or zoom is unmeasured', () => {
+    const positions = {
+      a: { x: 0, y: 0 },
+      b: { x: 5000, y: 5000 },
+    }
+    const camera = { x: 0, y: 0, zoom: 1 }
+    expect(Array.from(computeVisibleNodeIds(positions, camera, 0, 600)).sort()).toEqual(['a', 'b'])
+    expect(Array.from(computeVisibleNodeIds(positions, camera, 800, 0)).sort()).toEqual(['a', 'b'])
+    expect(
+      Array.from(computeVisibleNodeIds(positions, { x: 0, y: 0, zoom: 0 }, 800, 600)).sort(),
+    ).toEqual(['a', 'b'])
   })
 })
 

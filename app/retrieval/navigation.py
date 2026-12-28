@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import Select, and_, exists, func, select
+from sqlalchemy import Select, and_, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -15,6 +15,7 @@ from app.db.models import (
     Document,
     DocumentChunk,
     DocumentWorkspace,
+    ProcessingRun,
 )
 from app.retrieval.context import attach_version_signals
 from app.retrieval.schemas import ContextSource, NavigationWindow
@@ -114,10 +115,15 @@ class DocumentNavigator:
                             Document,
                             DocumentWorkspace.workspace_id,
                             DocumentWorkspace.filename,
+                            ProcessingRun.chunk_count,
                         )
                         .join(
                             DocumentWorkspace,
                             DocumentWorkspace.document_id == Document.id,
+                        )
+                        .outerjoin(
+                            ProcessingRun,
+                            ProcessingRun.id == Document.active_processing_run_id,
                         )
                         .where(
                             Document.id == document_id,
@@ -130,7 +136,7 @@ class DocumentNavigator:
                 ).first()
                 if row is None:
                     raise DocumentNotFound("No readable document matches that id in this scope.")
-                document, workspace_id, filename = row
+                document, workspace_id, filename, run_chunk_count = row
                 if document.deleted_at is not None:
                     raise DocumentNotFound(
                         "That document is being deleted and can no longer be read."
@@ -147,14 +153,19 @@ class DocumentNavigator:
                         "That document is not indexed yet, so it has no text to read."
                     )
 
-                total = await session.scalar(
-                    select(func.count())
-                    .select_from(DocumentChunk)
-                    .where(DocumentChunk.processing_run_id == run_id)
-                )
+                total = int(run_chunk_count or 0)
+                if total <= 0:
+                    total = int(
+                        await session.scalar(
+                            select(func.count())
+                            .select_from(DocumentChunk)
+                            .where(DocumentChunk.processing_run_id == run_id)
+                        )
+                        or 0
+                    )
                 rows = (
                     await session.execute(
-                        self._window_query(run_id, start_ordinal, limit, workspace_ids)
+                        self._window_query(run_id, start_ordinal, limit)
                     )
                 ).all()
                 window = self._to_window(
@@ -201,10 +212,15 @@ class DocumentNavigator:
                             Document,
                             DocumentWorkspace.workspace_id,
                             DocumentWorkspace.filename,
+                            ProcessingRun.chunk_count,
                         )
                         .join(
                             DocumentWorkspace,
                             DocumentWorkspace.document_id == Document.id,
+                        )
+                        .outerjoin(
+                            ProcessingRun,
+                            ProcessingRun.id == Document.active_processing_run_id,
                         )
                         .where(
                             Document.id == document_id,
@@ -217,7 +233,7 @@ class DocumentNavigator:
                 ).first()
                 if row is None:
                     raise DocumentNotFound("No readable document matches that id in this scope.")
-                document, workspace_id, filename = row
+                document, workspace_id, filename, run_chunk_count = row
                 if document.deleted_at is not None:
                     raise DocumentNotFound(
                         "That document is being deleted and can no longer be read."
@@ -234,35 +250,154 @@ class DocumentNavigator:
                         "That document is not indexed yet, so it has no sections to list."
                     )
 
-                total = await session.scalar(
-                    select(func.count())
-                    .select_from(DocumentChunk)
-                    .where(DocumentChunk.processing_run_id == run_id)
-                )
-                rows = (
-                    await session.execute(
-                        select(
-                            DocumentChunk.section_key,
-                            DocumentChunk.section_path,
-                            DocumentChunk.ordinal,
-                            DocumentChunk.page_numbers,
+                total = int(run_chunk_count or 0)
+                if total <= 0:
+                    total = int(
+                        await session.scalar(
+                            select(func.count())
+                            .select_from(DocumentChunk)
+                            .where(DocumentChunk.processing_run_id == run_id)
                         )
-                        .where(DocumentChunk.processing_run_id == run_id)
-                        .order_by(DocumentChunk.ordinal)
-                        .limit(MAX_OUTLINE_CHUNKS)
+                        or 0
                     )
-                ).all()
+                outline_data = await self._outline_in_session(
+                    session,
+                    run_id=run_id,
+                    filename=filename,
+                    document_id=document_id,
+                    total=int(total or 0),
+                    limit=limit,
+                    workspace_id=workspace_id,
+                )
         except (DocumentNotFound, DocumentNotNavigable):
             raise
         except (SQLAlchemyError, IndexError, KeyError, TypeError, ValueError) as exc:
             raise DocumentNotFound("That document could not be outlined.") from exc
 
-        return self._to_outline(
-            rows,
+        return outline_data
+
+    async def document_stats_in_session(
+        self,
+        session: AsyncSession,
+        *,
+        run_id: UUID,
+    ) -> tuple[int, int]:
+        """Return ``(page_count, section_count)`` via SQL without loading chunks into Python."""
+        section_count = int(
+            await session.scalar(
+                select(func.count(func.distinct(DocumentChunk.section_key))).where(
+                    DocumentChunk.processing_run_id == run_id,
+                    DocumentChunk.section_key != "",
+                    DocumentChunk.section_key != "[]",
+                )
+            )
+            or 0
+        )
+        page_count = await self._max_page_in_session(session, run_id=run_id)
+        return page_count, section_count
+
+    async def _max_page_in_session(self, session: AsyncSession, *, run_id: UUID) -> int:
+        bind = session.get_bind()
+        if bind is not None and bind.dialect.name == "postgresql":
+            max_pg = await session.scalar(
+                text(
+                    "SELECT COALESCE(MAX(p::int), 0) "
+                    "FROM document_chunks dc, "
+                    "LATERAL jsonb_array_elements_text(dc.page_numbers) AS p "
+                    "WHERE dc.processing_run_id = :run_id"
+                ),
+                {"run_id": run_id},
+            )
+            return int(max_pg or 0)
+        # SQLite / generic fallback: read only the last 32 chunks' page_numbers
+        # plus DISTINCT non-empty page_numbers (bounded, avoids scanning full rows).
+        page_rows = (
+            await session.scalars(
+                select(DocumentChunk.page_numbers)
+                .where(DocumentChunk.processing_run_id == run_id)
+                .order_by(DocumentChunk.ordinal.desc())
+                .limit(64)
+            )
+        ).all()
+        page_count = 0
+        for page_numbers in page_rows:
+            if page_numbers:
+                for p in page_numbers:
+                    val = int(p)
+                    if val > page_count:
+                        page_count = val
+        return page_count
+
+    async def _outline_in_session(
+        self,
+        session: AsyncSession,
+        *,
+        run_id: UUID,
+        filename: str,
+        document_id: UUID,
+        total: int,
+        limit: int,
+        workspace_id: UUID | None = None,
+    ) -> DocumentOutline:
+        agg = (
+            select(
+                DocumentChunk.section_key.label("section_key"),
+                func.min(DocumentChunk.ordinal).label("first_ordinal"),
+                func.count().label("chunk_count"),
+            )
+            .where(
+                DocumentChunk.processing_run_id == run_id,
+                DocumentChunk.section_key != "",
+                DocumentChunk.section_key != "[]",
+            )
+            .group_by(DocumentChunk.section_key)
+            .subquery()
+        )
+        section_rows = (
+            await session.execute(
+                select(
+                    agg.c.section_key,
+                    DocumentChunk.section_path,
+                    agg.c.first_ordinal,
+                    DocumentChunk.page_numbers,
+                    agg.c.chunk_count,
+                )
+                .join(
+                    DocumentChunk,
+                    (DocumentChunk.processing_run_id == run_id)
+                    & (DocumentChunk.ordinal == agg.c.first_ordinal),
+                )
+                .order_by(agg.c.first_ordinal.asc())
+            )
+        ).all()
+
+        valid_sections: list[OutlineSection] = []
+        page_count = await self._max_page_in_session(session, run_id=run_id)
+        for sec_key, sec_path, first_ordinal, page_numbers, chunk_count in section_rows:
+            path = list(sec_path or [])
+            if not path:
+                continue
+            pages = [int(page) for page in (page_numbers or [])]
+            if pages:
+                page_count = max(page_count, max(pages))
+            valid_sections.append(
+                OutlineSection(
+                    section_key=str(sec_key or ""),
+                    section_path=path,
+                    ordinal=int(first_ordinal),
+                    page=pages[0] if pages else None,
+                    chunks=int(chunk_count),
+                )
+            )
+
+        return DocumentOutline(
             filename=filename,
             document_id=document_id,
-            total=int(total or 0),
-            limit=limit,
+            sections=valid_sections[:limit],
+            section_count=len(valid_sections),
+            total_chunks=total,
+            page_count=page_count,
+            truncated=len(valid_sections) > limit,
             workspace_id=workspace_id,
         )
 
@@ -324,35 +459,11 @@ class DocumentNavigator:
         run_id: UUID,
         start_ordinal: int,
         limit: int,
-        workspace_ids: list[UUID],
     ) -> Select[tuple[Any, ...]]:
         embedding_join = _embedding_join()
-        link_workspace = (
-            select(DocumentWorkspace.workspace_id)
-            .where(
-                DocumentWorkspace.document_id == DocumentChunk.document_id,
-                DocumentWorkspace.workspace_id.in_(workspace_ids),
-                DocumentWorkspace.deleted_at.is_(None),
-            )
-            .order_by(DocumentWorkspace.workspace_id)
-            .limit(1)
-            .scalar_subquery()
-        )
-        link_filename = (
-            select(DocumentWorkspace.filename)
-            .where(
-                DocumentWorkspace.document_id == DocumentChunk.document_id,
-                DocumentWorkspace.workspace_id.in_(workspace_ids),
-                DocumentWorkspace.deleted_at.is_(None),
-            )
-            .order_by(DocumentWorkspace.workspace_id)
-            .limit(1)
-            .scalar_subquery()
-        )
         return (
             select(
                 DocumentChunk.id,
-                link_workspace.label("workspace_id"),
                 DocumentChunk.document_id,
                 DocumentChunk.processing_run_id,
                 DocumentChunk.ordinal,
@@ -363,20 +474,11 @@ class DocumentNavigator:
                 DocumentChunk.section_key,
                 DocumentChunk.is_heading_only,
                 DocumentChunk.page_numbers,
-                link_filename.label("filename"),
             )
             .join(ChunkEmbedding, embedding_join)
-            .join(Document, Document.id == DocumentChunk.document_id)
             .where(
                 DocumentChunk.processing_run_id == run_id,
                 DocumentChunk.ordinal >= start_ordinal,
-                exists().where(
-                    DocumentWorkspace.document_id == DocumentChunk.document_id,
-                    DocumentWorkspace.workspace_id.in_(workspace_ids),
-                    DocumentWorkspace.deleted_at.is_(None),
-                ),
-                Document.deleted_at.is_(None),
-                Document.active_processing_run_id == DocumentChunk.processing_run_id,
                 ChunkEmbedding.embedding_profile == self._settings.embedding_profile,
                 ChunkEmbedding.model == self._settings.embedding_model,
                 ChunkEmbedding.dimensions == self._settings.embedding_dimensions,
@@ -399,27 +501,28 @@ class DocumentNavigator:
         sources: list[ContextSource] = []
         spent = 0
         for row in rows:
-            token_count = int(row[6])
-            chunk_text = str(row[5])
-            if hashlib.sha256(chunk_text.encode()).hexdigest() != row[7]:
+            token_count = int(row[5])
+            chunk_text = str(row[4])
+            if hashlib.sha256(chunk_text.encode()).hexdigest() != row[6]:
                 raise DocumentNotFound("A stored chunk's text does not match its content hash.")
             if sources and spent + token_count > budget:
                 break
             spent += token_count
+            assert workspace_id is not None
             sources.append(
                 ContextSource(
-                    workspace_id=row[1],
-                    document_id=row[2],
-                    processing_run_id=row[3],
+                    workspace_id=workspace_id,
+                    document_id=row[1],
+                    processing_run_id=row[2],
                     chunk_id=row[0],
-                    ordinal=int(row[4]),
+                    ordinal=int(row[3]),
                     score=1.0,
-                    content_hash=str(row[7]),
-                    filename=row[12],
-                    section_path=list(row[8] or []),
-                    section_key=str(row[9] or ""),
-                    is_heading_only=bool(row[10]),
-                    page_numbers=list(row[11] or []),
+                    content_hash=str(row[6]),
+                    filename=filename,
+                    section_path=list(row[7] or []),
+                    section_key=str(row[8] or ""),
+                    is_heading_only=bool(row[9]),
+                    page_numbers=list(row[10] or []),
                     text=chunk_text,
                     token_count=token_count,
                 )

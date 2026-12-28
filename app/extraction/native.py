@@ -12,7 +12,6 @@ from app.extraction.base import (
     looks_like_allocation_failure,
 )
 from app.extraction.chunker import MarkdownChunker
-from app.extraction.docx_ir import build_docx_blocks
 from app.extraction.images_native import (
     collect_pdf_images,
     collect_vector_charts,
@@ -158,7 +157,10 @@ class NativeMarkdownExtractor:
                 )
         blocks: list[DocumentBlock] = []
         for page in pages:
-            blocks.extend(parse_markdown_blocks(page.markdown, page.page_no, page.lines))
+            if page.blocks:
+                blocks.extend(page.blocks)
+            else:
+                blocks.extend(parse_markdown_blocks(page.markdown, page.page_no, page.lines))
         image_regions = {
             image.ref: SourceRegion(
                 page_no=image.page_number,
@@ -185,9 +187,12 @@ class NativeMarkdownExtractor:
         )
 
     def _extract_docx(self, path: Path) -> ExtractionResult:
+        from app.extraction.docx_ir import build_docx_blocks
+
         blocks, images = build_docx_blocks(
             path,
             image_render_scale=self._image_render_scale,
+            picture_images_enabled=self._picture_images_enabled,
             max_images=self._max_images,
             max_image_bytes=self._max_image_bytes,
             max_total_image_bytes=self._max_total_image_bytes,

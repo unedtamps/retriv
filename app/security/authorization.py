@@ -16,13 +16,33 @@ WorkspacePermission = Literal[
     "delete",
     "search_context",
     "manage_members",
+    "manage_databases",
+    "curate_database_docs",
 ]
 
 ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
     "owner": frozenset(
-        {"read", "upload", "download", "delete", "search_context", "manage_members"}
+        {
+            "read",
+            "upload",
+            "download",
+            "delete",
+            "search_context",
+            "manage_members",
+            "manage_databases",
+            "curate_database_docs",
+        }
     ),
-    "editor": frozenset({"read", "upload", "download", "delete", "search_context"}),
+    "editor": frozenset(
+        {
+            "read",
+            "upload",
+            "download",
+            "delete",
+            "search_context",
+            "curate_database_docs",
+        }
+    ),
     "viewer": frozenset({"read", "search_context"}),
 }
 

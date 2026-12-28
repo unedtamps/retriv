@@ -18,6 +18,7 @@ from anyio import to_thread
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.agents.model_settings import load_agent_model_config, vision_provider_for
 from app.core.config import Settings
 from app.db.models import (
     ACTIVE_RUN_STATUSES,
@@ -31,6 +32,7 @@ from app.embeddings.base import EmbeddingProvider
 from app.extraction.base import DocumentExtractor, ExtractedImage
 from app.infrastructure.storage import ArtifactStorage, StorageError
 from app.vision.base import VisionProvider
+from app.vision.openai_compatible import OpenAICompatibleVisionProvider
 
 
 def utcnow() -> datetime:
@@ -56,6 +58,24 @@ class WorkerStage:
     _vision_provider: VisionProvider | None
     _extraction_slots: asyncio.Semaphore
     _vlm_slots: asyncio.Semaphore
+
+    async def _resolve_vision_provider(self) -> tuple[VisionProvider | None, str, bool]:
+        """Resolve the active vision provider, preferring the admin-configured Agent Model.
+
+        Returns ``(provider, model_name, owned)`` where ``owned=True`` means the
+        caller must ``aclose()`` the provider when done. Non-HTTP test doubles
+        injected via ``self._vision_provider`` are returned as-is.
+        """
+        if self._vision_provider is not None and not isinstance(
+            self._vision_provider, OpenAICompatibleVisionProvider
+        ):
+            return self._vision_provider, self._settings.vlm_model, False
+
+        async with self._session_factory() as session:
+            config = await load_agent_model_config(session)
+        if config is not None:
+            return vision_provider_for(config, self._settings), config.model, True
+        return self._vision_provider, self._settings.vlm_model, False
 
     async def _set_phase(self, run_id: UUID, lease_token: UUID, status: str) -> None:
         lease_until = utcnow() + timedelta(seconds=self._settings.processing_lease_seconds)

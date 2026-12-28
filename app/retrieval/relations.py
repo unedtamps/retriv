@@ -190,11 +190,27 @@ async def _resolve_entities(
     normalized_query = normalize_entity_name(trimmed)
     lowered_query = trimmed.lower()
 
+    predicates: list[ColumnElement[bool]] = [
+        func.lower(WorkspaceEntity.canonical_name) == lowered_query,
+        and_(
+            WorkspaceEntity.aliases.is_not(None),
+            cast(WorkspaceEntity.aliases, String) != "[]",
+            cast(WorkspaceEntity.aliases, String) != "null",
+        ),
+    ]
+    if entity_uuid is not None:
+        predicates.append(WorkspaceEntity.id == entity_uuid)
+    if normalized_query:
+        predicates.append(WorkspaceEntity.normalized_name == normalized_query)
+
     candidates = list(
         (
             await session.scalars(
                 select(WorkspaceEntity)
-                .where(WorkspaceEntity.workspace_id.in_(workspace_ids))
+                .where(
+                    WorkspaceEntity.workspace_id.in_(workspace_ids),
+                    or_(*predicates),
+                )
                 .order_by(WorkspaceEntity.canonical_name.asc(), WorkspaceEntity.id.asc())
             )
         ).all()

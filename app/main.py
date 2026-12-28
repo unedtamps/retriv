@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from uuid import uuid4
 
@@ -8,11 +8,12 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from starlette.responses import Response
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.agents.runner import AgentRunManager
 from app.core.config import Settings, get_settings
 from app.core.errors import AppError
+from app.databases.service import WorkspaceDatabaseService
 from app.db.session import engine, session_factory
 from app.http.middleware import UploadSizeLimitMiddleware
 from app.infrastructure.storage import get_artifact_storage, get_object_storage
@@ -30,6 +31,7 @@ from app.routes import (
     agent_sessions,
     api_keys,
     auth,
+    databases,
     document_versions,
     documents,
     documents_search,
@@ -43,6 +45,45 @@ from app.telegram.poller import TelegramPoller
 from app.telegram.service import TelegramAgentService
 
 logger = logging.getLogger(__name__)
+
+
+_SECURITY_RESPONSE_HEADERS: tuple[tuple[bytes, bytes], ...] = (
+    (b"x-content-type-options", b"nosniff"),
+    (b"referrer-policy", b"no-referrer"),
+    (b"x-frame-options", b"DENY"),
+    (b"permissions-policy", b"camera=(), microphone=(), geolocation=()"),
+)
+
+
+class _RequestHeadersMiddleware:
+    """Pure ASGI middleware for X-Request-ID and security headers."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        request_id = str(uuid4())
+        state = scope.setdefault("state", {})
+        state["request_id"] = request_id
+        request_id_bytes = request_id.encode("ascii")
+
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers", ()))
+                existing = {name.lower() for name, _ in headers}
+                if b"x-request-id" not in existing:
+                    headers.append((b"x-request-id", request_id_bytes))
+                for name, value in _SECURITY_RESPONSE_HEADERS:
+                    if name not in existing:
+                        headers.append((name, value))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -67,6 +108,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await rows.aclose()
                 raise RuntimeError("RETRIV_SQL_DATABASE_URL is configured but unusable") from exc
         catalogue_reader = CatalogueReader(session_factory)
+        database_service = WorkspaceDatabaseService(settings)
+        application.state.database_service = database_service
         runtime = McpRuntime(
             settings=settings,
             session_factory=session_factory,
@@ -76,6 +119,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             catalogue_reader=catalogue_reader,
             storage=get_object_storage(),
             artifact_storage=get_artifact_storage(),
+            database_service=database_service,
         )
         application.state.mcp.set(runtime)
         run_manager = AgentRunManager(session_factory)
@@ -125,6 +169,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await get_processing_event_hub().aclose()
             application.state.mcp.set(None)
             await retriever.aclose()
+            await database_service.aclose()
             if rows is not None:
                 await rows.aclose()
             shutdown_tracing()
@@ -167,6 +212,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(auth.router)
     application.include_router(admin.router)
     application.include_router(workspaces.router)
+    application.include_router(databases.router)
     application.include_router(document_versions.router)
     application.include_router(documents.router)
     application.include_router(documents_search.router)
@@ -176,19 +222,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(api_keys.router)
     application.include_router(processing_runs.router)
 
-    @application.middleware("http")
-    async def add_request_headers(
-        request: Request, call_next: Callable[[Request], Awaitable[Response]]
-    ) -> Response:
-        request_id = str(uuid4())
-        request.state.request_id = request_id
-        response = await call_next(request)
-        response.headers["X-Request-ID"] = request_id
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
-        return response
+    application.add_middleware(_RequestHeadersMiddleware)
 
     @application.exception_handler(AppError)
     async def handle_app_error(request: Request, exc: AppError) -> JSONResponse:

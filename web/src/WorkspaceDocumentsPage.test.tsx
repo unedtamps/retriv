@@ -61,7 +61,7 @@ describe('workspace and document pages', () => {
     expect(screen.getByText('Register of members')).toBeInTheDocument()
   })
 
-  it('offers reindex to an owner and swaps the row into its new state', async () => {
+  it('offers reindex to an owner on the canvas and updates status', async () => {
     window.history.replaceState(null, '', '/dashboard?view=documents')
     writeSessionToken('member-token')
     const document = makeDocument()
@@ -73,8 +73,9 @@ describe('workspace and document pages', () => {
     render(<App />)
 
     expect(await screen.findByText('launch-review.pdf')).toBeInTheDocument()
-    const row = screen.getByRole('row', { name: /launch-review.pdf/ })
-    expect(within(row).getByText('Ready')).toBeInTheDocument()
+    await user.click(screen.getByText('launch-review.pdf'))
+    const details = await screen.findByRole('complementary', { name: 'Document details' })
+    expect(within(details).getByText('Ready')).toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: 'Reindex launch-review.pdf' }))
 
@@ -95,9 +96,7 @@ describe('workspace and document pages', () => {
     ).toBe(true)
     expect(await screen.findByText('launch-review.pdf queued for reindexing.')).toBeInTheDocument()
     await waitFor(() =>
-      expect(
-        within(screen.getByRole('row', { name: /launch-review.pdf/ })).getByText('Processing'),
-      ).toBeInTheDocument(),
+      expect(within(details).getByText('Processing')).toBeInTheDocument(),
     )
   })
 
@@ -121,10 +120,14 @@ describe('workspace and document pages', () => {
         limit: 50,
       },
     })
+    const user = userEvent.setup()
 
     render(<App />)
 
     expect(await screen.findByText('editable.pdf')).toBeInTheDocument()
+    await user.click(screen.getByText('editable.pdf'))
+    const details = await screen.findByRole('complementary', { name: 'Document details' })
+    expect(within(details).getByRole('button', { name: 'Delete editable.pdf' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Reindex editable.pdf' })).not.toBeInTheDocument()
   })
 
@@ -309,15 +312,16 @@ describe('workspace and document pages', () => {
     render(<App />)
 
     expect(await screen.findByText('launch-review.pdf')).toBeInTheDocument()
-    const documentRow = screen.getByRole('row', { name: /launch-review.pdf/ })
-    expect(within(documentRow).getByText('Ready')).toBeInTheDocument()
+    await user.click(screen.getByText('launch-review.pdf'))
+    const details = await screen.findByRole('complementary', { name: 'Document details' })
+    expect(within(details).getByText('Ready')).toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: 'Delete launch-review.pdf' }))
     expect(screen.getByRole('dialog', { name: /Delete this document/ })).toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: 'Cancel' }))
     expect(deleted).toEqual([])
-    expect(screen.getByText('launch-review.pdf')).toBeInTheDocument()
+    expect(within(details).getByText('launch-review.pdf')).toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: 'Delete launch-review.pdf' }))
     await user.click(screen.getByRole('button', { name: 'Delete document' }))

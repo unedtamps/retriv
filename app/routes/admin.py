@@ -10,7 +10,11 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.chat import ChatProviderError, OpenAICompatibleChatProvider
-from app.agents.model_settings import fresh_session_id, key_preview
+from app.agents.model_settings import (
+    fresh_session_id,
+    invalidate_agent_model_config_cache,
+    key_preview,
+)
 from app.agents.providers import BUILTIN_PROVIDERS, session_header_for
 from app.api.dependencies import PlatformAdmin
 from app.api.schemas import (
@@ -602,6 +606,7 @@ async def set_agent_model(
     row.last_tested_at = datetime.now(UTC)
     row.updated_by_user_id = admin.id
     await session.commit()
+    invalidate_agent_model_config_cache()
     await session.refresh(row)
     return AgentModelSettingsResponse(
         configured=True,

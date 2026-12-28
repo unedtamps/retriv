@@ -26,7 +26,7 @@ literal for the policy's ``uuid[]`` cast.
 import json
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
@@ -173,6 +173,7 @@ class RowQueryResult:
     values: list[dict[str, Any]]
     columns: list[str]
     truncated: bool = False
+    filenames: dict[UUID, str] = field(default_factory=dict)
 
     def __bool__(self) -> bool:
         return bool(self.sources or self.values)
@@ -371,13 +372,17 @@ class RowQuery:
                 truncated = len(rows) > self._max_result_rows
                 rows = rows[: self._max_result_rows]
                 keys = tuple(result.keys())
-                link_scope = await self._link_scope_map(connection, rows, keys, workspace_ids)
+                link_scope, link_filenames = await self._link_scope_map(
+                    connection, rows, keys, workspace_ids
+                )
             except DBAPIError as exc:
                 raise RowQueryError(_explain(exc)) from exc
             finally:
                 await connection.rollback()
 
-        return self._to_results(rows, keys, link_scope, truncated=truncated)
+        return self._to_results(
+            rows, keys, link_scope, truncated=truncated, filenames=link_filenames
+        )
 
     async def _link_scope_map(
         self,
@@ -385,19 +390,19 @@ class RowQuery:
         rows: Sequence[Any],
         keys: tuple[str, ...],
         workspace_ids: tuple[UUID, ...],
-    ) -> dict[UUID, UUID]:
+    ) -> tuple[dict[UUID, UUID], dict[UUID, str]]:
         if "document_id" not in keys:
-            return {}
+            return {}, {}
         document_ids = {
             row[keys.index("document_id")]
             for row in rows
             if isinstance(row[keys.index("document_id")], UUID)
         }
         if not document_ids:
-            return {}
+            return {}, {}
         result = await connection.execute(
             text(
-                "select document_id, workspace_id from document_workspaces "
+                "select document_id, workspace_id, filename from document_workspaces "
                 "where document_id in :document_ids "
                 "and workspace_id in :workspace_ids "
                 "and deleted_at is null "
@@ -412,9 +417,14 @@ class RowQuery:
             },
         )
         chosen: dict[UUID, UUID] = {}
-        for document_id, workspace_id in result:
-            chosen.setdefault(document_id, workspace_id)
-        return chosen
+        filenames: dict[UUID, str] = {}
+        for row_item in result:
+            document_id, workspace_id = row_item[0], row_item[1]
+            if document_id not in chosen:
+                chosen[document_id] = workspace_id
+                if len(row_item) >= 3 and row_item[2] is not None:
+                    filenames[document_id] = str(row_item[2])
+        return chosen, filenames
 
     def _validate(self, sql: str) -> None:
         statement = _strip_comments_and_strings(sql)
@@ -441,6 +451,7 @@ class RowQuery:
         keys: tuple[str, ...],
         link_scope: dict[UUID, UUID] | None = None,
         truncated: bool = False,
+        filenames: dict[UUID, str] | None = None,
     ) -> RowQueryResult:
         if all(column in keys for column in _REQUIRED_COLUMNS):
             duplicates = sorted(column for column in _REQUIRED_COLUMNS if keys.count(column) > 1)
@@ -480,6 +491,7 @@ class RowQuery:
             values=values,
             columns=[str(key) for key in keys],
             truncated=truncated,
+            filenames=dict(filenames or {}),
         )
         _require_one_document(outcome)
         return outcome

@@ -82,6 +82,9 @@ BASE_TOOLS = {
     "list_images",
     "get_image",
     "create_visual",
+    "list_databases",
+    "describe_database_schema",
+    "query_database",
 }
 DOCUMENTED_TOOLS = BASE_TOOLS | {"query_rows"}
 

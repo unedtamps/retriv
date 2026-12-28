@@ -8,6 +8,45 @@ import httpx
 
 from app.vision.openai_compatible import chat_completions_url
 
+# Shared keep-alive HTTP clients keyed by (base_url, api_key, timeout_seconds) so
+# consecutive agent runs reuse TCP+TLS connections instead of handshaking every turn.
+_SHARED_CLIENTS: dict[
+    tuple[str, str, float, tuple[tuple[str, str], ...]], httpx.AsyncClient
+] = {}
+# Endpoints known to reject ``stream_options`` (HTTP 400/422) so we never repeat
+# the failed probe roundtrip on subsequent runs.
+_STREAM_OPTIONS_UNSUPPORTED: set[str] = set()
+
+
+def _shared_http_client(
+    base_url: str,
+    api_key: str,
+    timeout_seconds: float,
+    extra_headers: dict[str, str],
+) -> httpx.AsyncClient:
+    extra_key = tuple(sorted(extra_headers.items()))
+    key = (base_url, api_key, timeout_seconds, extra_key)
+    client = _SHARED_CLIENTS.get(key)
+    if client is None or client.is_closed:
+        if len(_SHARED_CLIENTS) >= 32:
+            oldest_key = next(iter(_SHARED_CLIENTS))
+            _SHARED_CLIENTS.pop(oldest_key, None)
+        client = httpx.AsyncClient(
+            headers={"Authorization": f"Bearer {api_key}", **extra_headers},
+            timeout=timeout_seconds,
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+        )
+        _SHARED_CLIENTS[key] = client
+    return client
+
+
+async def close_shared_chat_clients() -> None:
+    clients = list(_SHARED_CLIENTS.values())
+    _SHARED_CLIENTS.clear()
+    for client in clients:
+        if not client.is_closed:
+            await client.aclose()
+
 
 class ChatProviderError(RuntimeError):
     def __init__(self, message: str, *, retryable: bool) -> None:
@@ -122,7 +161,7 @@ class OpenAICompatibleChatProvider:
         self._url = chat_completions_url(base_url)
         self._model = model
         self._prompt_cache_key = prompt_cache_key or None
-        self._stream_options_supported = True
+        self._stream_options_supported = self._url not in _STREAM_OPTIONS_UNSUPPORTED
         # Time-to-first-token is allowed the full ``timeout_seconds``: thinking
         # models on large tool contexts can legitimately take a while before the
         # first frame. Once the stream is flowing, a silent gap means the
@@ -134,17 +173,27 @@ class OpenAICompatibleChatProvider:
             if stream_idle_timeout_seconds is not None and stream_idle_timeout_seconds > 0
             else None
         )
-        headers = {"Authorization": f"Bearer {api_key}"}
+        self._extra_headers: dict[str, str] = {}
         if session_header and session_id:
-            headers[session_header] = session_id
-        self._client = httpx.AsyncClient(
-            headers=headers,
-            timeout=timeout_seconds,
-            transport=transport,
-        )
+            self._extra_headers[session_header] = session_id
+
+        if transport is not None:
+            headers = {"Authorization": f"Bearer {api_key}", **self._extra_headers}
+            self._client = httpx.AsyncClient(
+                headers=headers,
+                timeout=timeout_seconds,
+                transport=transport,
+            )
+            self._owns_client = True
+        else:
+            self._client = _shared_http_client(
+                self._url, api_key, timeout_seconds, self._extra_headers
+            )
+            self._owns_client = False
 
     async def aclose(self) -> None:
-        await self._client.aclose()
+        if self._owns_client:
+            await self._client.aclose()
 
     async def complete(
         self,
@@ -202,7 +251,10 @@ class OpenAICompatibleChatProvider:
                         request_body["stream_options"] = {"include_usage": True}
                     retry_without_stream_options = False
                     async with self._client.stream(
-                        "POST", self._url, json=request_body
+                        "POST",
+                        self._url,
+                        json=request_body,
+                        headers=self._extra_headers or None,
                     ) as response:
                         if response.status_code >= 400:
                             await response.aread()
@@ -210,6 +262,8 @@ class OpenAICompatibleChatProvider:
                                 # Strict gateways reject stream_options with 400/422; remember
                                 # that and retry once without it before any delta is yielded.
                                 self._stream_options_supported = False
+                                if not self._owns_client:
+                                    _STREAM_OPTIONS_UNSUPPORTED.add(self._url)
                                 retry_without_stream_options = True
                             else:
                                 raise self._error_for_status(response)
@@ -366,7 +420,11 @@ class OpenAICompatibleChatProvider:
 
     async def _post(self, body: dict[str, Any]) -> dict[str, Any]:
         try:
-            response = await self._client.post(self._url, json=body)
+            response = await self._client.post(
+                self._url,
+                json=body,
+                headers=self._extra_headers or None,
+            )
         except httpx.TimeoutException as exc:
             raise ChatProviderError("The model endpoint timed out", retryable=True) from exc
         except httpx.HTTPError as exc:
