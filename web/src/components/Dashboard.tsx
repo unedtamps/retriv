@@ -35,6 +35,7 @@ import { EmptyWorkspace, WorkspaceOverview } from './WorkspaceOverview'
 import { HelpView } from './HelpView'
 import { UploadContext } from './UploadContext'
 import { UploadForm } from './UploadForm'
+import { WorkspaceDatabasesPage } from './WorkspaceDatabasesPage'
 import { WorkspaceDocumentsPage } from './WorkspaceDocumentsPage'
 import { WorkspaceMembersPage } from './WorkspaceMembersPage'
 
@@ -417,6 +418,12 @@ export function Dashboard({
           onNotice={showNotice}
           onUpload={openUpload}
           onDeleteDocument={setDeleteTarget}
+        />
+      ) : activeView === 'databases' ? (
+        <WorkspaceDatabasesPage
+          workspace={selectedWorkspace}
+          onUnauthorized={onUnauthorized}
+          onNotice={showNotice}
         />
       ) : activeView === 'members' ? (
         <WorkspaceMembersPage

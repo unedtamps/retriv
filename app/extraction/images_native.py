@@ -13,6 +13,7 @@ logger = logging.getLogger(__name__)
 
 _FULL_PAGE_AREA_RATIO = 0.8
 _SCAN_FIGURE_SCALE = OCR_DPI / 72.0
+_RENDER_MAX_EDGE = 1568
 
 _CHART_MIN_WIDTH = 100.0
 _CHART_MIN_HEIGHT = 70.0
@@ -237,7 +238,7 @@ def collect_vector_charts(
         if page.is_scan or page.page_no in skip:
             continue
         try:
-            regions = _chart_regions(pdf, page.page_no)
+            regions = _chart_regions(pdf, page.page_no, page_lines=page.lines)
         except Exception as exc:
             logger.warning(
                 "Chart detection skipped a page",
@@ -309,33 +310,56 @@ class _PreparedDrawing:
     is_filled_bar: bool
 
 
-def _chart_regions(pdf: pymupdf.Document, page_no: int) -> list[pymupdf.Rect]:
+def _chart_regions(
+    pdf: pymupdf.Document,
+    page_no: int,
+    *,
+    page_lines: tuple[Any, ...] = (),
+) -> list[pymupdf.Rect]:
     page = pdf[page_no - 1]
-    page_area = page.rect.width * page.rect.height
+    page_width = page.rect.width
+    page_height = page.rect.height
+    page_area = page_width * page_height
     if not page_area:
         return []
     max_area = _FULL_PAGE_AREA_RATIO * page_area
-    drawings: list[dict[str, Any]] = []
-    prepared: list[_PreparedDrawing] = []
+    # Fast C-level pre-scan via get_cdrawings() skips non-chart pages cleanly.
     total_diagonals = 0
     total_dashed = 0
     total_filled = 0
+    has_small_drawings = False
+    for item in page.get_cdrawings():
+        r = item["rect"]
+        w = float(r[2]) - float(r[0])
+        h = float(r[3]) - float(r[1])
+        if w * h >= max_area:
+            continue
+        has_small_drawings = True
+        segments = sum(1 for entry in item.get("items", ()) if entry[0] == "l")
+        if segments >= 2 and w > 2 and h > 2:
+            total_diagonals += 1
+        dashes = item.get("dashes")
+        if dashes and dashes not in ("[] 0", "[]0"):
+            total_dashed += 1
+        if item.get("fill") and h > 8 and w > 4:
+            total_filled += 1
+    if not has_small_drawings:
+        return []
+    if total_diagonals < 2 and total_dashed == 0 and total_filled < _CHART_MIN_BARS:
+        return []
+
+    drawings: list[dict[str, Any]] = []
+    prepared: list[_PreparedDrawing] = []
     for item in page.get_drawings():
         rect = pymupdf.Rect(item["rect"])
         if rect.get_area() >= max_area:
             continue
         drawings.append(item)
-        segments = sum(1 for entry in item.get("items", []) if entry[0] == "l")
+        segments = sum(1 for entry in item.get("items", ()) if entry[0] == "l")
         is_diagonal = segments >= 2 and rect.width > 2 and rect.height > 2
         dashes = item.get("dashes")
         is_dashed = bool(dashes and dashes not in ("[] 0", "[]0"))
         is_filled_bar = bool(item.get("fill") and rect.height > 8 and rect.width > 4)
-        if is_diagonal:
-            total_diagonals += 1
-        if is_dashed:
-            total_dashed += 1
-        if is_filled_bar:
-            total_filled += 1
         prepared.append(
             _PreparedDrawing(
                 rect=rect,
@@ -345,8 +369,6 @@ def _chart_regions(pdf: pymupdf.Document, page_no: int) -> list[pymupdf.Rect]:
             )
         )
     if not drawings:
-        return []
-    if total_diagonals < 2 and total_dashed == 0 and total_filled < _CHART_MIN_BARS:
         return []
     try:
         clusters = page.cluster_drawings(drawings=drawings)
@@ -366,7 +388,19 @@ def _chart_regions(pdf: pymupdf.Document, page_no: int) -> list[pymupdf.Rect]:
         ratio = clip.get_area() / page_area
         if ratio < _CHART_MIN_AREA_RATIO or ratio > _CHART_MAX_AREA_RATIO:
             continue
-        if _chart_score(page, clip, prepared, drawing_count, page_area) >= _CHART_MIN_SCORE:
+        if (
+            _chart_score(
+                page,
+                clip,
+                prepared,
+                drawing_count,
+                page_area,
+                page_lines=page_lines,
+                page_width=page_width,
+                page_height=page_height,
+            )
+            >= _CHART_MIN_SCORE
+        ):
             regions.append(clip)
     return regions
 
@@ -377,6 +411,10 @@ def _chart_score(
     prepared: list[_PreparedDrawing],
     drawing_count: int,
     page_area: float,
+    *,
+    page_lines: tuple[Any, ...] = (),
+    page_width: float = 0.0,
+    page_height: float = 0.0,
 ) -> int:
     score = 0
     diagonals = 0
@@ -411,13 +449,25 @@ def _chart_score(
     if score + _CHART_MAX_TEXT_SCORE < _CHART_MIN_SCORE:
         return score
 
-    text = page.get_text("dict", clip=clip)
-    characters = sum(
-        len(span["text"].strip())
-        for block in text["blocks"]
-        for line in block.get("lines", [])
-        for span in line["spans"]
-    )
+    if page_lines and page_width > 0 and page_height > 0:
+        nx0, ny0 = cx0 / page_width, cy0 / page_height
+        nx1, ny1 = cx1 / page_width, cy1 / page_height
+        characters = 0
+        for line in page_lines:
+            bbox = getattr(line, "bbox", None)
+            if bbox is None:
+                continue
+            if bbox[2] <= nx0 or bbox[0] >= nx1 or bbox[3] <= ny0 or bbox[1] >= ny1:
+                continue
+            characters += len(line.text.strip())
+    else:
+        text = page.get_text("dict", clip=clip)
+        characters = sum(
+            len(span["text"].strip())
+            for block in text["blocks"]
+            for line in block.get("lines", [])
+            for span in line["spans"]
+        )
     density = characters / max(clip.get_area() / 1000, 1)
     if density < _CHART_TEXT_DENSITY_CEILING:
         score += _CHART_DENSITY_BONUS
@@ -484,6 +534,9 @@ def _render_region(
     if clipped.is_empty or clipped.width <= 0 or clipped.height <= 0:
         return None
     effective = scale
+    longest = max(clipped.width, clipped.height)
+    if longest * effective > _RENDER_MAX_EDGE:
+        effective = max(0.25, _RENDER_MAX_EDGE / longest)
     while True:
         pixmap = page.get_pixmap(
             matrix=pymupdf.Matrix(effective, effective), clip=clipped, alpha=False

@@ -6,11 +6,12 @@ import logging
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import suppress
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agents.chat import ChatProvider
@@ -52,8 +53,21 @@ logger = logging.getLogger(__name__)
 
 _DELTA_FLUSH_CHARS = 120
 _DELTA_FLUSH_SECONDS = 0.15
+_DELTA_DB_FLUSH_SECONDS = 1.5
 _POLL_INTERVAL_SECONDS = 0.25
 _EVENT_RETENTION_HOURS = 24
+_RETENTION_SWEEP_INTERVAL_SECONDS = 900.0
+_MAX_CACHED_STREAMS = 64
+
+
+@dataclass
+class _RunStreamBuffer:
+    """Per-run in-memory SSE event buffer so live viewers stream with zero DB polling."""
+
+    user_id: UUID
+    events: list[tuple[int, dict[str, Any]]] = field(default_factory=list)
+    closed: bool = False
+    cond: asyncio.Condition = field(default_factory=asyncio.Condition)
 
 
 class AgentRunManager:
@@ -66,22 +80,46 @@ class AgentRunManager:
         self._session_factory = session_factory
         self._provider_factory = provider_factory
         self._tasks: dict[UUID, asyncio.Task[None]] = {}
-        self._signals: dict[UUID, asyncio.Condition] = {}
-        self._io_lock = asyncio.Lock()
+        self._streams: dict[UUID, _RunStreamBuffer] = {}
+        self._last_retention_sweep = 0.0
 
-    def _signal_for(self, run_id: UUID) -> asyncio.Condition:
-        cond = self._signals.get(run_id)
-        if cond is None:
-            cond = asyncio.Condition()
-            self._signals[run_id] = cond
-        return cond
+    def _stream_for(self, run_id: UUID, user_id: UUID) -> _RunStreamBuffer:
+        buf = self._streams.get(run_id)
+        if buf is None:
+            if len(self._streams) >= _MAX_CACHED_STREAMS:
+                for old_id, old_buf in list(self._streams.items()):
+                    if old_buf.closed:
+                        self._streams.pop(old_id, None)
+                        if len(self._streams) < _MAX_CACHED_STREAMS:
+                            break
+            buf = _RunStreamBuffer(user_id=user_id)
+            self._streams[run_id] = buf
+        return buf
 
-    async def _notify(self, run_id: UUID) -> None:
-        cond = self._signals.get(run_id)
-        if cond is None:
+    async def _push_live_event(
+        self,
+        run_id: UUID,
+        seq: int,
+        payload: dict[str, Any],
+        *,
+        close: bool = False,
+    ) -> None:
+        buf = self._streams.get(run_id)
+        if buf is None:
             return
-        async with cond:
-            cond.notify_all()
+        async with buf.cond:
+            buf.events.append((seq, {**payload, "seq": seq}))
+            if close:
+                buf.closed = True
+            buf.cond.notify_all()
+
+    async def _close_live_stream(self, run_id: UUID) -> None:
+        buf = self._streams.get(run_id)
+        if buf is None:
+            return
+        async with buf.cond:
+            buf.closed = True
+            buf.cond.notify_all()
 
     async def start_run(
         self,
@@ -161,15 +199,15 @@ class AgentRunManager:
         agent_session.active_run_id = run.id
         agent_session.updated_at = now
         await db.commit()
-        await db.refresh(user_msg)
-        await db.refresh(run)
 
-        self._signal_for(run.id)
+        self._stream_for(run.id, current_user.id)
         task = asyncio.create_task(
             self._execute_run(
                 run_id=run.id,
                 session_id=agent_session.id,
-                user_id=current_user.id,
+                user=current_user,
+                workspace_ids=workspace_ids,
+                session_snapshot=agent_session,
                 user_message_id=user_msg.id,
                 message=message,
                 resume_context=prior_resume,
@@ -188,34 +226,39 @@ class AgentRunManager:
         task.add_done_callback(_cleanup)
         return user_msg, run
 
-    async def _append_event(
+    async def _persist_events(
         self,
         run_id: UUID,
-        seq: int,
-        event_type: str,
-        payload: dict[str, Any],
+        rows: list[tuple[int, str, dict[str, Any]]],
     ) -> None:
-        async with self._io_lock, self._session_factory() as db:
-            db.add(
-                AgentRunEvent(
-                    run_id=run_id,
-                    seq=seq,
-                    event_type=event_type,
-                    payload={**payload, "seq": seq},
-                )
+        if not rows:
+            return
+        last_seq = rows[-1][0]
+        async with self._session_factory() as db:
+            db.add_all(
+                [
+                    AgentRunEvent(
+                        run_id=run_id,
+                        seq=seq,
+                        event_type=event_type,
+                        payload={**payload, "seq": seq},
+                    )
+                    for seq, event_type, payload in rows
+                ]
             )
-            run = await db.get(AgentRun, run_id)
-            if run is not None:
-                run.last_seq = seq
+            await db.execute(
+                update(AgentRun).where(AgentRun.id == run_id).values(last_seq=last_seq)
+            )
             await db.commit()
-        await self._notify(run_id)
 
     async def _execute_run(
         self,
         *,
         run_id: UUID,
         session_id: UUID,
-        user_id: UUID,
+        user: User,
+        workspace_ids: list[UUID],
+        session_snapshot: AgentSession,
         user_message_id: UUID,
         message: str,
         resume_context: str | None,
@@ -226,22 +269,27 @@ class AgentRunManager:
         seq = 0
         delta_buf: list[str] = []
         delta_started = 0.0
+        pending_db_events: list[tuple[int, str, dict[str, Any]]] = []
+        last_db_flush = time.monotonic()
         tool_calls: list[dict[str, Any]] = []
 
-        async def flush_deltas() -> None:
-            nonlocal seq, delta_buf, delta_started
-            if not delta_buf:
-                return
-            combined = "".join(delta_buf)
-            delta_buf = []
-            delta_started = 0.0
-            seq += 1
-            await self._append_event(
-                run_id,
-                seq,
-                "message_delta",
-                {"type": "message_delta", "content": combined},
-            )
+        async def flush_deltas(*, persist_now: bool = False) -> None:
+            nonlocal seq, delta_buf, delta_started, last_db_flush
+            if delta_buf:
+                combined = "".join(delta_buf)
+                delta_buf = []
+                delta_started = 0.0
+                seq += 1
+                payload = {"type": "message_delta", "content": combined}
+                await self._push_live_event(run_id, seq, payload)
+                pending_db_events.append((seq, "message_delta", payload))
+            if pending_db_events and (
+                persist_now or (time.monotonic() - last_db_flush) >= _DELTA_DB_FLUSH_SECONDS
+            ):
+                to_write = pending_db_events[:]
+                pending_db_events.clear()
+                last_db_flush = time.monotonic()
+                await self._persist_events(run_id, to_write)
 
         provider: ChatProvider | None = None
         try:
@@ -251,35 +299,21 @@ class AgentRunManager:
                 else provider_for(config, str(session_id))
             )
             async with self._session_factory() as db:
-                user = await db.get(User, user_id)
-                agent_session = await db.get(AgentSession, session_id)
-                if user is None or agent_session is None:
-                    seq += 1
-                    await self._finalize_failure(
-                        run_id=run_id,
-                        session_id=session_id,
-                        seq=seq,
-                        error_message="The session or user is no longer available.",
-                        resume_context=None,
-                        event_payload={
-                            "type": "error",
-                            "message": "The session or user is no longer available.",
-                            "retryable": False,
-                        },
-                    )
-                    return
-                workspace_ids = await searchable_workspace_ids(db, user_id)
+                min_seq = max(0, int(session_snapshot.summary_through_seq or 0))
                 messages = list(
                     (
                         await db.scalars(
                             select(AgentMessage)
-                            .where(AgentMessage.session_id == session_id)
+                            .where(
+                                AgentMessage.session_id == session_id,
+                                AgentMessage.seq > min_seq,
+                            )
                             .order_by(AgentMessage.seq.asc())
                         )
                     ).all()
                 )
                 ctx = build_session_context_parts(
-                    agent_session,
+                    session_snapshot,
                     messages,
                     exclude_message_id=user_message_id,
                 )
@@ -343,13 +377,20 @@ class AgentRunManager:
                     sources = list(event.get("sources") or [])
                     visuals = list(event.get("visuals") or [])
                     seq += 1
-                    async with self._io_lock, self._session_factory() as db:
+                    assistant_msg_id = uuid4()
+                    final_payload = {
+                        **event,
+                        "seq": seq,
+                        "message_id": str(assistant_msg_id),
+                    }
+                    batched_events = pending_db_events[:]
+                    pending_db_events.clear()
+                    async with self._session_factory() as db:
                         agent_session = await db.get(AgentSession, session_id)
                         run = await db.get(AgentRun, run_id)
                         if agent_session is not None and run is not None:
                             now = datetime.now(UTC)
                             next_msg_seq = int(agent_session.last_message_seq or 0) + 1
-                            assistant_msg_id = uuid4()
                             db.add(
                                 AgentMessage(
                                     id=assistant_msg_id,
@@ -375,20 +416,28 @@ class AgentRunManager:
                             run.completed_at = now
                             if agent_session.active_run_id == run_id:
                                 agent_session.active_run_id = None
+                            if batched_events:
+                                db.add_all(
+                                    [
+                                        AgentRunEvent(
+                                            run_id=run_id,
+                                            seq=ev_seq,
+                                            event_type=ev_type,
+                                            payload={**ev_payload, "seq": ev_seq},
+                                        )
+                                        for ev_seq, ev_type, ev_payload in batched_events
+                                    ]
+                                )
                             db.add(
                                 AgentRunEvent(
                                     run_id=run_id,
                                     seq=seq,
                                     event_type="final",
-                                    payload={
-                                        **event,
-                                        "seq": seq,
-                                        "message_id": str(assistant_msg_id),
-                                    },
+                                    payload=final_payload,
                                 )
                             )
                             await db.commit()
-                    await self._notify(run_id)
+                    await self._push_live_event(run_id, seq, final_payload, close=True)
                     await self._post_run_maintenance(session_id=session_id, config=config)
                     return
 
@@ -400,6 +449,10 @@ class AgentRunManager:
                         if isinstance(event.get("resume_context"), str)
                         else None
                     )
+                    if pending_db_events:
+                        to_write = pending_db_events[:]
+                        pending_db_events.clear()
+                        await self._persist_events(run_id, to_write)
                     seq += 1
                     await self._finalize_failure(
                         run_id=run_id,
@@ -412,10 +465,12 @@ class AgentRunManager:
                     return
 
                 seq += 1
-                await self._append_event(run_id, seq, event_type or "event", event)
+                await self._push_live_event(run_id, seq, event)
+                pending_db_events.append((seq, event_type or "event", event))
+                await flush_deltas(persist_now=True)
 
             if not completed:
-                await flush_deltas()
+                await flush_deltas(persist_now=True)
                 seq += 1
                 await self._finalize_failure(
                     run_id=run_id,
@@ -430,6 +485,10 @@ class AgentRunManager:
                     },
                 )
         except asyncio.CancelledError:
+            if pending_db_events:
+                with suppress(Exception):
+                    await self._persist_events(run_id, pending_db_events[:])
+                pending_db_events.clear()
             await self._finalize_cancelled(run_id=run_id, session_id=session_id, seq=seq + 1)
             raise
         except Exception:
@@ -452,8 +511,7 @@ class AgentRunManager:
         finally:
             if provider is not None:
                 await provider.aclose()
-            await self._notify(run_id)
-            self._signals.pop(run_id, None)
+            await self._close_live_stream(run_id)
 
     async def _finalize_failure(
         self,
@@ -465,6 +523,7 @@ class AgentRunManager:
         resume_context: str | None,
         event_payload: dict[str, Any],
     ) -> None:
+        payload_with_seq = {**event_payload, "seq": seq}
         async with self._session_factory() as db:
             agent_session = await db.get(AgentSession, session_id)
             run = await db.get(AgentRun, run_id)
@@ -494,11 +553,11 @@ class AgentRunManager:
                         run_id=run_id,
                         seq=seq,
                         event_type="error",
-                        payload={**event_payload, "seq": seq},
+                        payload=payload_with_seq,
                     )
                 )
                 await db.commit()
-        await self._notify(run_id)
+        await self._push_live_event(run_id, seq, payload_with_seq, close=True)
 
     async def _finalize_cancelled(
         self,
@@ -507,6 +566,7 @@ class AgentRunManager:
         session_id: UUID,
         seq: int,
     ) -> None:
+        cancel_payload = {"type": "cancelled", "seq": seq}
         async with self._session_factory() as db:
             agent_session = await db.get(AgentSession, session_id)
             run = await db.get(AgentRun, run_id)
@@ -522,11 +582,11 @@ class AgentRunManager:
                         run_id=run_id,
                         seq=seq,
                         event_type="cancelled",
-                        payload={"type": "cancelled", "seq": seq},
+                        payload=cancel_payload,
                     )
                 )
                 await db.commit()
-        await self._notify(run_id)
+        await self._push_live_event(run_id, seq, cancel_payload, close=True)
 
     async def _post_run_maintenance(self, *, session_id: UUID, config: AgentModelConfig) -> None:
         with suppress(Exception):
@@ -536,11 +596,14 @@ class AgentRunManager:
                 config=config,
                 provider_factory=self._provider_factory,
             )
-        with suppress(Exception):
-            cutoff = datetime.now(UTC) - timedelta(hours=_EVENT_RETENTION_HOURS)
-            async with self._session_factory() as db:
-                await db.execute(delete(AgentRunEvent).where(AgentRunEvent.created_at < cutoff))
-                await db.commit()
+        now_mono = time.monotonic()
+        if (now_mono - self._last_retention_sweep) >= _RETENTION_SWEEP_INTERVAL_SECONDS:
+            self._last_retention_sweep = now_mono
+            with suppress(Exception):
+                cutoff = datetime.now(UTC) - timedelta(hours=_EVENT_RETENTION_HOURS)
+                async with self._session_factory() as db:
+                    await db.execute(delete(AgentRunEvent).where(AgentRunEvent.created_at < cutoff))
+                    await db.commit()
 
     async def cancel_run(
         self,
@@ -585,8 +648,35 @@ class AgentRunManager:
     ) -> AsyncIterator[bytes]:
         """Replay missed events (``seq > after_seq``) and tail live events until terminal."""
         cursor = max(0, after_seq)
+
+        # Fast path: stream directly from the in-memory per-run buffer (0 DB queries).
+        buf = self._streams.get(run_id)
+        if buf is not None:
+            if buf.user_id != user_id:
+                return
+            read_idx = 0
+            while True:
+                batch: list[tuple[int, dict[str, Any]]] = []
+                async with buf.cond:
+                    while read_idx < len(buf.events):
+                        ev_seq, ev_payload = buf.events[read_idx]
+                        read_idx += 1
+                        if ev_seq > cursor:
+                            batch.append((ev_seq, ev_payload))
+                    done = buf.closed and read_idx >= len(buf.events)
+                    if not batch and not done:
+                        with suppress(TimeoutError):
+                            await asyncio.wait_for(buf.cond.wait(), timeout=_POLL_INTERVAL_SECONDS)
+                        continue
+                for ev_seq, ev_payload in batch:
+                    cursor = ev_seq
+                    yield f"id: {ev_seq}\ndata: {json.dumps(ev_payload)}\n\n".encode()
+                if done:
+                    return
+
+        # Fallback path: replay persisted events from DB (e.g. post-restart reconnect).
         while True:
-            async with self._io_lock, self._session_factory() as db:
+            async with self._session_factory() as db:
                 run = await db.scalar(
                     select(AgentRun).where(AgentRun.id == run_id, AgentRun.user_id == user_id)
                 )
@@ -613,13 +703,7 @@ class AgentRunManager:
             if not still_running:
                 return
 
-            cond = self._signals.get(run_id)
-            if cond is not None:
-                async with cond:
-                    with suppress(TimeoutError):
-                        await asyncio.wait_for(cond.wait(), timeout=_POLL_INTERVAL_SECONDS)
-            else:
-                await asyncio.sleep(_POLL_INTERVAL_SECONDS)
+            await asyncio.sleep(_POLL_INTERVAL_SECONDS)
 
     async def reconcile_orphaned_runs(self) -> int:
         """Fail any runs still marked ``running`` without a live task (e.g. after a restart)."""
@@ -656,4 +740,4 @@ class AgentRunManager:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._tasks.clear()
-        self._signals.clear()
+        self._streams.clear()

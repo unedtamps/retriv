@@ -206,7 +206,7 @@ class ExtractStage(WorkerStage):
             artifact_key = f"{artifact_prefix}/document.json.gz"
             manifest_key = f"{artifact_prefix}/manifest.json"
             compressed_document = await to_thread.run_sync(
-                partial(gzip.compress, extraction.document_json, mtime=0)
+                partial(gzip.compress, extraction.document_json, compresslevel=3, mtime=0)
             )
             artifact_sha256 = hashlib.sha256(compressed_document).hexdigest()
             manifest = self._build_manifest(
@@ -625,17 +625,19 @@ class ExtractStage(WorkerStage):
         lease_token: UUID,
         extraction: ExtractionResult,
     ) -> ExtractionResult:
-        provider = self._vision_provider
         images: list[ExtractedImage] = []
         if self._settings.image_processing_enabled:
             images = extraction.images
             if self._settings.vlm_max_images_per_document:
                 images = images[: self._settings.vlm_max_images_per_document]
         descriptions: dict[str, str] = {}
+        model_name = self._settings.vlm_model
         if images:
+            provider, model_name, owned = await self._resolve_vision_provider()
             if provider is None:
                 raise PermanentProcessingError(
-                    "Image processing is enabled but no vision provider is configured"
+                    "Image processing is enabled but no vision provider or admin agent model "
+                    "is configured"
                 )
             await self._set_phase(run_id, lease_token, RUN_DESCRIBING)
             stop_event = asyncio.Event()
@@ -645,6 +647,8 @@ class ExtractStage(WorkerStage):
             finally:
                 stop_event.set()
                 await heartbeat
+                if owned and hasattr(provider, "aclose"):
+                    await provider.aclose()
         usable = {
             ref: description
             for ref, description in descriptions.items()
@@ -660,7 +664,7 @@ class ExtractStage(WorkerStage):
                 },
                 images=images,
                 tokenizer_name=self._settings.chunk_tokenizer,
-                model=self._settings.vlm_model,
+                model=model_name,
             )
         )
         return replace(extraction, chunks=chunks, image_descriptions_by_ref=usable)

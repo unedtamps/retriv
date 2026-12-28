@@ -318,6 +318,68 @@ class DocumentLinkOutput(BaseModel):
     expires_in_seconds: int
 
 
+class DatabaseConnectionItem(BaseModel):
+    """One external SQL database connected to an accessible workspace."""
+
+    connection_id: str
+    workspace_id: str
+    workspace_name: str
+    name: str
+    slug: str
+    engine: str
+    description: str = ""
+    table_count: int = 0
+    is_enabled: bool = True
+
+
+class ListDatabasesOutput(BaseModel):
+    """The external SQL databases accessible to this credential."""
+
+    databases: list[DatabaseConnectionItem] = Field(default_factory=list)
+
+
+class DatabaseTableSummaryItem(BaseModel):
+    """One exposed table/view and its curated semantic docs."""
+
+    schema_name: str
+    table_name: str
+    table_type: str = "table"
+    row_estimate: int | None = None
+    business_summary: str = ""
+    grain: str = ""
+    caveats: str = ""
+    columns: list[dict[str, Any]] = Field(default_factory=list)
+    join_hints: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class DescribeDatabaseSchemaOutput(BaseModel):
+    """Schema overview or detailed table docs for one workspace database."""
+
+    connection_id: str
+    name: str
+    slug: str
+    engine: str
+    description: str = ""
+    default_rules: str = ""
+    business_glossary: list[dict[str, Any]] = Field(default_factory=list)
+    verified_queries: list[dict[str, Any]] = Field(default_factory=list)
+    tables: list[DatabaseTableSummaryItem] = Field(default_factory=list)
+
+
+class QueryDatabaseOutput(BaseModel):
+    """Read-only SQL query result from a connected workspace database."""
+
+    connection_id: str
+    connection_name: str
+    engine: str
+    sql: str
+    columns: list[str] = Field(default_factory=list)
+    rows: list[dict[str, Any]] = Field(default_factory=list)
+    row_count: int = 0
+    truncated: bool = False
+    elapsed_ms: float = 0.0
+
+
 # --- Retrieval & SQL --------------------------------------------------------
 
 

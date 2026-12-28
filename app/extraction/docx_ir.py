@@ -1,3 +1,4 @@
+import hashlib
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -22,26 +23,35 @@ def build_docx_blocks(
     path: Path,
     *,
     image_render_scale: float,
+    picture_images_enabled: bool = True,
     max_images: int = 0,
     max_image_bytes: int = 0,
     max_total_image_bytes: int = 0,
 ) -> tuple[list[DocumentBlock], list[ExtractedImage]]:
     """The document as blocks and pictures, in the order it is written."""
+    del image_render_scale
     document = docx.Document(str(path))
     blocks: list[DocumentBlock] = []
     images: list[ExtractedImage] = []
     total_bytes = 0
+    seen_hashes: set[bytes] = set()
 
     def take(candidates: list[ExtractedImage]) -> None:
         nonlocal total_bytes
+        if not picture_images_enabled:
+            return
         for image in candidates:
             if max_images and len(images) >= max_images:
                 return
             fitted = _bounded_image(image, max_image_bytes)
             if fitted is None:
                 continue
+            digest = hashlib.sha256(fitted.data).digest()
+            if digest in seen_hashes:
+                continue
             if max_total_image_bytes and total_bytes + len(fitted.data) > max_total_image_bytes:
                 return
+            seen_hashes.add(digest)
             total_bytes += len(fitted.data)
             images.append(fitted)
             blocks.append(_image_block(fitted))

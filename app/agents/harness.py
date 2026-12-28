@@ -1,9 +1,11 @@
+import asyncio
 import copy
 import functools
 import json
 import math
 import re
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from datetime import date
 from typing import Any, cast
 from uuid import UUID
@@ -75,8 +77,10 @@ _STRUCTURED_FILTER_PARAMS: dict[str, Any] = {
 }
 
 
-@functools.lru_cache(maxsize=2)
-def _tool_specs_tuple(row_queries: bool) -> tuple[dict[str, Any], ...]:
+@functools.lru_cache(maxsize=4)
+def _tool_specs_tuple(
+    row_queries: bool, workspace_databases: bool = False
+) -> tuple[dict[str, Any], ...]:
     """Build the immutable tool schemas once per ``row_queries`` value.
 
     Schemas are identical across turns, workspaces, and users, so caching them
@@ -395,12 +399,97 @@ def _tool_specs_tuple(row_queries: bool) -> tuple[dict[str, Any], ...]:
                 },
             }
         )
+    if workspace_databases:
+        specs.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": "list_databases",
+                    "description": (
+                        "List external SQL databases connected to your workspaces. "
+                        "Call before describe_database_schema or query_database."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"workspace_id": _WORKSPACE_ID_PARAM},
+                    },
+                },
+            }
+        )
+        specs.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": "describe_database_schema",
+                    "description": (
+                        "Inspect a connected database's business glossary, global rules, "
+                        "verified example queries, and table directory (omit tables), OR "
+                        "inspect exact columns, units, enum mappings, caveats, join hints, "
+                        "and sample rows for specific tables (pass tables=[...]). ALWAYS "
+                        "inspect relevant tables before writing SQL."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "connection_id": {
+                                "type": "string",
+                                "description": (
+                                    "Database connection UUID or slug from list_databases."
+                                ),
+                            },
+                            "tables": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": (
+                                    "Optional list of table names for full column docs, caveats, "
+                                    "join hints, and samples. Omit to get the overview directory."
+                                ),
+                            },
+                            "workspace_id": _WORKSPACE_ID_PARAM,
+                        },
+                        "required": ["connection_id"],
+                    },
+                },
+            }
+        )
+        specs.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": "query_database",
+                    "description": (
+                        "Run one read-only SQL SELECT query against a connected workspace "
+                        "database. Follow all global rules, caveats (soft-delete filters, "
+                        "currency units, fiscal calendar, fan-out join rules), and enum codes "
+                        "from describe_database_schema. Never invent columns."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "connection_id": {
+                                "type": "string",
+                                "description": (
+                                    "Database connection UUID or slug from list_databases."
+                                ),
+                            },
+                            "sql": {
+                                "type": "string",
+                                "description": "Single read-only SELECT query.",
+                            },
+                            "limit": {"type": "integer", "description": "Optional max rows cap."},
+                            "workspace_id": _WORKSPACE_ID_PARAM,
+                        },
+                        "required": ["connection_id", "sql"],
+                    },
+                },
+            }
+        )
     return tuple(specs)
 
 
-def _tool_specs(*, row_queries: bool) -> list[dict[str, Any]]:
+def _tool_specs(*, row_queries: bool, workspace_databases: bool = False) -> list[dict[str, Any]]:
     """The tool schemas as a fresh, mutable copy of the cached tuple."""
-    return [copy.deepcopy(spec) for spec in _tool_specs_tuple(row_queries)]
+    return [copy.deepcopy(spec) for spec in _tool_specs_tuple(row_queries, workspace_databases)]
 
 
 def _uuid_argument(args: dict[str, Any], name: str) -> UUID | None:
@@ -641,7 +730,10 @@ async def _execute_tool(
         if not isinstance(ref, str) or not ref.strip():
             raise ToolRejection("The 'ref' argument is required.")
         payload = await kit.get_image(
-            workspace_id=workspace_id, document_id=document_id, ref=ref[:100]
+            workspace_id=workspace_id,
+            document_id=document_id,
+            ref=ref[:100],
+            include_bytes=False,
         )
         return ToolOutcome(text=payload.text)
     if name == "get_document_link":
@@ -651,6 +743,44 @@ async def _execute_tool(
             raise ToolRejection("The 'document_id' argument is required.")
         return ToolOutcome(
             text=await kit.get_document_link(workspace_id=workspace_id, document_id=document_id)
+        )
+    if name == "list_databases":
+        return ToolOutcome(
+            text=await kit.list_databases(workspace_id=_uuid_argument(arguments, "workspace_id"))
+        )
+    if name == "describe_database_schema":
+        conn_id = arguments.get("connection_id")
+        if not isinstance(conn_id, str) or not conn_id.strip():
+            raise ToolRejection("The 'connection_id' argument is required.")
+        raw_tables = arguments.get("tables")
+        tables = (
+            [str(t) for t in raw_tables if isinstance(t, str) and t.strip()]
+            if isinstance(raw_tables, list)
+            else None
+        )
+        return ToolOutcome(
+            text=await kit.describe_database_schema(
+                connection_id=conn_id.strip(),
+                tables=tables,
+                workspace_id=_uuid_argument(arguments, "workspace_id"),
+            )
+        )
+    if name == "query_database":
+        conn_id = arguments.get("connection_id")
+        sql = arguments.get("sql")
+        if not isinstance(conn_id, str) or not conn_id.strip():
+            raise ToolRejection("The 'connection_id' argument is required.")
+        if not isinstance(sql, str) or not sql.strip():
+            raise ToolRejection("The 'sql' argument is required.")
+        raw_limit = arguments.get("limit")
+        db_limit: int | None = (
+            _int_argument(arguments, "limit", 0) if raw_limit is not None else None
+        )
+        return await kit.query_database(
+            connection_id=conn_id.strip(),
+            sql=sql[:16_000],
+            limit=db_limit if db_limit and db_limit > 0 else None,
+            workspace_id=_uuid_argument(arguments, "workspace_id"),
         )
     if name == "create_visual":
         return kit.create_visual(arguments, visual_id=f"vis-{next_visual_index}")
@@ -733,7 +863,9 @@ def _system_prompt() -> str:
         "hydrate exact document_ids with read_document/search_context, and treat "
         "no_qualifying_evidence as verified empty); "
         "get_document_outline before read_document; list_queryable_files before "
-        "query_rows; aggregate large tables with query_rows before create_visual.\n\n"
+        "query_rows; list_databases -> describe_database_schema (overview, then "
+        "specific tables) before query_database (and obey all global rules, caveats, "
+        "units, and enum codes); aggregate large tables before create_visual.\n\n"
         "Answer in the question's language."
     )
 
@@ -766,6 +898,8 @@ _READ_ONLY_DEDUP_TOOLS = frozenset(
         "list_images",
         "get_image",
         "get_document_link",
+        "list_databases",
+        "describe_database_schema",
     }
 )
 
@@ -846,6 +980,15 @@ def _is_meta_message(message: str) -> bool:
     return bool(_META.match(message.strip()))
 
 
+_DATABASE_TOOLS = frozenset(
+    {
+        "list_databases",
+        "describe_database_schema",
+        "query_database",
+    }
+)
+
+
 def _grounding_failure(
     answer: str,
     served: list[ServedSource],
@@ -857,9 +1000,10 @@ def _grounding_failure(
 
     The rule is evidence, not tool presence: a source served in this turn is
     the only thing a citation may name. A tool that returned no source (a
-    listing, an aggregate, a not-found search) leaves the answer uncitable,
-    which is allowed; an answer that used no tool at all is only allowed for
-    the narrow meta messages the prompt says are answered directly.
+    listing, an aggregate, a not-found search, or a live SQL database query)
+    leaves the answer uncitable, which is allowed; an answer that used no tool
+    at all is only allowed for the narrow meta messages the prompt says are
+    answered directly.
     """
     cited = _extract_citations(answer)
     if served:
@@ -876,6 +1020,10 @@ def _grounding_failure(
             return None if _NOT_FOUND.search(answer) else "no_citation"
         return None
     if cited:
+        # Live SQL database responses frequently contain bracketed numeric codes
+        # or list notation (e.g. status_code [1], [10]) without citing document chunks.
+        if any(name in _DATABASE_TOOLS for name in tool_names):
+            return None
         return "invalid_citation"
     if tool_names:
         return None
@@ -931,7 +1079,9 @@ async def run_agent(
     user_content = message + ("\n\n" + "\n\n".join(trailing) if trailing else "")
     messages.append({"role": "user", "content": user_content})
 
-    specs = _tool_specs(row_queries=kit.row_queries)
+    has_db_checker = getattr(kit, "has_workspace_databases", None)
+    has_dbs = bool(await has_db_checker()) if callable(has_db_checker) else False
+    specs = _tool_specs(row_queries=kit.row_queries, workspace_databases=has_dbs)
     served: dict[int, ServedSource] = {}
     tool_names: list[str] = []
     tool_context: list[dict[str, Any]] = []
@@ -1045,41 +1195,134 @@ async def run_agent(
             return
 
         messages.append(_assistant_message(turn))
-        for call in turn.tool_calls:
+        batch_calls = turn.tool_calls
+        # Emit tool_call events upfront in exact model order, then run independent
+        # read-only tool calls concurrently via asyncio.gather while preserving
+        # 100% deterministic [1]..[N] citation indices and output ordering.
+        use_parallel = len(batch_calls) > 1 and all(
+            c.name != "render_visual" for c in batch_calls
+        )
+        dedup_flags: list[tuple[tuple[str, str] | None, bool]] = []
+        batch_seen_keys: set[tuple[str, str]] = set()
+        for call in batch_calls:
             tool_names.append(call.name)
             yield {"type": "tool_call", "name": call.name, "arguments": call.arguments}
             dedup_key: tuple[str, str] | None = None
             if call.name in _READ_ONLY_DEDUP_TOOLS:
                 dedup_key = (call.name, _canonical_arguments(call.arguments))
-            if dedup_key is not None and dedup_key in seen_reads:
-                outcome = ToolOutcome(
-                    text=(
-                        f"Already retrieved earlier in this turn ({call.name}); "
-                        "reuse the previous output above."
+            is_dup = dedup_key is not None and (
+                dedup_key in seen_reads or dedup_key in batch_seen_keys
+            )
+            if dedup_key is not None and not is_dup:
+                batch_seen_keys.add(dedup_key)
+            dedup_flags.append((dedup_key, is_dup))
+
+        async def _run_one_call(
+            slot: int,
+            call: Any,
+            dedup_key: tuple[str, str] | None,
+            is_dup: bool,
+            *,
+            local_citations: CitationIndex | None,
+            visual_index: int,
+        ) -> tuple[ToolOutcome, bool]:
+            del slot
+            if is_dup:
+                return (
+                    ToolOutcome(
+                        text=(
+                            f"Already retrieved earlier in this turn ({call.name}); "
+                            "reuse the previous output above."
+                        )
+                    ),
+                    False,
+                )
+            try:
+                out = await _execute_tool(
+                    kit,
+                    call.name,
+                    call.arguments,
+                    citations=local_citations if local_citations is not None else citations,
+                    next_visual_index=visual_index,
+                )
+            except ToolRejection as exc:
+                return ToolOutcome(text=f"Rejected: {exc}"), False
+            except AppError as exc:
+                return ToolOutcome(text=f"Rejected: {exc.detail}"), False
+            except (
+                RetrievalUnavailable,
+                DocumentNotFound,
+                DocumentNotNavigable,
+            ) as exc:
+                return ToolOutcome(text=f"Unavailable: {exc}"), False
+            return out, (dedup_key is not None)
+
+        if use_parallel:
+            local_indices = [
+                CitationIndex(start=1_000_001 + slot * 10_000) for slot in range(len(batch_calls))
+            ]
+            raw_results = await asyncio.gather(
+                *(
+                    _run_one_call(
+                        slot,
+                        call,
+                        dedup_key,
+                        is_dup,
+                        local_citations=local_indices[slot],
+                        visual_index=len(visuals) + 1 + slot,
+                    )
+                    for slot, (call, (dedup_key, is_dup)) in enumerate(
+                        zip(batch_calls, dedup_flags, strict=True)
                     )
                 )
-            else:
-                try:
-                    outcome = await _execute_tool(
-                        kit,
-                        call.name,
-                        call.arguments,
-                        citations=citations,
-                        next_visual_index=len(visuals) + 1,
+            )
+            outcomes: list[tuple[ToolOutcome, bool]] = []
+            for outcome, succeeded_dedup in raw_results:
+                if outcome.sources:
+                    remap: dict[int, int] = {}
+                    remapped_sources = []
+                    for src in outcome.sources:
+                        real_idx = citations.register_chunk(
+                            src.chunk_id, src.workspace_id, src.document_id
+                        )
+                        remap[src.index] = real_idx
+                        remapped_sources.append(replace(src, index=real_idx))
+
+                    def _replace_placeholder(
+                        match: re.Match[str], mapping: dict[int, int] = remap
+                    ) -> str:
+                        val = int(match.group(1))
+                        return f"[{mapping[val]}]" if val in mapping else match.group(0)
+
+                    remapped_text = re.sub(r"\[(\d{7,})\]", _replace_placeholder, outcome.text)
+                    outcome = ToolOutcome(
+                        text=remapped_text,
+                        sources=tuple(remapped_sources),
+                        visuals=outcome.visuals,
+                        structured=outcome.structured,
                     )
-                except ToolRejection as exc:
-                    outcome = ToolOutcome(text=f"Rejected: {exc}")
-                except AppError as exc:
-                    outcome = ToolOutcome(text=f"Rejected: {exc.detail}")
-                except (
-                    RetrievalUnavailable,
-                    DocumentNotFound,
-                    DocumentNotNavigable,
-                ) as exc:
-                    outcome = ToolOutcome(text=f"Unavailable: {exc}")
-                else:
-                    if dedup_key is not None:
-                        seen_reads.add(dedup_key)
+                outcomes.append((outcome, succeeded_dedup))
+        else:
+            outcomes = []
+            for slot, (call, (dedup_key, is_dup)) in enumerate(
+                zip(batch_calls, dedup_flags, strict=True)
+            ):
+                outcomes.append(
+                    await _run_one_call(
+                        slot,
+                        call,
+                        dedup_key,
+                        is_dup,
+                        local_citations=None,
+                        visual_index=len(visuals) + 1,
+                    )
+                )
+
+        for call, (dedup_key, _is_dup), (outcome, succeeded_dedup) in zip(
+            batch_calls, dedup_flags, outcomes, strict=True
+        ):
+            if succeeded_dedup and dedup_key is not None:
+                seen_reads.add(dedup_key)
             for source in outcome.sources:
                 served.setdefault(source.index, source)
             for visual in outcome.visuals:

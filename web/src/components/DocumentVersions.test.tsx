@@ -6,6 +6,7 @@ import { api } from '../api'
 import type { ApiResource } from '../hooks/useApiResource'
 import type { WorkspaceDocumentsData } from '../hooks/useWorkspaceDocuments'
 import type {
+  DocumentGraph,
   DocumentSearchHit,
   DocumentUpload,
   DocumentVersionsDetail,
@@ -13,6 +14,8 @@ import type {
   Workspace,
 } from '../types'
 import { DocumentSearch } from './DocumentSearch'
+import { DocumentTable } from './DocumentTable'
+import { DocumentVersionsDialog } from './DocumentVersionsDialog'
 import { DocumentViewerDrawer } from './DocumentViewerDrawer'
 import { WorkspaceDocumentsPage } from './WorkspaceDocumentsPage'
 
@@ -283,41 +286,50 @@ function makeResource(items: DocumentUpload[]): ApiResource<WorkspaceDocumentsDa
   }
 }
 
+function makeGraph(items: DocumentUpload[]): DocumentGraph {
+  return {
+    workspace_id: workspace.id,
+    nodes: items.map((item) => ({
+      document_id: item.id,
+      filename: item.original_filename,
+      title: item.profile?.title ?? null,
+      doc_category: item.profile?.doc_category ?? '',
+      doc_subtype: item.profile?.doc_subtype ?? null,
+      period_label: item.profile?.period_label ?? null,
+      effective_date: item.profile?.effective_date ?? null,
+      status: item.status,
+      primary_entity: item.profile?.primary_entities?.[0]?.name ?? null,
+      version_group_id: item.version?.group_id ?? null,
+      version_group_name: item.version?.group_name ?? null,
+      version_relation_kind: item.version?.relation_kind ?? null,
+      version_rank: item.version?.version_rank ?? null,
+      version_count: item.version?.version_count ?? null,
+      is_latest: item.version?.is_latest ?? null,
+      is_superseded: item.version?.is_superseded ?? false,
+    })),
+    edges: [],
+  }
+}
+
 describe('document intelligence and versioning UI', () => {
   beforeEach(() => {
     vi.restoreAllMocks()
   })
 
-  it('shows metadata subtitles, version badges, hide-superseded filter, and pending suggestion confirmation', async () => {
+  it('shows metadata subtitles, version badges, and collapses superseded versions in the table', async () => {
     const user = userEvent.setup()
-    const documents = makeResource([docV1, docV2, docCandidate])
-    const onNotice = vi.fn()
-
-    vi.spyOn(api, 'listVersionSuggestions')
-      .mockResolvedValueOnce({
-        items: [pendingSuggestion],
-        total: 1,
-      })
-      .mockResolvedValue({
-        items: [],
-        total: 0,
-      })
-    const confirmSpy = vi.spyOn(api, 'confirmVersionSuggestion').mockResolvedValue({
-      group_id: 'grp-1',
-      name: 'PT Nusantara — HR Leave Policy',
-      relation_kind: 'supersedes',
-      members: [],
-    })
 
     render(
-      <WorkspaceDocumentsPage
-        workspace={workspace}
-        documents={documents}
+      <DocumentTable
+        documents={[docV1, docV2, docCandidate]}
+        total={3}
+        loading={false}
+        error={null}
+        canDelete
         canView
         onView={vi.fn()}
-        onUpload={vi.fn()}
-        onDeleteDocument={vi.fn()}
-        onNotice={onNotice}
+        onInspectVersions={vi.fn()}
+        onDelete={vi.fn()}
       />,
     )
 
@@ -340,6 +352,43 @@ describe('document intelligence and versioning UI', () => {
     // Collapsing it tucks the older version away again.
     await user.click(within(table).getByRole('button', { name: '1 superseded' }))
     expect(within(table).queryByText('SOP_Cuti_2024.pdf')).not.toBeInTheDocument()
+  })
+
+  it('shows the pending version suggestions banner and confirms a suggestion', async () => {
+    const user = userEvent.setup()
+    const documents = makeResource([docV1, docV2, docCandidate])
+    const onNotice = vi.fn()
+
+    vi.spyOn(api, 'listVersionSuggestions')
+      .mockResolvedValueOnce({
+        items: [pendingSuggestion],
+        total: 1,
+      })
+      .mockResolvedValue({
+        items: [],
+        total: 0,
+      })
+    vi.spyOn(api, 'getDocumentGraph').mockResolvedValue(
+      makeGraph([docV1, docV2, docCandidate]),
+    )
+    const confirmSpy = vi.spyOn(api, 'confirmVersionSuggestion').mockResolvedValue({
+      group_id: 'grp-1',
+      name: 'PT Nusantara — HR Leave Policy',
+      relation_kind: 'supersedes',
+      members: [],
+    })
+
+    render(
+      <WorkspaceDocumentsPage
+        workspace={workspace}
+        documents={documents}
+        canView
+        onView={vi.fn()}
+        onUpload={vi.fn()}
+        onDeleteDocument={vi.fn()}
+        onNotice={onNotice}
+      />,
+    )
 
     const banner = await screen.findByRole('region', { name: 'Pending version suggestions' })
     expect(within(banner).getByText('1 potential version match detected')).toBeInTheDocument()
@@ -354,38 +403,20 @@ describe('document intelligence and versioning UI', () => {
       })
     })
     expect(onNotice).toHaveBeenCalledWith('Version link confirmed.')
-
-    // Hiding superseded files removes the older version and its dropdown entirely.
-    const hideBtn = screen.getByRole('button', { name: 'Hide superseded (1)' })
-    await user.click(hideBtn)
-    expect(within(table).queryByText('SOP_Cuti_2024.pdf')).not.toBeInTheDocument()
-    expect(within(table).queryByRole('button', { name: '1 superseded' })).not.toBeInTheDocument()
-    expect(within(table).getByText('SOP_Cuti_2026.pdf')).toBeInTheDocument()
-    await user.click(hideBtn)
-    expect(within(table).getByRole('button', { name: '1 superseded' })).toBeInTheDocument()
-    expect(within(table).queryByText('SOP_Cuti_2024.pdf')).not.toBeInTheDocument()
-
-    // Searching an older version's metadata surfaces it as its own visible row.
-    const searchInput = screen.getByLabelText('Filter documents by name, entity, type, or period')
-    await user.type(searchInput, 'FY2024')
-    expect(within(table).getByText('SOP_Cuti_2024.pdf')).toBeInTheDocument()
-    expect(within(table).queryByText('SOP_Cuti_2026.pdf')).not.toBeInTheDocument()
   })
 
   it('groups periodic series with the latest period on top and older periods nested newest-first', async () => {
     const user = userEvent.setup()
-    const documents = makeResource([q1Filing, q2Filing, q3Filing, annualReview])
-    vi.spyOn(api, 'listVersionSuggestions').mockResolvedValue({ items: [], total: 0 })
 
     render(
-      <WorkspaceDocumentsPage
-        workspace={workspace}
-        documents={documents}
-        canView
-        onView={vi.fn()}
-        onUpload={vi.fn()}
-        onDeleteDocument={vi.fn()}
-        onNotice={vi.fn()}
+      <DocumentTable
+        documents={[q1Filing, q2Filing, q3Filing, annualReview]}
+        total={4}
+        loading={false}
+        error={null}
+        canDelete
+        onInspectVersions={vi.fn()}
+        onDelete={vi.fn()}
       />,
     )
 
@@ -424,18 +455,15 @@ describe('document intelligence and versioning UI', () => {
 
   it('auto-expands a collapsed group when focusDocumentId targets an older version and still allows collapsing it', async () => {
     const user = userEvent.setup()
-    const documents = makeResource([docV1, docV2])
-    vi.spyOn(api, 'listVersionSuggestions').mockResolvedValue({ items: [], total: 0 })
 
     render(
-      <WorkspaceDocumentsPage
-        workspace={workspace}
-        documents={documents}
-        canView
-        onView={vi.fn()}
-        onUpload={vi.fn()}
-        onDeleteDocument={vi.fn()}
-        onNotice={vi.fn()}
+      <DocumentTable
+        documents={[docV1, docV2]}
+        total={2}
+        loading={false}
+        error={null}
+        canDelete
+        onDelete={vi.fn()}
         focusDocumentId={docV1.id}
       />,
     )
@@ -454,10 +482,8 @@ describe('document intelligence and versioning UI', () => {
 
   it('opens DocumentVersionsDialog and supports inspecting history and switching relation mode', async () => {
     const user = userEvent.setup()
-    const documents = makeResource([docV1, docV2, docCandidate])
     const onNotice = vi.fn()
 
-    vi.spyOn(api, 'listVersionSuggestions').mockResolvedValue({ items: [], total: 0 })
     const detail: DocumentVersionsDetail = {
       document_id: docV2.id,
       workspace_id: workspace.id,
@@ -504,21 +530,18 @@ describe('document intelligence and versioning UI', () => {
     })
 
     render(
-      <WorkspaceDocumentsPage
+      <DocumentVersionsDialog
         workspace={workspace}
-        documents={documents}
+        document={docV2}
+        workspaceDocuments={[docV1, docV2, docCandidate]}
+        canManage
         canView
-        onView={vi.fn()}
-        onUpload={vi.fn()}
-        onDeleteDocument={vi.fn()}
+        onOpenDocument={vi.fn()}
+        onChanged={vi.fn()}
+        onUnauthorized={vi.fn()}
         onNotice={onNotice}
+        onClose={vi.fn()}
       />,
-    )
-
-    await user.click(
-      screen.getByRole('button', {
-        name: `Intelligence and versions for ${docV2.original_filename}`,
-      }),
     )
 
     const dialog = await screen.findByRole('dialog')

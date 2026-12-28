@@ -421,6 +421,7 @@ async def get_document_text_layer(
 async def download_document(
     document: DownloadableDocumentContext,
     storage: StorageDependency,
+    session: Annotated[AsyncSession, Depends(get_session)],
     disposition: Annotated[Literal["inline", "attachment"], Query()] = "attachment",
 ) -> StreamingResponse:
     """Stream the original file, either as a download or for inline viewing."""
@@ -431,9 +432,17 @@ async def download_document(
             title="Document deletion in progress",
             detail="The document cannot be downloaded while deletion is in progress.",
         )
+    bucket = document.bucket
+    object_key = document.object_key
+    size_bytes = document.size_bytes
+    original_filename = document.original_filename
+    detected_media_type = document.detected_media_type
+    sha256 = document.sha256
+    # Release the pooled DB connection before streaming potentially large files.
+    await session.close()
     try:
         stream = await to_thread.run_sync(
-            partial(storage.open_object, bucket=document.bucket, key=document.object_key)
+            partial(storage.open_object, bucket=bucket, key=object_key)
         )
     except ObjectNotFoundError as exc:
         raise AppError(
@@ -447,16 +456,16 @@ async def download_document(
 
     inline = disposition == "inline"
     headers = {
-        "Content-Length": str(document.size_bytes),
-        "Content-Disposition": content_disposition(document.original_filename, inline=inline),
+        "Content-Length": str(size_bytes),
+        "Content-Disposition": content_disposition(original_filename, inline=inline),
         "Cache-Control": "private, max-age=300" if inline else "private, no-store",
         "X-Content-Type-Options": "nosniff",
     }
     if inline:
-        headers["ETag"] = f'"{document.sha256}"'
+        headers["ETag"] = f'"{sha256}"'
     return StreamingResponse(
         iter_object(stream),
-        media_type=document.detected_media_type,
+        media_type=detected_media_type,
         headers=headers,
     )
 

@@ -4,6 +4,7 @@
  */
 
 import type { DocumentGraphEdge, DocumentGraphNode } from '../types'
+import { docCategoryLabel, documentType } from './visuals'
 
 export const CARD_WIDTH = 236
 export const CARD_HEIGHT = 78
@@ -645,6 +646,124 @@ export function computeDraftArrowGeometry(
     sourceSide,
     targetSide: 'left',
   }
+}
+
+export interface CanvasDocumentTypeOption {
+  key: string
+  label: string
+  count: number
+}
+
+/** Normalizes a document category into a stable grouping key. */
+export function normalizeDocCategory(category: string | null | undefined): string {
+  if (category === null || category === undefined) return 'uncategorized'
+  const normalized = category.trim().toLowerCase()
+  return normalized === '' ? 'uncategorized' : normalized
+}
+
+/** Buckets graph nodes by document category, ordered by count then label. */
+export function collectDocumentCategories(
+  nodes: readonly DocumentGraphNode[],
+): CanvasDocumentTypeOption[] {
+  const counts = new Map<string, number>()
+  for (const node of nodes) {
+    const key = normalizeDocCategory(node.doc_category)
+    counts.set(key, (counts.get(key) ?? 0) + 1)
+  }
+
+  const options: CanvasDocumentTypeOption[] = []
+  for (const [key, count] of counts.entries()) {
+    let label: string
+    if (key === 'uncategorized') {
+      label = 'Uncategorized'
+    } else {
+      const resolved = docCategoryLabel(key).trim()
+      label = resolved === '' ? key.replaceAll('_', ' ') : resolved
+    }
+    options.push({ key, label, count })
+  }
+
+  return options.sort((a, b) => {
+    if (b.count !== a.count) return b.count - a.count
+    const aUncat = a.key === 'uncategorized'
+    const bUncat = b.key === 'uncategorized'
+    if (aUncat !== bUncat) return aUncat ? 1 : -1
+    return a.label.localeCompare(b.label, undefined, { sensitivity: 'base' })
+  })
+}
+
+/** Buckets graph nodes by uppercase file type, ordered by count then label. */
+export function collectDocumentFileTypes(
+  nodes: readonly DocumentGraphNode[],
+  mediaTypeById?: ReadonlyMap<string, string>,
+): CanvasDocumentTypeOption[] {
+  const counts = new Map<string, number>()
+  for (const node of nodes) {
+    const mediaType = mediaTypeById?.get(node.document_id) ?? ''
+    const key = documentType(node.filename, mediaType).toUpperCase()
+    counts.set(key, (counts.get(key) ?? 0) + 1)
+  }
+
+  const options: CanvasDocumentTypeOption[] = []
+  for (const [key, count] of counts.entries()) {
+    options.push({ key, label: key, count })
+  }
+
+  return options.sort((a, b) => {
+    if (b.count !== a.count) return b.count - a.count
+    return a.label.localeCompare(b.label, undefined, { sensitivity: 'base' })
+  })
+}
+
+/** Keeps only allowed nodes plus edges whose source and target are both allowed. */
+export function filterCanvasGraph(
+  nodes: readonly DocumentGraphNode[],
+  edges: readonly DocumentGraphEdge[],
+  allowedIds: ReadonlySet<string>,
+): { nodes: DocumentGraphNode[]; edges: DocumentGraphEdge[] } {
+  const filteredNodes = nodes.filter((node) => allowedIds.has(node.document_id))
+  const filteredEdges = edges.filter(
+    (edge) =>
+      allowedIds.has(edge.source_document_id) && allowedIds.has(edge.target_document_id),
+  )
+  return { nodes: filteredNodes, edges: filteredEdges }
+}
+
+/** Returns ids of cards intersecting the padded viewport, for render culling. */
+export function computeVisibleNodeIds(
+  positions: Record<string, CanvasPoint>,
+  camera: CanvasCamera,
+  viewportWidth: number,
+  viewportHeight: number,
+  padScreenPx = 320,
+): ReadonlySet<string> {
+  if (viewportWidth <= 0 || viewportHeight <= 0 || camera.zoom <= 0) {
+    return new Set(Object.keys(positions))
+  }
+
+  const topLeft = screenToCanvas(-padScreenPx, -padScreenPx, camera)
+  const bottomRight = screenToCanvas(
+    viewportWidth + padScreenPx,
+    viewportHeight + padScreenPx,
+    camera,
+  )
+  const minX = Math.min(topLeft.x, bottomRight.x)
+  const maxX = Math.max(topLeft.x, bottomRight.x)
+  const minY = Math.min(topLeft.y, bottomRight.y)
+  const maxY = Math.max(topLeft.y, bottomRight.y)
+
+  const visible = new Set<string>()
+  for (const [id, pos] of Object.entries(positions)) {
+    if (
+      pos.x <= maxX &&
+      pos.x + CARD_WIDTH >= minX &&
+      pos.y <= maxY &&
+      pos.y + CARD_HEIGHT >= minY
+    ) {
+      visible.add(id)
+    }
+  }
+  return visible
 }
 
 export function screenToCanvas(

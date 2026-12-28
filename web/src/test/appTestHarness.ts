@@ -2,7 +2,14 @@ import { screen, within } from '@testing-library/react'
 import type userEvent from '@testing-library/user-event'
 import { expect, vi } from 'vitest'
 import type { ProcessingActivityStreamEvent } from '../api'
-import type { AgentChatSource, CurrentUser, Workspace } from '../types'
+import type {
+  AgentChatSource,
+  CurrentUser,
+  DocumentGraph,
+  DocumentGraphNode,
+  DocumentUpload,
+  Workspace,
+} from '../types'
 
 export const admin: CurrentUser = {
   id: 'user-admin',
@@ -63,6 +70,7 @@ export function installApi(
   processingResponses: { runs?: unknown } = {},
   documents: {
     list?: unknown
+    graph?: DocumentGraph
     deleted?: string[]
     search?: unknown
     download?: 'ok' | 'forbidden'
@@ -240,6 +248,38 @@ export function installApi(
     const documentList = url.match(/^\/v1\/workspaces\/[^/]+\/documents(\?|$)/)
     if (documentList !== null && (init?.method === undefined || init.method === 'GET')) {
       return json(documents.list ?? { items: [], total: 0, offset: 0, limit: 50 })
+    }
+    const documentGraph = url.match(/^\/v1\/workspaces\/([^/]+)\/documents\/graph(\?|$)/)
+    if (documentGraph !== null && (init?.method === undefined || init.method === 'GET')) {
+      if (documents.graph !== undefined) return json(documents.graph)
+      const list = documents.list as { items?: DocumentUpload[] } | undefined
+      const items = list?.items ?? []
+      const nodes = items.map((item) => {
+        const node = {
+          document_id: item.id,
+          filename: item.original_filename,
+          title: item.profile?.title ?? null,
+          doc_category: item.profile?.doc_category ?? null,
+          doc_subtype: item.profile?.doc_subtype ?? null,
+          period_label: item.profile?.period_label ?? null,
+          effective_date: item.profile?.effective_date ?? null,
+          status: item.status,
+          primary_entity: item.profile?.primary_entities?.[0]?.name ?? null,
+          version_group_id: item.version?.group_id ?? null,
+          version_group_name: item.version?.group_name ?? null,
+          version_relation_kind: item.version?.relation_kind ?? null,
+          version_rank: item.version?.version_rank ?? null,
+          version_count: item.version?.version_count ?? null,
+          is_latest: item.version?.is_latest ?? null,
+          is_superseded: item.version?.is_superseded ?? false,
+        }
+        return node as DocumentGraphNode
+      })
+      return json({
+        workspace_id: documentGraph[1],
+        nodes,
+        edges: [],
+      } satisfies DocumentGraph)
     }
     const versionSuggestions = url.match(
       /^\/v1\/workspaces\/[^/]+\/documents\/version-suggestions(\?|$)/,

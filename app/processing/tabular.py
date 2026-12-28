@@ -434,10 +434,11 @@ class TabularStage(WorkerStage):
     async def _describe_xlsx_images(
         self, run_id: UUID, lease_token: UUID, pictures: list[SheetPicture]
     ) -> dict[str, str]:
-        provider = self._vision_provider
+        provider, _model_name, owned = await self._resolve_vision_provider()
         if provider is None:
             raise PermanentProcessingError(
-                "Image processing is enabled but no vision provider is configured"
+                "Image processing is enabled but no vision provider or admin agent model "
+                "is configured"
             )
         await self._set_phase(run_id, lease_token, RUN_DESCRIBING)
         stop_event = asyncio.Event()
@@ -479,6 +480,8 @@ class TabularStage(WorkerStage):
         finally:
             stop_event.set()
             await heartbeat
+            if owned and hasattr(provider, "aclose"):
+                await provider.aclose()
 
     def _decode_csv(self, path: Path) -> str:
         raw = path.read_bytes()

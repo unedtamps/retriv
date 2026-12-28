@@ -15,9 +15,10 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
+from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import String, cast, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import (
@@ -166,10 +167,13 @@ def _entity_record_matches(entity: WorkspaceEntity, normalized_query: str, query
     )
 
 
-def _profile_mentions_entity(
-    profile: DocumentProfile, normalized_query: str, query_cf: str
+def _buckets_mention_entity(
+    primary_entities: Any,
+    counterparties: Any,
+    normalized_query: str,
+    query_cf: str,
 ) -> bool:
-    for group in (profile.primary_entities, profile.counterparties):
+    for group in (primary_entities, counterparties):
         if not isinstance(group, list):
             continue
         for entry in group:
@@ -189,14 +193,15 @@ def _profile_mentions_entity(
     return False
 
 
-def _profile_effective_date(profile: DocumentProfile) -> date | None:
-    """Parse a stored ``effective_date`` only when it starts with an ISO day.
+def _profile_mentions_entity(
+    profile: DocumentProfile, normalized_query: str, query_cf: str
+) -> bool:
+    return _buckets_mention_entity(
+        profile.primary_entities, profile.counterparties, normalized_query, query_cf
+    )
 
-    This mirrors ``_as_of_document_clause``: a value shorter than ten
-    characters, or one whose first ten characters are not a real calendar
-    date, never satisfies an effective-date range.
-    """
-    raw = profile.effective_date
+
+def _parse_iso_effective_date(raw: Any) -> date | None:
     if not isinstance(raw, str):
         return None
     candidate = raw.strip()[:10]
@@ -206,6 +211,16 @@ def _profile_effective_date(profile: DocumentProfile) -> date | None:
         return parse_as_of_date(candidate)
     except ValueError:
         return None
+
+
+def _profile_effective_date(profile: DocumentProfile) -> date | None:
+    """Parse a stored ``effective_date`` only when it starts with an ISO day.
+
+    This mirrors ``_as_of_document_clause``: a value shorter than ten
+    characters, or one whose first ten characters are not a real calendar
+    date, never satisfies an effective-date range.
+    """
+    return _parse_iso_effective_date(profile.effective_date)
 
 
 def _profile_matches_filters(
@@ -255,52 +270,96 @@ async def resolve_filtered_document_ids(
     if not workspace_ids:
         return set()
 
-    rows = (
+    stmt = (
+        select(
+            Document.id,
+            DocumentProfile.doc_category,
+            DocumentProfile.document_number,
+            DocumentProfile.effective_date,
+            DocumentProfile.primary_entities,
+            DocumentProfile.counterparties,
+        )
+        .join(DocumentWorkspace, DocumentWorkspace.document_id == Document.id)
+        .join(DocumentProfile, DocumentProfile.document_id == Document.id)
+        .where(
+            DocumentWorkspace.workspace_id.in_(list(workspace_ids)),
+            DocumentWorkspace.deleted_at.is_(None),
+            Document.deleted_at.is_(None),
+        )
+    )
+    if filters.doc_category is not None:
+        stmt = stmt.where(DocumentProfile.doc_category == filters.doc_category)
+    if filters.document_number is not None:
+        stmt = stmt.where(DocumentProfile.document_number.is_not(None))
+    if filters.effective_from is not None or filters.effective_to is not None:
+        stmt = stmt.where(DocumentProfile.effective_date.is_not(None))
+
+    rows = (await session.execute(stmt)).all()
+    if not rows:
+        return set()
+
+    # Pre-filter by non-entity scalar fields before touching entities.
+    normalized_target_num = (
+        normalize_document_number(filters.document_number)
+        if filters.document_number is not None
+        else None
+    )
+    candidate_rows: list[tuple[UUID, Any, Any]] = []
+    for doc_id, _cat, doc_num, eff_date, primary_entities, counterparties in rows:
+        if normalized_target_num is not None and (
+            not doc_num or normalize_document_number(doc_num) != normalized_target_num
+        ):
+            continue
+        if filters.effective_from is not None or filters.effective_to is not None:
+            effective = _parse_iso_effective_date(eff_date)
+            if effective is None:
+                continue
+            if filters.effective_from is not None and effective < filters.effective_from:
+                continue
+            if filters.effective_to is not None and effective > filters.effective_to:
+                continue
+        candidate_rows.append((doc_id, primary_entities, counterparties))
+
+    if not candidate_rows:
+        return set()
+
+    if filters.entity is None:
+        return {doc_id for doc_id, _, _ in candidate_rows}
+
+    candidate_ids = {doc_id for doc_id, _, _ in candidate_rows}
+    normalized_query = normalize_entity_name(filters.entity)
+    if not normalized_query:
+        normalized_query = filters.entity.casefold()
+    query_cf = filters.entity.casefold()
+
+    matched: set[UUID] = set()
+    # Push entity match into SQL on WorkspaceEntity, scoped to candidate_ids only.
+    like_norm = f"%{normalized_query}%"
+    like_raw = f"%{query_cf}%"
+    canonical_rows = (
         await session.execute(
-            select(Document.id, DocumentProfile)
-            .join(DocumentWorkspace, DocumentWorkspace.document_id == Document.id)
-            .outerjoin(DocumentProfile, DocumentProfile.document_id == Document.id)
+            select(DocumentEntity.document_id, WorkspaceEntity)
+            .join(WorkspaceEntity, WorkspaceEntity.id == DocumentEntity.entity_id)
             .where(
-                DocumentWorkspace.workspace_id.in_(list(workspace_ids)),
-                DocumentWorkspace.deleted_at.is_(None),
-                Document.deleted_at.is_(None),
+                DocumentEntity.workspace_id.in_(list(workspace_ids)),
+                DocumentEntity.document_id.in_(list(candidate_ids)),
+                DocumentEntity.role.in_(_ENTITY_ROLES),
+                or_(
+                    WorkspaceEntity.normalized_name == normalized_query,
+                    WorkspaceEntity.normalized_name.ilike(like_norm),
+                    WorkspaceEntity.canonical_name.ilike(like_raw),
+                    cast(WorkspaceEntity.aliases, String).ilike(like_raw),
+                ),
             )
         )
     ).all()
-    live_document_ids = {document_id for document_id, _ in rows}
+    for doc_id, entity in canonical_rows:
+        if _entity_record_matches(entity, normalized_query, query_cf):
+            matched.add(doc_id)
 
-    entity_document_ids: set[UUID] | None = None
-    if filters.entity is not None:
-        normalized_query = normalize_entity_name(filters.entity)
-        if not normalized_query:
-            normalized_query = filters.entity.casefold()
-        query_cf = filters.entity.casefold()
-        entity_document_ids = set()
-        canonical_rows = (
-            await session.execute(
-                select(DocumentEntity.document_id, WorkspaceEntity)
-                .join(WorkspaceEntity, WorkspaceEntity.id == DocumentEntity.entity_id)
-                .where(
-                    DocumentEntity.workspace_id.in_(list(workspace_ids)),
-                    DocumentEntity.role.in_(_ENTITY_ROLES),
-                )
-            )
-        ).all()
-        for document_id, entity in canonical_rows:
-            if document_id not in live_document_ids:
-                continue
-            if _entity_record_matches(entity, normalized_query, query_cf):
-                entity_document_ids.add(document_id)
-        for document_id, profile in rows:
-            if profile is None:
-                continue
-            if _profile_mentions_entity(profile, normalized_query, query_cf):
-                entity_document_ids.add(document_id)
-
-    matched: set[UUID] = set()
-    for document_id, profile in rows:
-        if entity_document_ids is not None and document_id not in entity_document_ids:
+    for doc_id, primary_entities, counterparties in candidate_rows:
+        if doc_id in matched:
             continue
-        if _profile_matches_filters(profile, filters):
-            matched.add(document_id)
+        if _buckets_mention_entity(primary_entities, counterparties, normalized_query, query_cf):
+            matched.add(doc_id)
     return matched

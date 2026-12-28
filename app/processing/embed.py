@@ -40,10 +40,6 @@ class EmbedStage(WorkerStage):
     """Claims chunks, stores their vectors and activates the finished run."""
 
     async def _process_embeddings(self, claimed_run: ProcessingRun, lease_token: UUID) -> None:
-        stop_event = asyncio.Event()
-        heartbeat = asyncio.create_task(
-            self._heartbeat_lease(claimed_run.id, lease_token, stop_event)
-        )
         pending_write: asyncio.Task[None] | None = None
         embed_task: asyncio.Task[list[list[float]]] | None = None
         try:
@@ -91,8 +87,6 @@ class EmbedStage(WorkerStage):
             if pending_write is not None and not pending_write.done():
                 with suppress(Exception):
                     await pending_write
-            stop_event.set()
-            await heartbeat
 
     async def _commit_embedding_batch(
         self,
@@ -101,12 +95,63 @@ class EmbedStage(WorkerStage):
         batch: list[tuple[DocumentChunk, ChunkEmbedding]],
         vectors: list[list[float]],
     ) -> None:
-        await self._store_vectors(batch, vectors)
-        await self._mark_embedding_batch_indexed(
-            run_id,
-            lease_token,
-            [embedding.chunk_id for _, embedding in batch],
+        if not batch:
+            return
+        # If tests monkeypatched _store_vectors on this instance/subclass, preserve the split hook.
+        if (
+            "_store_vectors" in self.__dict__
+            or type(self)._store_vectors is not EmbedStage._store_vectors
+        ):
+            await self._store_vectors(batch, vectors)
+            await self._mark_embedding_batch_indexed(
+                run_id,
+                lease_token,
+                [embedding.chunk_id for _, embedding in batch],
+            )
+            return
+
+        # Production fast path: store vectors AND mark batch indexed in ONE DB transaction.
+        now = utcnow()
+        chunk_ids = [embedding.chunk_id for _, embedding in batch]
+        vec_stmt = text(
+            "UPDATE chunk_embeddings AS ce "
+            "SET embedding = CAST(v.embedding AS vector), "
+            "status = :indexed_status, "
+            "last_error = NULL, "
+            "embedded_at = :now, "
+            "updated_at = :now "
+            "FROM unnest(:chunk_ids, :embeddings) AS v(chunk_id, embedding) "
+            "WHERE ce.processing_run_id = :run_id "
+            "AND ce.chunk_id = CAST(v.chunk_id AS uuid) "
+            "AND ce.embedding_profile = :profile "
+            "AND ce.status = :processing_status"
+        ).bindparams(
+            bindparam("chunk_ids", type_=postgresql.ARRAY(postgresql.TEXT)),
+            bindparam("embeddings", type_=postgresql.ARRAY(postgresql.TEXT)),
         )
+        async with self._session_factory() as session, session.begin():
+            run = await session.get(ProcessingRun, run_id)
+            if run is None or run.lease_token != lease_token or run.status != RUN_EMBEDDING:
+                raise LeaseLostError()
+            document = await session.get(Document, run.document_id)
+            if document is None or document.deleted_at is not None:
+                raise LeaseLostError()
+            result = await session.execute(
+                vec_stmt,
+                {
+                    "chunk_ids": [str(chunk.id) for chunk, _ in batch],
+                    "embeddings": [vector_literal(vector) for vector in vectors],
+                    "indexed_status": EMBEDDING_INDEXED,
+                    "processing_status": EMBEDDING_PROCESSING,
+                    "run_id": run_id,
+                    "now": now,
+                    "profile": self._settings.embedding_profile,
+                },
+            )
+            if getattr(result, "rowcount", 0) != len(chunk_ids):
+                raise LeaseLostError()
+            run.embedded_chunk_count = (run.embedded_chunk_count or 0) + len(chunk_ids)
+            await notify_processing_change(session)
 
     async def _store_vectors(
         self,

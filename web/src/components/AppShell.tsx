@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react'
 import {
+  Database,
   FileText,
   FileUp,
   HelpCircle,
@@ -57,6 +58,7 @@ interface AppShellProps {
 const WORKSPACE_SCOPED_NAV: Array<{ view: DashboardView; label: string; icon: typeof LayoutGrid }> = [
   { view: 'overview', label: 'Overview', icon: LayoutGrid },
   { view: 'documents', label: 'Documents', icon: FileText },
+  { view: 'databases', label: 'Databases', icon: Database },
   { view: 'members', label: 'Members', icon: Users },
 ]
 
@@ -69,6 +71,8 @@ function viewLabel(route: AppRoute, activeView: DashboardView): string {
       return 'Overview'
     case 'documents':
       return 'Documents'
+    case 'databases':
+      return 'Databases'
     case 'members':
       return 'Members'
     case 'api-keys':
@@ -131,7 +135,10 @@ export function AppShell({
   const isWorkspaceScopedView =
     route === '/upload-context' ||
     (route === '/dashboard' &&
-      (activeView === 'overview' || activeView === 'documents' || activeView === 'members'))
+      (activeView === 'overview' ||
+        activeView === 'documents' ||
+        activeView === 'databases' ||
+        activeView === 'members'))
   const showSearch =
     route === '/dashboard' &&
     !adminMode &&

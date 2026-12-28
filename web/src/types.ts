@@ -5,6 +5,7 @@ export type DashboardView =
   | 'chat'
   | 'overview'
   | 'documents'
+  | 'databases'
   | 'members'
   | 'admin-overview'
   | 'api-keys'
@@ -668,4 +669,74 @@ export interface DocumentRelationItem {
   confidence: number
   evidence_note: string | null
   created_at: string
+}
+
+export interface DatabaseGlossaryItem {
+  term: string
+  definition: string
+  formula_sql: string
+}
+
+export interface DatabaseVerifiedQuery {
+  question: string
+  sql: string
+  notes: string
+}
+
+export interface WorkspaceDatabaseConnection {
+  id: string
+  workspace_id: string
+  name: string
+  slug: string
+  engine: 'postgresql' | 'sqlite'
+  description: string
+  host_summary: string
+  ssl_mode: string
+  allowed_schemas: string[]
+  allowed_tables: string[]
+  denied_columns: string[]
+  statement_timeout_ms: number
+  max_rows: number
+  default_rules: string
+  business_glossary: DatabaseGlossaryItem[]
+  verified_queries: DatabaseVerifiedQuery[]
+  is_enabled: boolean
+  table_count: number
+  last_tested_at: string | null
+  last_test_ok: boolean | null
+  last_test_error: string | null
+  last_introspected_at: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface DatabaseTableDoc {
+  id: string
+  connection_id: string
+  schema_name: string
+  table_name: string
+  table_type: string
+  row_estimate: number | null
+  is_exposed: boolean
+  business_summary: string
+  grain: string
+  caveats: string
+  columns_meta: Array<Record<string, unknown>>
+  join_hints: Array<Record<string, unknown>>
+  sample_rows: Array<Record<string, unknown>>
+  updated_at: string
+}
+
+export interface DatabaseTestResult {
+  ok: boolean
+  error: string | null
+  elapsed_ms: number
+}
+
+export interface DatabasePreviewResult {
+  columns: string[]
+  rows: Array<Record<string, unknown>>
+  row_count: number
+  truncated: boolean
+  elapsed_ms: number
 }

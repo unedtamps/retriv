@@ -1,0 +1,266 @@
+"""Progressive-disclosure schema doc and query-result formatters for Agent & MCP tools.
+
+Formatting is deliberately layered so an agent pays minimal tokens to orient
+itself (Level 1: database overview + glossary + table directory + verified
+examples) and fetches full column metadata, caveats, join hints, and sample
+rows only for the specific tables relevant to the question (Level 2).
+
+Query output is always wrapped in an ``<untrusted_database_result>`` fence
+with XML escaping so prompt injection payloads embedded inside database rows
+cannot hijack agent instructions.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+from app.databases.executor import DatabaseQueryResult
+from app.db.models import DatabaseTableDoc, WorkspaceDatabaseConnection
+
+
+def _escape_fence(value: str) -> str:
+    return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def format_database_list(
+    items: Sequence[tuple[WorkspaceDatabaseConnection, str, int]],
+) -> str:
+    if not items:
+        return "No external databases are connected in your accessible workspaces."
+    lines = [f"{len(items)} connected database(s):"]
+    for conn, workspace_name, table_count in items:
+        status = "enabled" if conn.is_enabled else "disabled"
+        desc = f" — {conn.description}" if conn.description else ""
+        lines.append(
+            f"- {conn.name} (id={conn.id}, slug={conn.slug}, engine={conn.engine}, "
+            f"workspace={workspace_name}, tables={table_count}, status={status}){desc}"
+        )
+    lines.append(
+        "\nCall describe_database_schema(connection_id=...) to inspect the business "
+        "glossary, global rules, and table directory before writing SQL."
+    )
+    return "\n".join(lines)
+
+
+def format_schema_overview(
+    conn: WorkspaceDatabaseConnection,
+    tables: Sequence[DatabaseTableDoc],
+    *,
+    include_semantic_docs: bool = True,
+    include_verified_queries: bool = True,
+) -> str:
+    lines: list[str] = [
+        f"# Database: {conn.name} ({conn.engine})",
+        f"connection_id={conn.id} | slug={conn.slug} | max_rows={conn.max_rows}",
+    ]
+    if conn.description:
+        lines.append(f"Description: {conn.description}")
+
+    if include_semantic_docs and conn.default_rules:
+        lines.append("\n## Global Query Rules (MUST FOLLOW)")
+        lines.append(conn.default_rules.strip())
+
+    if include_semantic_docs and conn.business_glossary:
+        lines.append("\n## Business Glossary & Metric Formulas")
+        for item in conn.business_glossary:
+            if not isinstance(item, dict):
+                continue
+            term = str(item.get("term") or "").strip()
+            definition = str(item.get("definition") or "").strip()
+            formula = str(item.get("formula_sql") or "").strip()
+            if not term:
+                continue
+            entry = f"- **{term}**: {definition}"
+            if formula:
+                entry += f" | SQL: `{formula}`"
+            lines.append(entry)
+
+    exposed = [t for t in tables if t.is_exposed]
+    lines.append(f"\n## Tables ({len(exposed)} exposed)")
+    if not exposed:
+        lines.append("(No tables introspected yet. Run schema introspection first.)")
+    for tbl in exposed:
+        qual = (
+            f"{tbl.schema_name}.{tbl.table_name}"
+            if tbl.schema_name not in ("", "main", "public")
+            else tbl.table_name
+        )
+        est = f" (~{tbl.row_estimate:,} rows)" if tbl.row_estimate is not None else ""
+        if include_semantic_docs and tbl.business_summary:
+            summary = f" — {tbl.business_summary}"
+            if tbl.grain:
+                summary += f" [grain: {tbl.grain}]"
+        else:
+            col_names = [
+                str(c.get("name"))
+                for c in (tbl.columns_meta or [])
+                if isinstance(c, dict) and c.get("name")
+            ]
+            summary = f" — cols: {', '.join(col_names[:10])}" + (
+                "..." if len(col_names) > 10 else ""
+            )
+        lines.append(f"- `{qual}` ({tbl.table_type}){est}{summary}")
+
+    if include_verified_queries and conn.verified_queries:
+        lines.append("\n## Verified Example Queries")
+        for ex in conn.verified_queries[:8]:
+            if not isinstance(ex, dict):
+                continue
+            q = str(ex.get("question") or "").strip()
+            sql = str(ex.get("sql") or "").strip()
+            notes = str(ex.get("notes") or "").strip()
+            if not q or not sql:
+                continue
+            lines.append(f"- Q: {q}")
+            lines.append(f"  SQL: `{sql}`")
+            if notes:
+                lines.append(f"  Note: {notes}")
+
+    lines.append(
+        "\nCall describe_database_schema(connection_id=..., tables=[...]) with the specific "
+        "table names you plan to query to see exact columns, units, enum mappings, caveats, "
+        "join hints, and sample rows."
+    )
+    return "\n".join(lines)
+
+
+def format_table_details(
+    conn: WorkspaceDatabaseConnection,
+    tables: Sequence[DatabaseTableDoc],
+    *,
+    include_semantic_docs: bool = True,
+    include_samples: bool = True,
+) -> str:
+    if not tables:
+        return (
+            "None of the requested tables exist or are exposed on this connection. "
+            "Call describe_database_schema(connection_id=...) without tables to list all tables."
+        )
+    lines: list[str] = [f"# Detailed Schema — {conn.name} ({conn.engine})"]
+    if include_semantic_docs and conn.default_rules:
+        lines.append(f"Global rules: {conn.default_rules.strip()}")
+
+    for tbl in tables:
+        qual = (
+            f"{tbl.schema_name}.{tbl.table_name}"
+            if tbl.schema_name not in ("", "main", "public")
+            else tbl.table_name
+        )
+        est = f" (~{tbl.row_estimate:,} rows)" if tbl.row_estimate is not None else ""
+        lines.append(f"\n## Table `{qual}` ({tbl.table_type}){est}")
+        if include_semantic_docs:
+            if tbl.business_summary:
+                lines.append(f"Summary: {tbl.business_summary}")
+            if tbl.grain:
+                lines.append(f"Grain: {tbl.grain}")
+            if tbl.caveats:
+                lines.append(f"IMPORTANT CAVEATS: {tbl.caveats}")
+
+        lines.append("Columns:")
+        for col in tbl.columns_meta or []:
+            if not isinstance(col, dict):
+                continue
+            name = str(col.get("name") or "")
+            ctype = str(col.get("type") or "")
+            flags: list[str] = []
+            if col.get("is_pk"):
+                flags.append("PK")
+            if col.get("fk_target"):
+                flags.append(f"FK->{col['fk_target']}")
+            if col.get("nullable") is False:
+                flags.append("NOT NULL")
+            flag_str = f" [{', '.join(flags)}]" if flags else ""
+            extras: list[str] = []
+            if include_semantic_docs:
+                desc = str(col.get("description") or "").strip()
+                unit = str(col.get("unit") or "").strip()
+                enums = col.get("enum_values") or {}
+                if desc:
+                    extras.append(desc)
+                if unit:
+                    extras.append(f"unit={unit}")
+                if isinstance(enums, dict) and enums:
+                    enum_str = ", ".join(f"{k}={v}" for k, v in enums.items())
+                    extras.append(f"values: {{{enum_str}}}")
+            if include_samples:
+                samples = col.get("sample_values") or []
+                if samples and not col.get("is_pii"):
+                    extras.append(f"samples={samples[:5]}")
+            extra_str = f" — {'; '.join(extras)}" if extras else ""
+            lines.append(f"  - `{name}` ({ctype}){flag_str}{extra_str}")
+
+        if include_semantic_docs and tbl.join_hints:
+            lines.append("Join hints:")
+            for hint in tbl.join_hints:
+                if not isinstance(hint, dict):
+                    continue
+                target = str(hint.get("target_table") or "").strip()
+                jsql = str(hint.get("join_sql") or "").strip()
+                card = str(hint.get("cardinality") or "").strip()
+                notes = str(hint.get("notes") or "").strip()
+                card_str = f" ({card})" if card else ""
+                note_str = f" — {notes}" if notes else ""
+                lines.append(f"  - -> `{target}`{card_str}: `{jsql}`{note_str}")
+
+        if include_samples and tbl.sample_rows:
+            lines.append("Sample rows (fenced untrusted data):")
+            lines.append("<untrusted_database_sample>")
+            for row in tbl.sample_rows[:3]:
+                if isinstance(row, dict):
+                    pairs = ", ".join(
+                        f"{_escape_fence(str(k))}={_escape_fence(str(v))}" for k, v in row.items()
+                    )
+                    lines.append(f"  {{{pairs}}}")
+            lines.append("</untrusted_database_sample>")
+
+    return "\n".join(lines)
+
+
+def format_query_result(
+    conn: WorkspaceDatabaseConnection,
+    sql: str,
+    result: DatabaseQueryResult,
+) -> str:
+    header_meta = (
+        f"connection={conn.name} ({conn.engine}) | rows={result.row_count}"
+        f"{' (truncated at cap)' if result.truncated else ''} | elapsed={result.elapsed_ms:.1f}ms"
+    )
+    if not result.rows:
+        return (
+            f"{header_meta}\n"
+            f"SQL: {sql}\n"
+            "<untrusted_database_result>\n"
+            "(0 rows returned)\n"
+            "</untrusted_database_result>"
+        )
+
+    cols = result.columns
+    table_lines = [
+        "| " + " | ".join(_escape_fence(c) for c in cols) + " |",
+        "| " + " | ".join("---" for _ in cols) + " |",
+    ]
+    for row in result.rows:
+        cells: list[str] = []
+        for c in cols:
+            val = row.get(c)
+            rendered = (
+                "NULL"
+                if val is None
+                else _escape_fence(str(val)).replace("|", "\\|").replace("\n", " ")
+            )
+            cells.append(rendered)
+        table_lines.append("| " + " | ".join(cells) + " |")
+
+    note = ""
+    if result.truncated:
+        note = (
+            f"\nNote: Result was truncated at {result.row_count} rows. "
+            "Aggregate with GROUP BY or tighten your WHERE / ORDER BY / LIMIT clause."
+        )
+    return (
+        f"{header_meta}\n"
+        "<untrusted_database_result>\n"
+        + "\n".join(table_lines)
+        + "\n</untrusted_database_result>"
+        + note
+    )

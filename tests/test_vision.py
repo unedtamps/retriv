@@ -463,3 +463,61 @@ async def test_no_session_header_is_sent_when_not_configured() -> None:
 
     assert "x-opencode-session" not in seen[0]
     assert seen[0].get("authorization") == "Bearer test-key"
+
+
+async def test_worker_prefers_admin_agent_model_for_image_description(
+    db_session_factory: Any,
+    settings: Any,
+) -> None:
+    from app.agents.model_settings import invalidate_agent_model_config_cache
+    from app.db.models import AgentModelSetting
+    from app.processing.worker import ProcessingWorker
+
+    fallback = OpenAICompatibleVisionProvider(
+        base_url="https://old-vlm.test/v1/chat/completions",
+        api_key="old-key",
+        model="old-vlm-model",
+        timeout_seconds=10.0,
+    )
+    worker = ProcessingWorker(
+        session_factory=db_session_factory,
+        storage=None,  # type: ignore[arg-type]
+        extractor=None,  # type: ignore[arg-type]
+        settings=settings,
+        embedding_provider=None,  # type: ignore[arg-type]
+        vision_provider=fallback,
+    )
+
+    try:
+        invalidate_agent_model_config_cache()
+        # No admin model configured yet -> falls back to static VLM provider.
+        provider, model_name, owned = await worker._resolve_vision_provider()
+        assert provider is fallback
+        assert model_name == settings.vlm_model
+        assert owned is False
+
+        # Admin configures an agent model -> worker uses it for image description.
+        async with db_session_factory() as session:
+            session.add(
+                AgentModelSetting(
+                    id=1,
+                    provider="custom",
+                    base_url="https://admin-gateway.test/v1",
+                    api_key="admin-live-key",
+                    model="admin-vision-model",
+                )
+            )
+            await session.commit()
+        invalidate_agent_model_config_cache()
+
+        provider2, model_name2, owned2 = await worker._resolve_vision_provider()
+        assert isinstance(provider2, OpenAICompatibleVisionProvider)
+        assert provider2 is not fallback
+        assert model_name2 == "admin-vision-model"
+        assert provider2._url == "https://admin-gateway.test/v1/chat/completions"
+        assert provider2._client.headers.get("authorization") == "Bearer admin-live-key"
+        assert owned2 is True
+        await provider2.aclose()
+    finally:
+        await fallback.aclose()
+        invalidate_agent_model_config_cache()

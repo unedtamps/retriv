@@ -65,7 +65,11 @@ def instructions(*, row_queries: bool) -> str:
         "verified 0-path result. "
         "create_visual renders a bar, horizontal_bar, stacked_bar, line, area, "
         "pie, donut, scatter chart, KPI card grid, or formatted table as a "
-        "high-DPI PNG image from numbers retrieved from the workspace documents."
+        "high-DPI PNG image from numbers retrieved from the workspace documents. "
+        "For live external SQL databases connected to a workspace, call "
+        "list_databases, then describe_database_schema (overview first, then "
+        "specific tables for column units, enum mappings, caveats, join hints, "
+        "and samples), then query_database with a single read-only SELECT."
     )
     tail = (
         "\n\nWhen you need a document's original file rather than a passage "

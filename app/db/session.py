@@ -20,7 +20,16 @@ class Base(AsyncAttrs, DeclarativeBase):
 
 
 settings = get_settings()
-engine = create_async_engine(settings.database_url, pool_pre_ping=True)
+_engine_kwargs: dict[str, object] = {"pool_pre_ping": True}
+if not settings.database_url.startswith("sqlite"):
+    _engine_kwargs.update(
+        {
+            "pool_size": 20,
+            "max_overflow": 30,
+            "pool_recycle": 1800,
+        }
+    )
+engine = create_async_engine(settings.database_url, **_engine_kwargs)
 session_factory = async_sessionmaker(engine, expire_on_commit=False)
 
 

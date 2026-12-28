@@ -19,6 +19,7 @@ from app.retrieval.navigation import DocumentNavigator
 from app.retrieval.sql import CatalogueReader, RowQuery
 
 if TYPE_CHECKING:
+    from app.databases.service import WorkspaceDatabaseService
     from app.infrastructure.storage import ArtifactStorage, ObjectStorage
 
 
@@ -36,6 +37,7 @@ class McpRuntime:
     catalogue_reader: CatalogueReader
     storage: "ObjectStorage"
     artifact_storage: "ArtifactStorage"
+    database_service: "WorkspaceDatabaseService | None" = None
 
 
 class McpRuntimeBox:

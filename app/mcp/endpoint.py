@@ -12,14 +12,21 @@ call and not when the session ends.
 """
 
 import json
+import secrets
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.core.errors import AppError
-from app.mcp.auth import user_from_authorization
+from app.mcp.auth import (
+    INTERNAL_PRINCIPAL_TOKEN_HEADER,
+    discard_request_principal,
+    principal_from_authorization,
+    stash_request_principal,
+)
 from app.mcp.runtime import McpNotReadyError, McpRuntimeBox
 
 _PROBLEM_MEDIA_TYPE = "application/problem+json"
+_INTERNAL_HEADER_BYTES = INTERNAL_PRINCIPAL_TOKEN_HEADER.encode("latin-1")
 
 
 class McpEndpointMiddleware:
@@ -61,14 +68,30 @@ class McpEndpointMiddleware:
 
         try:
             async with session_factory() as session:
-                await user_from_authorization(_authorization(scope), session)
+                resolved = await principal_from_authorization(_authorization(scope), session)
         except AppError as exc:
             await _send_problem(scope, receive, send, exc)
             return
 
+        # Strip any spoofed internal nonce header, then pass the freshly minted
+        # one-shot nonce so the tool handler reuses this request's verified
+        # principal without a second DB roundtrip.
+        nonce = secrets.token_urlsafe(24)
+        stash_request_principal(nonce, resolved)
+        raw_headers = [
+            (name, value)
+            for name, value in scope.get("headers", ())
+            if name.lower() != _INTERNAL_HEADER_BYTES
+        ]
+        raw_headers.append((_INTERNAL_HEADER_BYTES, nonce.encode("ascii")))
+        scope["headers"] = raw_headers
+
         if path != self._path:
             scope["path"] = self._path
-        await self.mcp_app(scope, receive, send)
+        try:
+            await self.mcp_app(scope, receive, send)
+        finally:
+            discard_request_principal(nonce)
 
 
 def _authorization(scope: Scope) -> str | None:

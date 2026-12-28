@@ -18,14 +18,17 @@ from app.core.config import Settings
 from app.documents.intelligence import DOC_CATEGORIES
 from app.mcp.runtime import McpRuntimeBox
 from app.mcp.schemas import (
+    DescribeDatabaseSchemaOutput,
     DescribeDocumentOutput,
     DocumentLinkOutput,
     DocumentOutlineOutput,
     FindDocumentsOutput,
     FindRelatedDocumentsOutput,
+    ListDatabasesOutput,
     ListImagesOutput,
     ListQueryableFilesOutput,
     ListWorkspacesOutput,
+    QueryDatabaseOutput,
     QueryRowsOutput,
     ReadDocumentOutput,
     SearchChunksOutput,
@@ -69,6 +72,9 @@ def _register_workspace_tools(mcp: MCPServer, *, settings: Settings, box: McpRun
 def _register_data_tools(mcp: MCPServer, *, settings: Settings, box: McpRuntimeBox) -> None:
     if settings.sql_database_url:
         _register_query_rows(mcp, settings=settings, box=box)
+    _register_list_databases(mcp, settings=settings, box=box)
+    _register_describe_database_schema(mcp, settings=settings, box=box)
+    _register_query_database(mcp, settings=settings, box=box)
 
 
 def _register_media_tools(mcp: MCPServer, *, settings: Settings, box: McpRuntimeBox) -> None:
@@ -666,6 +672,103 @@ def _register_get_image(mcp: MCPServer, *, settings: Settings, box: McpRuntimeBo
             ),
             TextContent(type="text", text=payload.text),
         ]
+
+
+def _register_list_databases(
+    mcp: MCPServer, *, settings: Settings, box: McpRuntimeBox
+) -> None:
+    del settings
+
+    @mcp.tool(structured_output=True)
+    @guarded
+    async def list_databases(
+        ctx: Context,
+        workspace_id: UUID | None = None,
+    ) -> Annotated[CallToolResult, ListDatabasesOutput]:
+        """List external SQL databases connected to your accessible workspaces.
+
+        Returns each database's connection_id, slug, engine, description, and
+        exposed table count. Call this first to find which database holds live
+        structured data, then call describe_database_schema before querying.
+        """
+        result = await (await kit(box.runtime, ctx.headers)).list_databases_structured(
+            workspace_id=workspace_id
+        )
+        return structured_result(result.text, result.structured)
+
+
+def _register_describe_database_schema(
+    mcp: MCPServer, *, settings: Settings, box: McpRuntimeBox
+) -> None:
+    del settings
+
+    @mcp.tool(structured_output=True)
+    @guarded
+    async def describe_database_schema(
+        ctx: Context,
+        connection_id: Annotated[
+            str,
+            Field(
+                min_length=1,
+                max_length=120,
+                description="Database connection UUID or slug from list_databases.",
+            ),
+        ],
+        tables: list[str] | None = None,
+        workspace_id: UUID | None = None,
+    ) -> Annotated[CallToolResult, DescribeDatabaseSchemaOutput]:
+        """Inspect curated schema docs, business glossary, caveats, and sample rows.
+
+        Omit ``tables`` for a compact Level-1 overview (global query rules,
+        business glossary, table directory with summaries and grain, and
+        verified example queries). Pass ``tables=[...]`` for Level-2 detailed
+        documentation of specific tables (columns, units, enum code mappings,
+        caveats, join hints, and fenced sample rows).
+        """
+        result = await (await kit(box.runtime, ctx.headers)).describe_database_schema_structured(
+            connection_id=connection_id,
+            tables=tables,
+            workspace_id=workspace_id,
+        )
+        return structured_result(result.text, result.structured)
+
+
+def _register_query_database(
+    mcp: MCPServer, *, settings: Settings, box: McpRuntimeBox
+) -> None:
+    del settings
+
+    @mcp.tool(structured_output=True)
+    @guarded
+    async def query_database(
+        ctx: Context,
+        connection_id: Annotated[
+            str,
+            Field(
+                min_length=1,
+                max_length=120,
+                description="Database connection UUID or slug from list_databases.",
+            ),
+        ],
+        sql: Annotated[str, Field(min_length=1, max_length=16_000)],
+        limit: Annotated[int | None, Field(ge=1, le=2_000)] = None,
+        workspace_id: UUID | None = None,
+    ) -> Annotated[CallToolResult, QueryDatabaseOutput]:
+        """Run one read-only SQL SELECT query against a connected workspace database.
+
+        Always call describe_database_schema first and obey all global rules,
+        table caveats (soft deletes, currency units, fiscal calendar, fan-out
+        joins), and enum code mappings. Only single SELECT / WITH queries on
+        exposed tables and non-restricted columns are permitted.
+        """
+        return outcome_result(
+            await (await kit(box.runtime, ctx.headers)).query_database(
+                connection_id=connection_id,
+                sql=sql,
+                limit=limit,
+                workspace_id=workspace_id,
+            )
+        )
 
 
 def _register_create_visual(mcp: MCPServer, *, settings: Settings, box: McpRuntimeBox) -> None:

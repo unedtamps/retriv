@@ -19,14 +19,17 @@ from pydantic import BaseModel
 
 from app.documents.versions import link_document_versions
 from app.mcp.schemas import (
+    DescribeDatabaseSchemaOutput,
     DescribeDocumentOutput,
     DocumentLinkOutput,
     DocumentOutlineOutput,
     FindDocumentsOutput,
     FindRelatedDocumentsOutput,
+    ListDatabasesOutput,
     ListImagesOutput,
     ListQueryableFilesOutput,
     ListWorkspacesOutput,
+    QueryDatabaseOutput,
     QueryRowsOutput,
     ReadDocumentOutput,
     SearchChunksOutput,
@@ -60,6 +63,9 @@ TEXT_TOOLS: dict[str, type[BaseModel]] = {
     "search_context": SearchChunksOutput,
     "search_text": SearchChunksOutput,
     "query_rows": QueryRowsOutput,
+    "list_databases": ListDatabasesOutput,
+    "describe_database_schema": DescribeDatabaseSchemaOutput,
+    "query_database": QueryDatabaseOutput,
 }
 
 BINARY_TOOLS = ("get_image", "create_visual")

@@ -26,6 +26,13 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+asyncpg://retriv:retriv@localhost:7432/retriv"
 
     jwt_secret: SecretStr = Field(default_factory=lambda: SecretStr(token_urlsafe(48)))
+    credentials_encryption_key: SecretStr | None = None
+    workspace_db_allow_private_networks: bool = False
+    workspace_db_allow_sqlite: bool = False
+    workspace_db_statement_timeout_ms: int = Field(default=10_000, ge=500, le=60_000)
+    workspace_db_max_result_rows: int = Field(default=200, ge=1, le=2_000)
+    workspace_db_max_cell_chars: int = Field(default=2_000, ge=64, le=16_384)
+    workspace_db_max_payload_bytes: int = Field(default=128_000, ge=4_096, le=2_000_000)
     jwt_algorithm: Literal["HS256", "HS384", "HS512"] = "HS256"
     jwt_issuer: str = "retriv"
     jwt_audience: str = "retriv"

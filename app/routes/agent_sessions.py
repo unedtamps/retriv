@@ -260,8 +260,11 @@ async def stream_run_events(
             title="Run not found",
             detail="The requested agent run does not exist.",
         )
+    # Release the pooled DB connection before entering the long-lived SSE stream.
+    user_id = current_user.id
+    await session.close()
     return StreamingResponse(
-        manager.stream_events(run_id=run_id, user_id=current_user.id, after_seq=after_seq),
+        manager.stream_events(run_id=run_id, user_id=user_id, after_seq=after_seq),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

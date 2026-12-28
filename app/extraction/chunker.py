@@ -104,7 +104,7 @@ class MarkdownChunker:
         self._encoding = tiktoken.get_encoding(tokenizer_name)
 
     def count_tokens(self, text: str) -> int:
-        return len(self._encoding.encode(text))
+        return len(self._encoding.encode_ordinary(text))
 
     def chunk(self, blocks: list[DocumentBlock]) -> list[ExtractedChunk]:
         chunks: list[ExtractedChunk] = []
@@ -159,9 +159,16 @@ class MarkdownChunker:
                 line.token_count if line.token_count is not None else self.count_tokens(line.text)
             )
             if lines and current_tokens + line_tokens + 2 > self._max_tokens:
-                exact_tokens = self._content_tokens(lines, section_path)
+                content_text = self._content_text(lines, section_path)
+                exact_tokens = self.count_tokens(content_text)
                 if exact_tokens + line_tokens > self._max_tokens:
-                    self._flush(chunks, lines, section_path)
+                    self._flush(
+                        chunks,
+                        lines,
+                        section_path,
+                        prebuilt_text=content_text,
+                        prebuilt_tokens=exact_tokens,
+                    )
                     current_tokens = prefix_tokens
                 else:
                     current_tokens = exact_tokens
@@ -211,7 +218,7 @@ class MarkdownChunker:
         page_no: int,
         regions: tuple[SourceRegion, ...],
     ) -> list[_Line]:
-        tokens = self._encoding.encode(line)
+        tokens = self._encoding.encode_ordinary(line)
         result: list[_Line] = []
         for start in range(0, len(tokens), self._max_tokens):
             piece = tokens[start : start + self._max_tokens]
@@ -285,16 +292,24 @@ class MarkdownChunker:
         chunks: list[ExtractedChunk],
         lines: list[_Line],
         section_path: list[str],
+        *,
+        prebuilt_text: str | None = None,
+        prebuilt_tokens: int | None = None,
     ) -> None:
         if not lines:
             return
-        text = self._content_text(lines, section_path)
+        text = (
+            prebuilt_text
+            if prebuilt_text is not None
+            else self._content_text(lines, section_path)
+        )
+        token_count = prebuilt_tokens if prebuilt_tokens is not None else self.count_tokens(text)
         pages = sorted({line.page_no for line in lines if line.page_no > 0})
         regions, source_refs = _line_regions(lines)
         chunks.append(
             ExtractedChunk(
                 text=text,
-                token_count=self.count_tokens(text),
+                token_count=token_count,
                 section_path=section_path,
                 section_key=encode_section_key(section_path),
                 is_heading_only=False,

@@ -84,6 +84,8 @@ async def agent_chat(
     )
     history = [{"role": message.role, "content": message.content} for message in payload.history]
     session_id = payload.session_id or fresh_session_id()
+    # Release the pooled DB connection before entering the long-lived SSE stream.
+    await session.close()
 
     async def events() -> AsyncIterator[bytes]:
         provider = None

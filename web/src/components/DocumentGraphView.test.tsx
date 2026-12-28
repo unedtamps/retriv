@@ -30,7 +30,7 @@ const workspace: Workspace = {
   can_delete: true,
 }
 
-function makeUpload(id: string, filename: string): DocumentUpload {
+function makeUpload(id: string, filename: string, patch: Partial<DocumentUpload> = {}): DocumentUpload {
   return {
     id,
     workspace_id: workspace.id,
@@ -46,6 +46,7 @@ function makeUpload(id: string, filename: string): DocumentUpload {
     profile: null,
     version: null,
     pending_version_suggestions: 0,
+    ...patch,
   }
 }
 
@@ -167,32 +168,44 @@ function makeResource(items: DocumentUpload[]): ApiResource<WorkspaceDocumentsDa
   }
 }
 
-function pageElement(target: Workspace = workspace) {
+interface PageOptions {
+  uploads?: DocumentUpload[]
+  canView?: boolean
+  canReindex?: boolean
+  focusDocumentId?: string | null
+  onReindex?: (document: DocumentUpload) => void
+  onDeleteDocument?: (document: DocumentUpload) => void
+}
+
+function pageElement(target: Workspace = workspace, options: PageOptions = {}) {
+  const items = options.uploads ?? uploads
   return (
     <WorkspaceDocumentsPage
       workspace={target}
-      documents={makeResource(uploads)}
-      canView
+      documents={makeResource(items)}
+      focusDocumentId={options.focusDocumentId ?? null}
+      canView={options.canView ?? true}
       onView={vi.fn()}
       onUpload={vi.fn()}
-      onDeleteDocument={vi.fn()}
-      canReindex
-      onReindex={vi.fn()}
+      onDeleteDocument={options.onDeleteDocument ?? vi.fn()}
+      canReindex={options.canReindex ?? true}
+      onReindex={options.onReindex ?? vi.fn()}
       onNotice={vi.fn()}
     />
   )
 }
 
-function renderPage(target: Workspace = workspace) {
-  return render(pageElement(target))
+function renderPage(target: Workspace = workspace, options: PageOptions = {}) {
+  return render(pageElement(target, options))
 }
 
-async function openCanvasTab(user: ReturnType<typeof userEvent.setup>) {
-  await user.click(screen.getByRole('tab', { name: 'Canvas' }))
-  await screen.findByRole('region', { name: 'Document canvas' })
+async function findCanvasAndWaitForGraph() {
+  const canvas = await screen.findByRole('region', { name: 'Document canvas' })
+  await screen.findByText(/3 docs . 3 arrows/)
+  return canvas
 }
 
-describe('document arrow canvas view', () => {
+describe('document graph canvas view', () => {
   beforeEach(() => {
     vi.restoreAllMocks()
     window.localStorage.clear()
@@ -200,18 +213,18 @@ describe('document arrow canvas view', () => {
     vi.spyOn(api, 'getDocumentGraph').mockResolvedValue(graph)
   })
 
-  it('lazy-loads the canvas tab with on-canvas arrow options and returns cleanly to the list', async () => {
-    const user = userEvent.setup()
+  it('renders the interactive document canvas immediately without list or canvas tabs', async () => {
     const getGraph = vi.mocked(api.getDocumentGraph)
     renderPage()
 
-    expect(screen.getByRole('table')).toBeInTheDocument()
-    expect(screen.queryByRole('region', { name: 'Document canvas' })).not.toBeInTheDocument()
-
-    await user.click(screen.getByRole('tab', { name: 'Canvas' }))
-
-    expect(await screen.findByRole('region', { name: 'Document canvas' })).toBeInTheDocument()
-    expect(getGraph).toHaveBeenCalledWith('ws-1', expect.anything())
+    const canvas = await screen.findByRole('region', { name: 'Document canvas' })
+    await waitFor(() =>
+      expect(getGraph).toHaveBeenCalledWith('ws-1', expect.anything()),
+    )
+    expect(screen.queryByRole('tab', { name: 'List' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('tab', { name: 'Canvas' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('tablist', { name: 'Documents view' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('table')).not.toBeInTheDocument()
 
     // Excalidraw-style on-canvas toolbar shows Select, Arrow, and all 6 connection options directly.
     const toolbar = screen.getByRole('toolbar', { name: 'Canvas arrow tools' })
@@ -225,24 +238,23 @@ describe('document arrow canvas view', () => {
     expect(within(toolbar).getByRole('radio', { name: 'Renews' })).toBeInTheDocument()
 
     expect(screen.getByRole('button', { name: 'Zoom in' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Zoom out' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Fit view' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Tidy layout' })).toBeInTheDocument()
     expect(await screen.findByText(/3 docs . 3 arrows/)).toBeInTheDocument()
 
-    await user.click(screen.getByRole('tab', { name: 'List' }))
-
-    expect(screen.queryByRole('region', { name: 'Document canvas' })).not.toBeInTheDocument()
-    expect(screen.getByRole('table')).toBeInTheDocument()
-    expect(screen.getByText('Merger_Agreement_2026.pdf')).toBeInTheDocument()
+    // Cards are GPU-composited with translate3d transforms instead of left/top offsets.
+    const cards = canvas.querySelectorAll('[data-node-id]')
+    expect(cards).toHaveLength(3)
+    for (const card of Array.from(cards)) {
+      expect((card as HTMLElement).style.transform).toMatch(/^translate3d\(/)
+    }
   })
 
-  it('keeps the Canvas tab selected when the workspace changes', async () => {
-    const user = userEvent.setup()
+  it('keeps the canvas rendered when the workspace changes', async () => {
     const getGraph = vi.mocked(api.getDocumentGraph)
     const view = renderPage()
-    await openCanvasTab(user)
-
-    expect(screen.getByRole('tab', { name: 'Canvas' })).toHaveAttribute('aria-selected', 'true')
+    await findCanvasAndWaitForGraph()
 
     getGraph.mockClear()
     const secondWorkspace: Workspace = {
@@ -255,16 +267,124 @@ describe('document arrow canvas view', () => {
     view.rerender(pageElement(secondWorkspace))
 
     await waitFor(() => expect(getGraph).toHaveBeenCalledWith('ws-2', expect.anything()))
-    expect(screen.getByRole('tab', { name: 'Canvas' })).toHaveAttribute('aria-selected', 'true')
-    expect(screen.getByRole('tab', { name: 'List' })).toHaveAttribute('aria-selected', 'false')
+    expect(screen.queryByRole('tab', { name: 'List' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('tab', { name: 'Canvas' })).not.toBeInTheDocument()
     expect(screen.queryByRole('table')).not.toBeInTheDocument()
     expect(await screen.findByRole('region', { name: 'Document canvas' })).toBeInTheDocument()
+  })
+
+  it('transforms the canvas by document type and restores all cards and arrows with All', async () => {
+    const user = userEvent.setup()
+    renderPage()
+    const canvas = await findCanvasAndWaitForGraph()
+
+    const typeGroup = screen.getByRole('group', { name: 'Filter by document type' })
+    expect(within(typeGroup).getByRole('button', { name: /^All\d*$/i })).toBeInTheDocument()
+    const contractChip = within(typeGroup).getByRole('button', { name: /^contract\d*$/i })
+    expect(contractChip).toBeInTheDocument()
+    expect(
+      within(typeGroup).getByRole('button', { name: /^board resolution\d*$/i }),
+    ).toBeInTheDocument()
+
+    await user.click(contractChip)
+
+    // Only the matching contract cards remain in the canvas DOM (not merely dimmed).
+    await waitFor(() => {
+      expect(canvas.querySelector('[data-node-id="doc-c"]')).toBeNull()
+    })
+    expect(canvas.querySelectorAll('[data-node-id]')).toHaveLength(2)
+    expect(canvas.querySelector('[data-node-id="doc-a"]')).not.toBeNull()
+    expect(canvas.querySelector('[data-node-id="doc-b"]')).not.toBeNull()
+    expect(within(canvas).getByText('Merger_Agreement_2024.pdf')).toBeInTheDocument()
+    expect(within(canvas).getByText('Merger_Agreement_2026.pdf')).toBeInTheDocument()
+    expect(within(canvas).queryByText('Board_Resolution.pdf')).not.toBeInTheDocument()
+
+    // Cross-type arrows disappear; the internal Supersedes arrow between contracts remains.
+    expect(
+      within(canvas).getByRole('button', {
+        name: 'Supersedes: Merger_Agreement_2026.pdf to Merger_Agreement_2024.pdf',
+      }),
+    ).toBeInTheDocument()
+    expect(
+      within(canvas).queryByRole('button', {
+        name: 'Amends: Merger_Agreement_2024.pdf to Board_Resolution.pdf',
+      }),
+    ).not.toBeInTheDocument()
+    expect(
+      within(canvas).queryByRole('button', {
+        name: /Suggested supersedes.*Merger_Agreement_2026\.pdf to Board_Resolution\.pdf/,
+      }),
+    ).not.toBeInTheDocument()
+    expect(
+      within(canvas).getByText(/contract · 2 docs · 1 arrow/i),
+    ).toBeInTheDocument()
+
+    await user.click(
+      within(screen.getByRole('group', { name: 'Filter by document type' })).getByRole('button', {
+        name: /^All\d*$/i,
+      }),
+    )
+
+    await waitFor(() => {
+      expect(canvas.querySelector('[data-node-id="doc-c"]')).not.toBeNull()
+    })
+    expect(canvas.querySelectorAll('[data-node-id]')).toHaveLength(3)
+    expect(within(canvas).getByText('Board_Resolution.pdf')).toBeInTheDocument()
+    expect(
+      within(canvas).getByRole('button', {
+        name: 'Supersedes: Merger_Agreement_2026.pdf to Merger_Agreement_2024.pdf',
+      }),
+    ).toBeInTheDocument()
+    expect(
+      within(canvas).getByRole('button', {
+        name: 'Amends: Merger_Agreement_2024.pdf to Board_Resolution.pdf',
+      }),
+    ).toBeInTheDocument()
+    expect(
+      within(canvas).getByRole('button', {
+        name: /Suggested supersedes.*Merger_Agreement_2026\.pdf to Board_Resolution\.pdf/,
+      }),
+    ).toBeInTheDocument()
+    expect(await screen.findByText(/3 docs . 3 arrows/)).toBeInTheDocument()
+  })
+
+  it('shows the empty-filter state with Clear filters for a combination with zero matches', async () => {
+    const user = userEvent.setup()
+    renderPage()
+    const canvas = await findCanvasAndWaitForGraph()
+
+    await user.click(
+      within(screen.getByRole('group', { name: 'Filter by document type' })).getByRole('button', {
+        name: /^board resolution\d*$/i,
+      }),
+    )
+    await waitFor(() => {
+      expect(canvas.querySelectorAll('[data-node-id]')).toHaveLength(1)
+    })
+
+    await user.type(
+      screen.getByLabelText('Filter documents by name, entity, type, or period'),
+      'Merger',
+    )
+
+    expect(
+      await within(canvas).findByText(/No .*documents match the current filter\./),
+    ).toBeInTheDocument()
+    expect(canvas.querySelectorAll('[data-node-id]')).toHaveLength(0)
+
+    await user.click(within(canvas).getByRole('button', { name: 'Clear filters' }))
+
+    await waitFor(() => {
+      expect(canvas.querySelectorAll('[data-node-id]')).toHaveLength(3)
+    })
+    expect(within(canvas).getByText('Board_Resolution.pdf')).toBeInTheDocument()
+    expect(await screen.findByText(/3 docs . 3 arrows/)).toBeInTheDocument()
   })
 
   it('finds a document from the in-canvas search box and focuses it', async () => {
     const user = userEvent.setup()
     renderPage()
-    await openCanvasTab(user)
+    await findCanvasAndWaitForGraph()
 
     const input = screen.getByLabelText('Search graph documents')
     await user.type(input, 'board')
@@ -283,13 +403,20 @@ describe('document arrow canvas view', () => {
     expect(input).toHaveValue('')
   })
 
+  it('auto-selects and focuses focusDocumentId on the canvas', async () => {
+    renderPage(workspace, { focusDocumentId: 'doc-c' })
+
+    const details = await screen.findByLabelText('Document details')
+    expect(within(details).getByText('Board_Resolution.pdf')).toBeInTheDocument()
+  })
+
   it('connects two cards via the inline on-canvas bar without opening any modal dialog', async () => {
     const user = userEvent.setup()
     const linkSpy = vi
       .spyOn(api, 'linkDocumentVersion')
       .mockResolvedValue({} as DocumentVersionsDetail)
     renderPage()
-    await openCanvasTab(user)
+    await findCanvasAndWaitForGraph()
 
     await user.click(screen.getByRole('button', { name: /^Select Merger_Agreement_2024\.pdf/ }))
     const details = screen.getByLabelText('Document details')
@@ -312,7 +439,9 @@ describe('document arrow canvas view', () => {
         }),
       ),
     )
-    await waitFor(() => expect(screen.queryByLabelText('Connect documents')).not.toBeInTheDocument())
+    await waitFor(() =>
+      expect(screen.queryByLabelText('Connect documents')).not.toBeInTheDocument(),
+    )
   })
 
   it('creates a typed AMENDS arrow directly from the inline on-canvas bar', async () => {
@@ -328,7 +457,7 @@ describe('document arrow canvas view', () => {
       created_at: '2026-12-26T00:00:00Z',
     })
     renderPage()
-    await openCanvasTab(user)
+    await findCanvasAndWaitForGraph()
 
     // Pre-selecting Amends on the canvas toolbar sets the active arrow type.
     const toolbar = screen.getByRole('toolbar', { name: 'Canvas arrow tools' })
@@ -367,16 +496,14 @@ describe('document arrow canvas view', () => {
 
   it('switches a version arrow between Supersedes and Periodic series directly on the canvas', async () => {
     const user = userEvent.setup()
-    const updateSpy = vi
-      .spyOn(api, 'updateVersionGroup')
-      .mockResolvedValue({
-        group_id: 'grp-1',
-        name: 'Merger agreement',
-        relation_kind: 'periodic_series',
-        members: [],
-      } as DocumentVersionGroup)
+    const updateSpy = vi.spyOn(api, 'updateVersionGroup').mockResolvedValue({
+      group_id: 'grp-1',
+      name: 'Merger agreement',
+      relation_kind: 'periodic_series',
+      members: [],
+    } as DocumentVersionGroup)
     renderPage()
-    await openCanvasTab(user)
+    await findCanvasAndWaitForGraph()
 
     await user.click(
       screen.getByRole('button', {
@@ -398,7 +525,7 @@ describe('document arrow canvas view', () => {
     const user = userEvent.setup()
     const deleteSpy = vi.spyOn(api, 'deleteDocumentRelation').mockResolvedValue(undefined)
     renderPage()
-    await openCanvasTab(user)
+    await findCanvasAndWaitForGraph()
 
     await user.click(
       screen.getByRole('button', {
@@ -421,7 +548,7 @@ describe('document arrow canvas view', () => {
       members: [],
     })
     renderPage()
-    await openCanvasTab(user)
+    await findCanvasAndWaitForGraph()
 
     await user.click(
       screen.getByRole('button', {
@@ -439,6 +566,24 @@ describe('document arrow canvas view', () => {
         relation_kind: 'periodic_series',
       }),
     )
+  })
+
+  it('dismisses a dashed AI suggestion arrow right on the canvas', async () => {
+    const user = userEvent.setup()
+    const dismissSpy = vi.spyOn(api, 'dismissVersionSuggestion').mockResolvedValue(undefined)
+    renderPage()
+    await findCanvasAndWaitForGraph()
+
+    await user.click(
+      screen.getByRole('button', {
+        name: /Suggested supersedes.*Merger_Agreement_2026\.pdf to Board_Resolution\.pdf/,
+      }),
+    )
+
+    const inspector = screen.getByLabelText('Connection details')
+    await user.click(within(inspector).getByRole('button', { name: 'Dismiss' }))
+
+    await waitFor(() => expect(dismissSpy).toHaveBeenCalledWith('ws-1', 'sug-1'))
   })
 
   it('unlinks a versioned document directly from its card and updates the canvas immediately', async () => {
@@ -464,9 +609,7 @@ describe('document arrow canvas view', () => {
     const unlinkSpy = vi.spyOn(api, 'unlinkDocumentVersion').mockResolvedValue(undefined)
 
     renderPage()
-    await openCanvasTab(user)
-
-    expect(await screen.findByText(/3 docs . 3 arrows/)).toBeInTheDocument()
+    await findCanvasAndWaitForGraph()
 
     await user.click(screen.getByRole('button', { name: 'Select Merger_Agreement_2026.pdf' }))
     const details = screen.getByLabelText('Document details')
@@ -479,6 +622,56 @@ describe('document arrow canvas view', () => {
       screen.queryByRole('button', {
         name: 'Supersedes: Merger_Agreement_2026.pdf to Merger_Agreement_2024.pdf',
       }),
+    ).not.toBeInTheDocument()
+  })
+
+  it('exposes live status, reindex, and delete actions on the selected card', async () => {
+    const user = userEvent.setup()
+    const onReindex = vi.fn()
+    const onDeleteDocument = vi.fn()
+    const processingUploads = uploads.map((upload) =>
+      upload.id === 'doc-c' ? { ...upload, status: 'processing' } : upload,
+    )
+    const getGraphSpy = vi.mocked(api.getDocumentGraph)
+    renderPage(workspace, {
+      uploads: processingUploads,
+      onReindex,
+      onDeleteDocument,
+    })
+    await findCanvasAndWaitForGraph()
+    expect(getGraphSpy).toHaveBeenCalled()
+
+    await user.click(screen.getByRole('button', { name: 'Select Board_Resolution.pdf' }))
+    const details = await screen.findByLabelText('Document details')
+    expect(within(details).getByText('Processing')).toBeInTheDocument()
+
+    await user.click(within(details).getByRole('button', { name: 'Reindex Board_Resolution.pdf' }))
+    expect(onReindex).toHaveBeenCalledWith(expect.objectContaining({ id: 'doc-c' }))
+
+    await user.click(within(details).getByRole('button', { name: 'Delete Board_Resolution.pdf' }))
+    expect(onDeleteDocument).toHaveBeenCalledWith(expect.objectContaining({ id: 'doc-c' }))
+  })
+
+  it('renders a read-only canvas without management tools for a viewer', async () => {
+    const user = userEvent.setup()
+    const viewerWorkspace: Workspace = {
+      ...workspace,
+      membership_role: 'viewer',
+      can_delete: false,
+      can_upload: false,
+    }
+    renderPage(viewerWorkspace, { canReindex: false })
+    await findCanvasAndWaitForGraph()
+
+    expect(screen.queryByRole('toolbar', { name: 'Canvas arrow tools' })).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Select Board_Resolution.pdf' }))
+    const details = await screen.findByLabelText('Document details')
+    expect(within(details).queryByRole('button', { name: 'Link' })).not.toBeInTheDocument()
+    expect(
+      within(details).queryByRole('button', { name: 'Delete Board_Resolution.pdf' }),
+    ).not.toBeInTheDocument()
+    expect(
+      within(details).queryByRole('button', { name: 'Reindex Board_Resolution.pdf' }),
     ).not.toBeInTheDocument()
   })
 
@@ -504,9 +697,8 @@ describe('document arrow canvas view', () => {
       .mockResolvedValue(updatedGraph)
 
     renderPage()
-    await openCanvasTab(user)
+    await findCanvasAndWaitForGraph()
 
-    expect(await screen.findByText(/3 docs . 3 arrows/)).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Refresh document status' }))
 
     await waitFor(() => expect(getGraphSpy).toHaveBeenCalledTimes(2))

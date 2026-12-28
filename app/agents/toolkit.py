@@ -9,9 +9,10 @@ from uuid import UUID
 from anyio import to_thread
 from pydantic import BaseModel
 from pydantic_core import to_jsonable_python
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.databases.executor import DatabaseQueryError
 from app.db.models import (
     Document,
     DocumentChunk,
@@ -39,6 +40,9 @@ from app.mcp.runtime import McpRuntime
 from app.mcp.schemas import (
     ChunkItem,
     ChunkVersionSignal,
+    DatabaseConnectionItem,
+    DatabaseTableSummaryItem,
+    DescribeDatabaseSchemaOutput,
     DescribeDocumentOutput,
     DocumentImageItem,
     DocumentItem,
@@ -47,6 +51,7 @@ from app.mcp.schemas import (
     EvidenceStatus,
     FindDocumentsOutput,
     FindRelatedDocumentsOutput,
+    ListDatabasesOutput,
     ListImagesOutput,
     ListQueryableFilesOutput,
     ListWorkspacesOutput,
@@ -54,6 +59,7 @@ from app.mcp.schemas import (
     OutlineHeadingItem,
     QueryableFileItem,
     QueryableTableInfo,
+    QueryDatabaseOutput,
     QueryRowsOutput,
     ReadDocumentOutput,
     RelatedDocumentItem,
@@ -493,6 +499,17 @@ class AgentToolKit:
     @property
     def row_queries(self) -> bool:
         return self._runtime.row_query is not None
+
+    @property
+    def workspace_databases(self) -> bool:
+        return self._runtime.database_service is not None
+
+    async def has_workspace_databases(self) -> bool:
+        service = self._runtime.database_service
+        if service is None or not self._principal.workspace_ids:
+            return False
+        async with self._runtime.session_factory() as session:
+            return await service.has_enabled_connections(session, self._principal.workspace_ids)
 
     @property
     def default_search_limit(self) -> int:
@@ -1410,68 +1427,141 @@ class AgentToolKit:
         never gave it a chance to answer.
         """
         runtime = self._runtime
+        scope_ids = self._scope(workspace_id)
         async with runtime.session_factory() as session:
-            document, link = await _scoped_document(
-                session,
-                user=self._principal.user,
-                workspace_ids=self._scope(workspace_id),
-                document_id=document_id,
-                permission="read",
-            )
-            workspace = await session.get(Workspace, link.workspace_id)
-            run = (
-                await session.get(ProcessingRun, document.active_processing_run_id)
-                if document.active_processing_run_id is not None
-                else None
-            )
+            if hasattr(session, "execute") and scope_ids:
+                joined_rows = (
+                    await session.execute(
+                        select(
+                            Document,
+                            DocumentWorkspace,
+                            WorkspaceMembership.role,
+                            Workspace,
+                            ProcessingRun,
+                            DocumentProfile,
+                        )
+                        .join(
+                            DocumentWorkspace,
+                            DocumentWorkspace.document_id == Document.id,
+                        )
+                        .join(
+                            WorkspaceMembership,
+                            WorkspaceMembership.workspace_id == DocumentWorkspace.workspace_id,
+                        )
+                        .outerjoin(Workspace, Workspace.id == DocumentWorkspace.workspace_id)
+                        .outerjoin(
+                            ProcessingRun,
+                            ProcessingRun.id == Document.active_processing_run_id,
+                        )
+                        .outerjoin(DocumentProfile, DocumentProfile.document_id == Document.id)
+                        .where(
+                            Document.id == document_id,
+                            DocumentWorkspace.workspace_id.in_(scope_ids),
+                            WorkspaceMembership.user_id == self._principal.user.id,
+                        )
+                        .order_by(DocumentWorkspace.workspace_id.asc())
+                    )
+                ).all()
+                if not joined_rows:
+                    raise ToolRejection("No such document in the workspaces this key can read.")
+                allowed_rows = [
+                    r for r in joined_rows if "read" in ROLE_PERMISSIONS.get(r[2], frozenset())
+                ]
+                if not allowed_rows:
+                    raise ToolRejection(
+                        insufficient_workspace_permission_error().detail or "Forbidden."
+                    )
+                document, link, _role, workspace, run, profile = allowed_rows[0]
+                if document.deleted_at is not None or link.deleted_at is not None:
+                    raise ToolRejection(
+                        "That document is being deleted and can no longer be read."
+                    )
+            else:
+                document, link = await _scoped_document(
+                    session,
+                    user=self._principal.user,
+                    workspace_ids=scope_ids,
+                    document_id=document_id,
+                    permission="read",
+                )
+                workspace = await session.get(Workspace, link.workspace_id)
+                run = (
+                    await session.get(ProcessingRun, document.active_processing_run_id)
+                    if document.active_processing_run_id is not None
+                    else None
+                )
+                profile = await session.get(DocumentProfile, document.id)
             chunks = 0
             if run is not None:
-                chunks = int(
+                if int(run.chunk_count or 0) > 0:
+                    chunks = int(run.chunk_count)
+                else:
+                    chunks = int(
+                        await session.scalar(
+                            select(func.count())
+                            .select_from(DocumentChunk)
+                            .where(DocumentChunk.processing_run_id == run.id)
+                        )
+                        or 0
+                    )
+            if hasattr(session, "execute"):
+                img_row = (
+                    await session.execute(
+                        select(
+                            func.count(),
+                            func.coalesce(
+                                func.sum(case((DocumentImage.described.is_(True), 1), else_=0)),
+                                0,
+                            ),
+                        ).where(DocumentImage.document_id == document.id)
+                    )
+                ).one()
+                images = int(img_row[0] or 0)
+                described = int(img_row[1] or 0)
+            else:
+                images = int(
                     await session.scalar(
                         select(func.count())
-                        .select_from(DocumentChunk)
-                        .where(DocumentChunk.processing_run_id == run.id)
+                        .select_from(DocumentImage)
+                        .where(DocumentImage.document_id == document.id)
                     )
                     or 0
                 )
-            images = int(
-                await session.scalar(
-                    select(func.count())
-                    .select_from(DocumentImage)
-                    .where(DocumentImage.document_id == document.id)
-                )
-                or 0
-            )
-            described = int(
-                await session.scalar(
-                    select(func.count())
-                    .select_from(DocumentImage)
-                    .where(
-                        DocumentImage.document_id == document.id,
-                        DocumentImage.described.is_(True),
+                described = int(
+                    await session.scalar(
+                        select(func.count())
+                        .select_from(DocumentImage)
+                        .where(
+                            DocumentImage.document_id == document.id,
+                            DocumentImage.described.is_(True),
+                        )
                     )
+                    or 0
                 )
-                or 0
-            )
-            profile = await session.get(DocumentProfile, document.id)
             version_group, _ = await load_document_version_detail(
                 session,
                 workspace_id=link.workspace_id,
                 document_id=document.id,
                 as_of=as_of,
             )
-
-        row_stored = document.detected_media_type in ROW_STORED_MEDIA_TYPES
-        pages = 0
-        sections = 0
-        if not row_stored and run is not None:
-            outline = await runtime.navigator.outline(
-                document_id=document.id,
-                workspace_ids=[link.workspace_id],
-                limit=1,
-            )
-            pages = outline.page_count
-            sections = outline.section_count
+            row_stored = document.detected_media_type in ROW_STORED_MEDIA_TYPES
+            pages = 0
+            sections = 0
+            if not row_stored and run is not None:
+                if hasattr(session, "execute") and hasattr(
+                    runtime.navigator, "document_stats_in_session"
+                ):
+                    pages, sections = await runtime.navigator.document_stats_in_session(
+                        session, run_id=run.id
+                    )
+                else:
+                    outline = await runtime.navigator.outline(
+                        document_id=document.id,
+                        workspace_ids=[link.workspace_id],
+                        limit=1,
+                    )
+                    pages = outline.page_count
+                    sections = outline.section_count
 
         columns: list[str] = []
         tables: list[tuple[str, list[str], int]] = []
@@ -1659,10 +1749,16 @@ class AgentToolKit:
 
         computed = format_values(outcome.values)
         if outcome.sources:
-            filenames = await runtime.catalogue_reader.filenames(
-                workspace_ids=scope,
-                document_ids={result.document_id for result in outcome.sources},
-            )
+            needed_ids = {result.document_id for result in outcome.sources}
+            filenames = dict(outcome.filenames)
+            missing_ids = needed_ids - filenames.keys()
+            if missing_ids:
+                filenames.update(
+                    await runtime.catalogue_reader.filenames(
+                        workspace_ids=scope,
+                        document_ids=missing_ids,
+                    )
+                )
             sources = [
                 result.as_source(filenames.get(result.document_id)) for result in outcome.sources
             ]
@@ -1829,7 +1925,12 @@ class AgentToolKit:
         )
 
     async def get_image(
-        self, *, document_id: UUID, workspace_id: UUID | None = None, ref: str
+        self,
+        *,
+        document_id: UUID,
+        workspace_id: UUID | None = None,
+        ref: str,
+        include_bytes: bool = True,
     ) -> ImagePayload:
         runtime = self._runtime
         async with runtime.session_factory() as session:
@@ -1851,34 +1952,40 @@ class AgentToolKit:
                     "No such picture in that document; list_images names the ones it has."
                 )
 
-        key = image.object_key
-        try:
-            data = await to_thread.run_sync(
-                partial(
-                    _artifact_bytes,
-                    runtime.artifact_storage,
-                    image.bucket,
-                    key,
-                    runtime.settings.max_image_bytes,
+        if include_bytes:
+            key = image.object_key
+            try:
+                data = await to_thread.run_sync(
+                    partial(
+                        _artifact_bytes,
+                        runtime.artifact_storage,
+                        image.bucket,
+                        key,
+                        runtime.settings.max_image_bytes,
+                    )
                 )
-            )
-        except ObjectNotFoundError as exc:
-            raise ToolRejection(
-                "That picture's bytes are missing from storage; the document may need re-ingesting."
-            ) from exc
-        except ObjectTooLargeError as exc:
-            raise ToolRejection(
-                "That picture exceeds the serving size limit and cannot be sent."
-            ) from exc
-        except StorageError as exc:
-            raise ToolRejection("The picture could not be read from storage.") from exc
+            except ObjectNotFoundError as exc:
+                raise ToolRejection(
+                    "That picture's bytes are missing from storage; the document "
+                    "may need re-ingesting."
+                ) from exc
+            except ObjectTooLargeError as exc:
+                raise ToolRejection(
+                    "That picture exceeds the serving size limit and cannot be sent."
+                ) from exc
+            except StorageError as exc:
+                raise ToolRejection("The picture could not be read from storage.") from exc
+            size_bytes = len(data)
+        else:
+            data = b""
+            size_bytes = int(image.size_bytes or 0)
 
         media_type = image.media_type
         parts = [
             f"ref={image.ref}",
             f"page={image.page_number}",
             f"media_type={media_type}",
-            f"size_bytes={len(data)}",
+            f"size_bytes={size_bytes}",
             f"described={str(image.described).lower()}",
         ]
         if image.caption:
@@ -1886,6 +1993,161 @@ class AgentToolKit:
         if image.description:
             parts.append(f"description={image.description}")
         return ImagePayload(data=data, media_type=media_type, text="\n".join(parts))
+
+    async def list_databases(self, *, workspace_id: UUID | None = None) -> str:
+        result = await self.list_databases_structured(workspace_id=workspace_id)
+        return result.text
+
+    async def list_databases_structured(
+        self, *, workspace_id: UUID | None = None
+    ) -> StructuredResult[ListDatabasesOutput]:
+        service = self._runtime.database_service
+        scope = self._scope(workspace_id)
+        if service is None or not scope:
+            return StructuredResult(
+                text="No external databases are connected in your accessible workspaces.",
+                structured=ListDatabasesOutput(databases=[]),
+            )
+        async with self._runtime.session_factory() as session:
+            entries, rendered = await service.list_accessible_databases(
+                session, workspace_ids=scope
+            )
+        return StructuredResult(
+            text=rendered,
+            structured=ListDatabasesOutput(
+                databases=[
+                    DatabaseConnectionItem(
+                        connection_id=str(e.connection.id),
+                        workspace_id=str(e.connection.workspace_id),
+                        workspace_name=e.workspace_name,
+                        name=e.connection.name,
+                        slug=e.connection.slug,
+                        engine=e.connection.engine,
+                        description=e.connection.description,
+                        table_count=e.table_count,
+                        is_enabled=e.connection.is_enabled,
+                    )
+                    for e in entries
+                ]
+            ),
+        )
+
+    async def describe_database_schema(
+        self,
+        *,
+        connection_id: str,
+        tables: list[str] | None = None,
+        workspace_id: UUID | None = None,
+        include_semantic_docs: bool = True,
+        include_samples: bool = True,
+        include_verified_queries: bool = True,
+    ) -> str:
+        result = await self.describe_database_schema_structured(
+            connection_id=connection_id,
+            tables=tables,
+            workspace_id=workspace_id,
+            include_semantic_docs=include_semantic_docs,
+            include_samples=include_samples,
+            include_verified_queries=include_verified_queries,
+        )
+        return result.text
+
+    async def describe_database_schema_structured(
+        self,
+        *,
+        connection_id: str,
+        tables: list[str] | None = None,
+        workspace_id: UUID | None = None,
+        include_semantic_docs: bool = True,
+        include_samples: bool = True,
+        include_verified_queries: bool = True,
+    ) -> StructuredResult[DescribeDatabaseSchemaOutput]:
+        service = self._runtime.database_service
+        if service is None:
+            raise ToolRejection("External workspace databases are not enabled on this deployment.")
+        scope = self._scope(workspace_id)
+        try:
+            async with self._runtime.session_factory() as session:
+                conn, docs, rendered = await service.describe_schema(
+                    session,
+                    workspace_ids=scope,
+                    connection_ref=connection_id,
+                    tables=tables,
+                    include_semantic_docs=include_semantic_docs,
+                    include_samples=include_samples,
+                    include_verified_queries=include_verified_queries,
+                )
+        except DatabaseQueryError as exc:
+            raise ToolRejection(str(exc)) from exc
+        return StructuredResult(
+            text=rendered,
+            structured=DescribeDatabaseSchemaOutput(
+                connection_id=str(conn.id),
+                name=conn.name,
+                slug=conn.slug,
+                engine=conn.engine,
+                description=conn.description,
+                default_rules=conn.default_rules if include_semantic_docs else "",
+                business_glossary=list(conn.business_glossary or [])
+                if include_semantic_docs
+                else [],
+                verified_queries=list(conn.verified_queries or [])
+                if include_verified_queries
+                else [],
+                tables=[
+                    DatabaseTableSummaryItem(
+                        schema_name=doc.schema_name,
+                        table_name=doc.table_name,
+                        table_type=doc.table_type,
+                        row_estimate=doc.row_estimate,
+                        business_summary=doc.business_summary if include_semantic_docs else "",
+                        grain=doc.grain if include_semantic_docs else "",
+                        caveats=doc.caveats if include_semantic_docs else "",
+                        columns=list(doc.columns_meta or []),
+                        join_hints=list(doc.join_hints or []) if include_semantic_docs else [],
+                    )
+                    for doc in docs
+                ],
+            ),
+        )
+
+    async def query_database(
+        self,
+        *,
+        connection_id: str,
+        sql: str,
+        limit: int | None = None,
+        workspace_id: UUID | None = None,
+    ) -> ToolOutcome:
+        service = self._runtime.database_service
+        if service is None:
+            raise ToolRejection("External workspace databases are not enabled on this deployment.")
+        scope = self._scope(workspace_id)
+        try:
+            async with self._runtime.session_factory() as session:
+                outcome = await service.execute_query(
+                    session,
+                    workspace_ids=scope,
+                    connection_ref=connection_id,
+                    sql=sql,
+                    limit=limit,
+                )
+        except DatabaseQueryError as exc:
+            raise ToolRejection(str(exc)) from exc
+        return ToolOutcome(
+            text=outcome.text,
+            structured=QueryDatabaseOutput(
+                connection_id=str(outcome.connection.id),
+                connection_name=outcome.connection.name,
+                engine=outcome.connection.engine,
+                sql=outcome.sql,
+                columns=outcome.result.columns,
+                rows=outcome.result.rows,
+                row_count=outcome.result.row_count,
+                truncated=outcome.result.truncated,
+                elapsed_ms=outcome.result.elapsed_ms,
+            ),
+        )
 
     def create_visual(
         self,

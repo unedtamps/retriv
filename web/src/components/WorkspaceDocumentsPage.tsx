@@ -1,20 +1,24 @@
-import { lazy, Suspense, useDeferredValue, useEffect, useState } from 'react'
+import { useCallback, useDeferredValue, useEffect, useMemo, useState } from 'react'
 import {
   Check,
   ChevronDown,
   ChevronUp,
   FileUp,
   GitBranch,
-  List,
   LockKeyhole,
   Search,
-  Workflow,
   X,
 } from 'lucide-react'
 import { api, getErrorMessage, isUnauthorized } from '../api'
 import type { ApiResource } from '../hooks/useApiResource'
 import type { ProcessingRuns } from '../hooks/useProcessingRuns'
 import type { WorkspaceDocumentsData } from '../hooks/useWorkspaceDocuments'
+import {
+  collectDocumentCategories,
+  collectDocumentFileTypes,
+  normalizeDocCategory,
+  type CanvasDocumentTypeOption,
+} from '../lib/documentCanvasLayout'
 import {
   docCategoryLabel,
   documentType,
@@ -23,20 +27,26 @@ import {
   isReadyStatus,
   STATUS_TONE_CLASSES,
 } from '../lib/visuals'
-import type { DocumentUpload, DocumentVersionSuggestion, Workspace } from '../types'
-import { DocumentTable } from './DocumentTable'
+import type {
+  DocumentGraph,
+  DocumentGraphNode,
+  DocumentUpload,
+  DocumentVersionSuggestion,
+  Workspace,
+} from '../types'
+import { DocumentGraphView } from './DocumentGraphView'
 import { DocumentVersionsDialog } from './DocumentVersionsDialog'
 import { RefreshButton } from './ui/RefreshButton'
 
-const DocumentGraphView = lazy(() =>
-  import('./DocumentGraphView').then((module) => ({ default: module.DocumentGraphView })),
-)
-
-type DocumentsTab = 'list' | 'graph'
-
 type StatusFilter = 'all' | 'ready' | 'active' | 'failed'
 
-const TYPE_CHIPS = ['PDF', 'DOCX', 'XLSX', 'CSV', 'JSON', 'PPTX'] as const
+const EMPTY_DOCUMENTS: DocumentUpload[] = []
+
+const STATUS_FILTER_LABELS: Record<Exclude<StatusFilter, 'all'>, string> = {
+  ready: 'Ready',
+  active: 'Processing',
+  failed: 'Failed',
+}
 
 interface WorkspaceDocumentsPageProps {
   workspace: Workspace
@@ -55,39 +65,83 @@ interface WorkspaceDocumentsPageProps {
   onDeleteDocument: (document: DocumentUpload) => void
 }
 
-function matchesSearchQuery(document: DocumentUpload, query: string): boolean {
-  if (document.original_filename.toLowerCase().includes(query)) return true
-  const profile = document.profile
-  if (profile === undefined || profile === null) return false
-  if (profile.title?.toLowerCase().includes(query)) return true
-  if (profile.doc_category?.toLowerCase().includes(query)) return true
-  if (profile.doc_subtype?.toLowerCase().includes(query)) return true
-  if (docCategoryLabel(profile.doc_category, profile.doc_subtype).toLowerCase().includes(query)) {
+function nodeFromDocument(item: DocumentUpload): DocumentGraphNode {
+  const profile = item.profile ?? null
+  const version = item.version ?? null
+  return {
+    document_id: item.id,
+    filename: item.original_filename,
+    title: profile?.title ?? null,
+    doc_category: profile?.doc_category ?? '',
+    doc_subtype: profile?.doc_subtype ?? null,
+    period_label: profile?.period_label ?? null,
+    effective_date: profile?.effective_date ?? null,
+    status: item.status,
+    primary_entity: profile?.primary_entities?.[0]?.name ?? null,
+    version_group_id: version?.group_id ?? null,
+    version_group_name: version?.group_name ?? null,
+    version_relation_kind: version?.relation_kind ?? null,
+    version_rank: version?.version_rank ?? null,
+    version_count: version?.version_count ?? null,
+    is_latest: version?.is_latest ?? null,
+    is_superseded: version?.is_superseded ?? false,
+  }
+}
+
+function resolveDocCategory(node: DocumentGraphNode, item: DocumentUpload | undefined): string {
+  const category = item?.profile?.doc_category
+  if (category !== undefined && category !== null && category.trim() !== '') return category
+  return node.doc_category
+}
+
+function resolveCategoryLabel(
+  key: string,
+  options: readonly CanvasDocumentTypeOption[],
+): string {
+  const match = options.find((option) => option.key === key)
+  if (match !== undefined) return match.label
+  if (key === 'uncategorized') return 'Uncategorized'
+  const label = docCategoryLabel(key).trim()
+  return label === '' ? key.replaceAll('_', ' ') : label
+}
+
+function matchesNodeQuery(
+  node: DocumentGraphNode,
+  item: DocumentUpload | undefined,
+  query: string,
+): boolean {
+  const profile = item?.profile ?? null
+  const filename = (item?.original_filename ?? node.filename).toLowerCase()
+  if (filename.includes(query)) return true
+  const title = (profile?.title ?? node.title)?.toLowerCase()
+  if (title !== undefined && title.includes(query)) return true
+  const rawCategory = resolveDocCategory(node, item)
+  if (rawCategory.toLowerCase().includes(query)) return true
+  const subtype = (profile?.doc_subtype ?? node.doc_subtype)?.toLowerCase()
+  if (subtype !== undefined && subtype.includes(query)) return true
+  const categoryLabel = docCategoryLabel(
+    rawCategory,
+    profile?.doc_subtype ?? node.doc_subtype,
+  ).toLowerCase()
+  if (categoryLabel.includes(query)) return true
+  const period = (profile?.period_label ?? node.period_label)?.toLowerCase()
+  if (period !== undefined && period.includes(query)) return true
+  const documentNumber = profile?.document_number?.toLowerCase()
+  if (documentNumber !== undefined && documentNumber.includes(query)) return true
+  if (node.primary_entity !== null && node.primary_entity.toLowerCase().includes(query)) {
     return true
   }
-  if (profile.period_label?.toLowerCase().includes(query)) return true
-  if (profile.document_number?.toLowerCase().includes(query)) return true
-  if (profile.primary_entities.some((entity) => entity.name.toLowerCase().includes(query))) {
+  if (
+    profile?.primary_entities?.some((entity) => entity.name.toLowerCase().includes(query)) === true
+  ) {
     return true
   }
   return false
 }
 
-function GraphPanelFallback() {
-  return (
-    <div
-      aria-label="Loading document canvas"
-      className="flex h-[min(74vh,720px)] min-h-[500px] items-center justify-center rounded-card border border-line bg-surface"
-    >
-      <span className="text-xs text-ink-muted">Loading canvas…</span>
-    </div>
-  )
-}
-
 export function WorkspaceDocumentsPage({
   workspace,
   documents,
-  runs,
   focusDocumentId,
   canReindex,
   reindexingId,
@@ -100,15 +154,24 @@ export function WorkspaceDocumentsPage({
   onUpload,
   onDeleteDocument,
 }: WorkspaceDocumentsPageProps) {
-  const items = documents.data?.items ?? []
+  const rawItems = documents.data?.items ?? EMPTY_DOCUMENTS
   const total = documents.data?.total ?? 0
   const restricted = workspace.membership_role === null
 
-  const [nameFilter, setNameFilter] = useState('')
-  const [typeFilter, setTypeFilter] = useState<(typeof TYPE_CHIPS)[number] | 'all'>('all')
+  const items = useMemo(() => {
+    if (rawItems.length === 0) return rawItems
+    // Guard against a brief stale render after switching workspaces: keep only
+    // documents that belong to the newly selected workspace.
+    const matching = rawItems.filter((item) => item.workspace_id === workspace.id)
+    return matching.length > 0 ? matching : []
+  }, [rawItems, workspace.id])
+
+  const [categoryFilter, setCategoryFilter] = useState('all')
+  const [fileTypeFilter, setFileTypeFilter] = useState('all')
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all')
   const [hideSuperseded, setHideSuperseded] = useState(false)
-  const [activeTab, setActiveTab] = useState<DocumentsTab>('list')
+  const [nameFilter, setNameFilter] = useState('')
+  const [loadedGraph, setLoadedGraph] = useState<DocumentGraph | null>(null)
   const [inspectDocumentId, setInspectDocumentId] = useState<string | null>(null)
   const [suggestions, setSuggestions] = useState<DocumentVersionSuggestion[]>([])
   const [suggestionsExpanded, setSuggestionsExpanded] = useState(false)
@@ -118,12 +181,12 @@ export function WorkspaceDocumentsPage({
   const deferredName = useDeferredValue(nameFilter.trim().toLowerCase())
 
   useEffect(() => {
-    setTypeFilter('all')
+    setCategoryFilter('all')
+    setFileTypeFilter('all')
     setStatusFilter('all')
     setNameFilter('')
     setHideSuperseded(false)
-    // Deliberately keep `activeTab`: the List/Graph choice belongs to the user,
-    // not the workspace, so switching workspaces stays on the Graph tab.
+    setLoadedGraph(null)
     setInspectDocumentId(null)
     setSuggestions([])
     setSuggestionsExpanded(false)
@@ -146,45 +209,141 @@ export function WorkspaceDocumentsPage({
 
   const visibleSuggestions = restricted ? [] : suggestions
 
-  const supersededCount = items.filter((doc) => doc.version?.is_superseded === true).length
-  const presentTypes = TYPE_CHIPS.filter((type) =>
-    items.some((doc) => documentType(doc.original_filename, doc.detected_media_type) === type),
+  const itemsById = useMemo(() => new Map(items.map((item) => [item.id, item])), [items])
+
+  const mediaTypeById = useMemo(
+    () => new Map(items.map((item) => [item.id, item.detected_media_type])),
+    [items],
   )
-  const visibleTypes =
-    presentTypes.length > 0
-      ? TYPE_CHIPS.filter((type) => presentTypes.includes(type) || typeFilter === type)
-      : TYPE_CHIPS
+
+  const documentStatusById = useMemo<ReadonlyMap<string, string> | undefined>(() => {
+    if (documents.data === null || documents.data.complete === false) return undefined
+    // Stale list data from the previously selected workspace is not authoritative.
+    if (rawItems.length > 0 && items.length === 0) return undefined
+    return new Map(items.map((item) => [item.id, item.status]))
+  }, [documents.data, rawItems.length, items])
+
+  const documentRowCountById = useMemo<ReadonlyMap<string, number>>(
+    () => new Map(items.map((item) => [item.id, item.row_count])),
+    [items],
+  )
+
+  const effectiveNodes = useMemo<DocumentGraphNode[]>(() => {
+    if (loadedGraph !== null && loadedGraph.workspace_id === workspace.id) {
+      const seen = new Set<string>()
+      const merged: DocumentGraphNode[] = []
+      for (const node of loadedGraph.nodes) {
+        // Drop cards removed from the document list (e.g. immediately after a delete)
+        // while the graph payload is still catching up.
+        if (documentStatusById !== undefined && !itemsById.has(node.document_id)) continue
+        seen.add(node.document_id)
+        merged.push(node)
+      }
+      for (const item of items) {
+        if (seen.has(item.id)) continue
+        merged.push(nodeFromDocument(item))
+      }
+      return merged
+    }
+    return items.map(nodeFromDocument)
+  }, [loadedGraph, workspace.id, documentStatusById, itemsById, items])
+
+  const categoryOptions = useMemo(
+    () => collectDocumentCategories(effectiveNodes),
+    [effectiveNodes],
+  )
+  const fileTypeOptions = useMemo(
+    () => collectDocumentFileTypes(effectiveNodes, mediaTypeById),
+    [effectiveNodes, mediaTypeById],
+  )
+
+  const visibleCategoryOptions = useMemo(() => {
+    if (categoryFilter === 'all') return categoryOptions
+    if (categoryOptions.some((option) => option.key === categoryFilter)) return categoryOptions
+    return [
+      ...categoryOptions,
+      {
+        key: categoryFilter,
+        label: resolveCategoryLabel(categoryFilter, categoryOptions),
+        count: 0,
+      },
+    ]
+  }, [categoryOptions, categoryFilter])
+
+  const visibleFileTypeOptions = useMemo(() => {
+    if (fileTypeFilter === 'all') return fileTypeOptions
+    if (fileTypeOptions.some((option) => option.key === fileTypeFilter)) return fileTypeOptions
+    return [...fileTypeOptions, { key: fileTypeFilter, label: fileTypeFilter, count: 0 }]
+  }, [fileTypeOptions, fileTypeFilter])
+
+  const supersededCount = useMemo(
+    () =>
+      effectiveNodes.filter((node) => {
+        const item = itemsById.get(node.document_id)
+        return (item?.version?.is_superseded ?? node.is_superseded) === true
+      }).length,
+    [effectiveNodes, itemsById],
+  )
+
   const hasActiveFilters =
     nameFilter.trim() !== '' ||
-    typeFilter !== 'all' ||
+    categoryFilter !== 'all' ||
+    fileTypeFilter !== 'all' ||
     statusFilter !== 'all' ||
     hideSuperseded
 
+  const activeFilterParts: string[] = []
+  if (categoryFilter !== 'all') {
+    activeFilterParts.push(resolveCategoryLabel(categoryFilter, categoryOptions))
+  }
+  if (fileTypeFilter !== 'all') activeFilterParts.push(fileTypeFilter)
+  if (statusFilter !== 'all') activeFilterParts.push(STATUS_FILTER_LABELS[statusFilter])
+  if (hideSuperseded) activeFilterParts.push('Hide superseded')
+  const trimmedNameFilter = nameFilter.trim()
+  if (trimmedNameFilter !== '') activeFilterParts.push(trimmedNameFilter)
+  const activeFilterLabel = hasActiveFilters ? activeFilterParts.join(' · ') : null
+
   function clearFilters() {
     setNameFilter('')
-    setTypeFilter('all')
+    setCategoryFilter('all')
+    setFileTypeFilter('all')
     setStatusFilter('all')
     setHideSuperseded(false)
   }
+
+  const filteredNodes = effectiveNodes.filter((node) => {
+    const item = itemsById.get(node.document_id)
+    if (categoryFilter !== 'all') {
+      const category = resolveDocCategory(node, item)
+      if (normalizeDocCategory(category) !== categoryFilter) return false
+    }
+    const filename = item?.original_filename ?? node.filename
+    if (fileTypeFilter !== 'all') {
+      const type = documentType(
+        filename,
+        mediaTypeById.get(node.document_id) ?? '',
+      ).toUpperCase()
+      if (type !== fileTypeFilter) return false
+    }
+    const isSuperseded = (item?.version?.is_superseded ?? node.is_superseded) === true
+    if (hideSuperseded && isSuperseded) return false
+    const status = item?.status ?? node.status
+    if (statusFilter === 'ready' && !isReadyStatus(status)) return false
+    if (statusFilter === 'active' && !isActiveStatus(status)) return false
+    if (statusFilter === 'failed' && !isFailedStatus(status)) return false
+    if (deferredName !== '' && !matchesNodeQuery(node, item, deferredName)) return false
+    return true
+  })
+  const filteredIds = filteredNodes.map((node) => node.document_id)
+
   const inspectDocument =
     inspectDocumentId === null
       ? null
       : (items.find((item) => item.id === inspectDocumentId) ?? null)
 
-  const filtered = items.filter((document) => {
-    if (hideSuperseded && document.version?.is_superseded) return false
-    if (typeFilter !== 'all') {
-      const type = documentType(document.original_filename, document.detected_media_type)
-      if (type !== typeFilter) return false
-    }
-    if (statusFilter === 'ready' && !isReadyStatus(document.status)) return false
-    if (statusFilter === 'active' && !isActiveStatus(document.status)) return false
-    if (statusFilter === 'failed' && !isFailedStatus(document.status)) return false
-    if (deferredName !== '' && !matchesSearchQuery(document, deferredName)) {
-      return false
-    }
-    return true
-  })
+  const handleGraphLoaded = useCallback((graph: DocumentGraph) => {
+    setLoadedGraph(graph)
+  }, [])
 
   async function handleQuickConfirm(suggestion: DocumentVersionSuggestion) {
     setBusySuggestionId(suggestion.id)
@@ -238,50 +397,10 @@ export function WorkspaceDocumentsPage({
         <div className="flex min-w-0 items-center gap-2.5">
           <h1 className="text-xl font-semibold tracking-[-0.02em] text-ink">Documents</h1>
           <span className="stamp">
-            {restricted ? total : `${filtered.length} of ${total}`}
+            {restricted ? total : `${filteredNodes.length} of ${total}`}
           </span>
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-2">
-          {restricted ? null : (
-            <div
-              role="tablist"
-              aria-label="Documents view"
-              className="inline-flex items-center rounded-full border border-line bg-sunken p-0.5"
-            >
-              <button
-                type="button"
-                role="tab"
-                id="documents-tab-list"
-                aria-selected={activeTab === 'list'}
-                aria-controls="documents-list-panel"
-                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent ${
-                  activeTab === 'list'
-                    ? 'bg-surface text-ink shadow-card'
-                    : 'text-ink-muted hover:text-ink'
-                }`}
-                onClick={() => setActiveTab('list')}
-              >
-                <List aria-hidden="true" size={13} strokeWidth={1.8} />
-                List
-              </button>
-              <button
-                type="button"
-                role="tab"
-                id="documents-tab-graph"
-                aria-selected={activeTab === 'graph'}
-                aria-controls="documents-graph-panel"
-                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent ${
-                  activeTab === 'graph'
-                    ? 'bg-surface text-ink shadow-card'
-                    : 'text-ink-muted hover:text-ink'
-                }`}
-                onClick={() => setActiveTab('graph')}
-              >
-                <Workflow aria-hidden="true" size={13} strokeWidth={1.8} />
-                Canvas
-              </button>
-            </div>
-          )}
           {restricted ? null : (
             <RefreshButton
               label="Refresh document status"
@@ -306,8 +425,8 @@ export function WorkspaceDocumentsPage({
             Ask a workspace owner for access. A platform admin role alone is not enough.
           </p>
         </section>
-      ) : activeTab === 'list' ? (
-        <div role="tabpanel" id="documents-list-panel" aria-labelledby="documents-tab-list">
+      ) : (
+        <>
           {visibleSuggestions.length > 0 ? (
             <section
               aria-label="Pending version suggestions"
@@ -422,50 +541,28 @@ export function WorkspaceDocumentsPage({
             </section>
           ) : null}
 
-          <div className="relative mt-5">
-            <Search
-              aria-hidden="true"
-              className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-ink-faint"
-              size={16}
-              strokeWidth={1.65}
-            />
-            <input
-              type="search"
-              className="field rounded-full bg-sunken pl-10 hover:border-line-strong focus:bg-surface"
-              placeholder="Filter by name, entity, type, or period"
-              aria-label="Filter documents by name, entity, type, or period"
-              value={nameFilter}
-              onChange={(event) => setNameFilter(event.target.value)}
-            />
-          </div>
-
-          <div className="mt-3 flex flex-wrap items-center gap-2">
-            <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter by type">
-              <button
-                type="button"
-                className={typeFilter === 'all' ? 'chip-active' : 'chip'}
-                aria-pressed={typeFilter === 'all'}
-                onClick={() => setTypeFilter('all')}
-              >
-                All
-              </button>
-              {visibleTypes.map((type) => (
-                <button
-                  key={type}
-                  type="button"
-                  className={typeFilter === type ? 'chip-active' : 'chip'}
-                  aria-pressed={typeFilter === type}
-                  onClick={() => setTypeFilter(type)}
-                >
-                  {type}
-                </button>
-              ))}
+          <div className="mt-5 flex flex-wrap items-center gap-2">
+            <div className="relative min-w-[12rem] flex-1 sm:max-w-sm">
+              <Search
+                aria-hidden="true"
+                className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-ink-faint"
+                size={15}
+                strokeWidth={1.65}
+              />
+              <input
+                type="search"
+                className="field h-8 rounded-full bg-sunken py-0 pl-9 pr-3 text-xs hover:border-line-strong focus:bg-surface"
+                placeholder="Filter by name, entity, type, or period"
+                aria-label="Filter documents by name, entity, type, or period"
+                value={nameFilter}
+                onChange={(event) => setNameFilter(event.target.value)}
+              />
             </div>
             <div className="ml-auto flex flex-wrap items-center gap-2">
               {supersededCount > 0 ? (
                 <button
                   type="button"
-                  className={hideSuperseded ? 'chip-active' : 'chip'}
+                  className={hideSuperseded ? 'chip-active h-7 px-2.5' : 'chip h-7 px-2.5'}
                   aria-pressed={hideSuperseded}
                   onClick={() => setHideSuperseded((current) => !current)}
                 >
@@ -473,7 +570,7 @@ export function WorkspaceDocumentsPage({
                 </button>
               ) : null}
               <select
-                className="field h-7 w-auto rounded-full py-0 pl-3 pr-7 text-xs font-medium text-ink-muted"
+                className="field h-8 w-auto rounded-full py-0 pl-3 pr-7 text-xs font-medium text-ink-muted"
                 aria-label="Filter by status"
                 value={statusFilter}
                 onChange={(event) => setStatusFilter(event.target.value as StatusFilter)}
@@ -483,46 +580,97 @@ export function WorkspaceDocumentsPage({
                 <option value="active">Status: processing</option>
                 <option value="failed">Status: failed</option>
               </select>
+              {hasActiveFilters ? (
+                <button
+                  type="button"
+                  className="btn btn-secondary h-8 px-3 text-xs"
+                  onClick={clearFilters}
+                >
+                  Clear filters
+                </button>
+              ) : null}
             </div>
           </div>
 
-          <div className="mt-3">
-            <DocumentTable
-              documents={filtered}
-              total={total}
-              loading={documents.loading}
-              error={documents.error}
-              canDelete={workspace.can_delete}
-              canReindex={canReindex}
-              reindexingId={reindexingId}
-              onReindex={onReindex}
-              canView={canView}
-              onView={onView}
-              onInspectVersions={(document) => setInspectDocumentId(document.id)}
-              runs={runs}
-              focusDocumentId={focusDocumentId}
-              hasActiveFilters={hasActiveFilters}
-              onClearFilters={clearFilters}
-              onDelete={onDeleteDocument}
-            />
+          <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2">
+            <div
+              className="flex flex-wrap items-center gap-1.5"
+              role="group"
+              aria-label="Filter by document type"
+            >
+              <button
+                type="button"
+                className={categoryFilter === 'all' ? 'chip-active' : 'chip'}
+                aria-pressed={categoryFilter === 'all'}
+                onClick={() => setCategoryFilter('all')}
+              >
+                All
+                <span className="font-mono text-[10px] opacity-70">{effectiveNodes.length}</span>
+              </button>
+              {visibleCategoryOptions.map((option) => (
+                <button
+                  key={option.key}
+                  type="button"
+                  className={categoryFilter === option.key ? 'chip-active' : 'chip'}
+                  aria-pressed={categoryFilter === option.key}
+                  onClick={() => setCategoryFilter(option.key)}
+                >
+                  {option.label}
+                  <span className="font-mono text-[10px] opacity-70">{option.count}</span>
+                </button>
+              ))}
+            </div>
+
+            {visibleFileTypeOptions.length > 1 || fileTypeFilter !== 'all' ? (
+              <>
+                <span aria-hidden="true" className="h-5 w-px shrink-0 bg-line" />
+                <div
+                  className="flex flex-wrap items-center gap-1.5"
+                  role="group"
+                  aria-label="Filter by file format"
+                >
+                  <button
+                    type="button"
+                    className={fileTypeFilter === 'all' ? 'chip-active' : 'chip'}
+                    aria-pressed={fileTypeFilter === 'all'}
+                    onClick={() => setFileTypeFilter('all')}
+                  >
+                    All formats
+                  </button>
+                  {visibleFileTypeOptions.map((option) => (
+                    <button
+                      key={option.key}
+                      type="button"
+                      className={fileTypeFilter === option.key ? 'chip-active' : 'chip'}
+                      aria-pressed={fileTypeFilter === option.key}
+                      onClick={() => setFileTypeFilter(option.key)}
+                    >
+                      {option.label}
+                      <span className="font-mono text-[10px] opacity-70">{option.count}</span>
+                    </button>
+                  ))}
+                </div>
+              </>
+            ) : null}
           </div>
-        </div>
-      ) : (
-        <div
-          role="tabpanel"
-          id="documents-graph-panel"
-          aria-labelledby="documents-tab-graph"
-          className="mt-5"
-        >
-          <Suspense fallback={<GraphPanelFallback />}>
+
+          <div className="mt-3">
             <DocumentGraphView
               key={workspace.id}
               workspace={workspace}
               refreshKey={graphRefreshTick}
-              filteredDocumentIds={filtered.map((document) => document.id)}
+              filteredDocumentIds={filteredIds}
               hasActiveFilters={hasActiveFilters}
+              activeFilterLabel={activeFilterLabel}
+              documentStatusById={documentStatusById}
+              documentRowCountById={documentRowCountById}
+              focusDocumentId={focusDocumentId}
               canManage={workspace.can_delete}
               canView={Boolean(canView)}
+              canReindex={Boolean(canReindex)}
+              reindexingId={reindexingId}
+              onClearFilters={clearFilters}
+              onGraphLoaded={handleGraphLoaded}
               onPreview={(documentId) => {
                 const target = items.find((item) => item.id === documentId)
                 if (target !== undefined && onView !== undefined) {
@@ -532,12 +680,20 @@ export function WorkspaceDocumentsPage({
                 onOpenDocumentById?.(documentId)
               }}
               onInspectVersions={(documentId) => setInspectDocumentId(documentId)}
+              onReindex={(documentId) => {
+                const target = items.find((item) => item.id === documentId)
+                if (target !== undefined) onReindex?.(target)
+              }}
+              onDeleteDocument={(documentId) => {
+                const target = items.find((item) => item.id === documentId)
+                if (target !== undefined) onDeleteDocument(target)
+              }}
               onChanged={handleCanvasChanged}
               onUnauthorized={onUnauthorized}
               onNotice={onNotice}
             />
-          </Suspense>
-        </div>
+          </div>
+        </>
       )}
 
       {inspectDocument !== null ? (

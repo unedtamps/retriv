@@ -20,6 +20,9 @@ import type {
   CreatedApiKey,
   CreatedUser,
   CurrentUser,
+  DatabasePreviewResult,
+  DatabaseTableDoc,
+  DatabaseTestResult,
   DocumentGraph,
   DocumentList,
   DocumentRelationItem,
@@ -38,6 +41,7 @@ import type {
   UpdateDocumentProfileInput,
   UpdateVersionGroupInput,
   Workspace,
+  WorkspaceDatabaseConnection,
   WorkspaceList,
   WorkspaceMember,
   WorkspaceMemberList,
@@ -988,5 +992,103 @@ export const agentAdmin = {
       method: 'POST',
       ...jsonOptions(update),
     })
+  },
+}
+
+export const workspaceDatabases = {
+  list(workspaceId: string, signal?: AbortSignal): Promise<WorkspaceDatabaseConnection[]> {
+    return request<WorkspaceDatabaseConnection[]>(
+      `/v1/workspaces/${encodeURIComponent(workspaceId)}/databases`,
+      { signal },
+    )
+  },
+
+  create(
+    workspaceId: string,
+    payload: {
+      name: string
+      dsn: string
+      description?: string
+      allowed_schemas?: string[]
+      denied_columns?: string[]
+      default_rules?: string
+    },
+  ): Promise<WorkspaceDatabaseConnection> {
+    return request<WorkspaceDatabaseConnection>(
+      `/v1/workspaces/${encodeURIComponent(workspaceId)}/databases`,
+      { method: 'POST', ...jsonOptions(payload) },
+    )
+  },
+
+  update(
+    workspaceId: string,
+    connectionId: string,
+    payload: Record<string, unknown>,
+  ): Promise<WorkspaceDatabaseConnection> {
+    return request<WorkspaceDatabaseConnection>(
+      `/v1/workspaces/${encodeURIComponent(workspaceId)}/databases/${encodeURIComponent(connectionId)}`,
+      { method: 'PATCH', ...jsonOptions(payload) },
+    )
+  },
+
+  remove(workspaceId: string, connectionId: string): Promise<void> {
+    return request<void>(
+      `/v1/workspaces/${encodeURIComponent(workspaceId)}/databases/${encodeURIComponent(connectionId)}`,
+      { method: 'DELETE' },
+    )
+  },
+
+  test(workspaceId: string, connectionId: string): Promise<DatabaseTestResult> {
+    return request<DatabaseTestResult>(
+      `/v1/workspaces/${encodeURIComponent(workspaceId)}/databases/${encodeURIComponent(connectionId)}/test`,
+      { method: 'POST' },
+    )
+  },
+
+  introspect(workspaceId: string, connectionId: string): Promise<DatabaseTableDoc[]> {
+    return request<DatabaseTableDoc[]>(
+      `/v1/workspaces/${encodeURIComponent(workspaceId)}/databases/${encodeURIComponent(connectionId)}/introspect`,
+      { method: 'POST' },
+    )
+  },
+
+  listTables(
+    workspaceId: string,
+    connectionId: string,
+    signal?: AbortSignal,
+  ): Promise<DatabaseTableDoc[]> {
+    return request<DatabaseTableDoc[]>(
+      `/v1/workspaces/${encodeURIComponent(workspaceId)}/databases/${encodeURIComponent(connectionId)}/tables`,
+      { signal },
+    )
+  },
+
+  updateTableDoc(
+    workspaceId: string,
+    connectionId: string,
+    tableDocId: string,
+    payload: {
+      is_exposed?: boolean
+      business_summary?: string
+      grain?: string
+      caveats?: string
+    },
+  ): Promise<DatabaseTableDoc> {
+    return request<DatabaseTableDoc>(
+      `/v1/workspaces/${encodeURIComponent(workspaceId)}/databases/${encodeURIComponent(connectionId)}/tables/${encodeURIComponent(tableDocId)}`,
+      { method: 'PATCH', ...jsonOptions(payload) },
+    )
+  },
+
+  previewQuery(
+    workspaceId: string,
+    connectionId: string,
+    sql: string,
+    limit = 50,
+  ): Promise<DatabasePreviewResult> {
+    return request<DatabasePreviewResult>(
+      `/v1/workspaces/${encodeURIComponent(workspaceId)}/databases/${encodeURIComponent(connectionId)}/query`,
+      { method: 'POST', ...jsonOptions({ sql, limit }) },
+    )
   },
 }
