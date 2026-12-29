@@ -714,16 +714,29 @@ def _register_describe_database_schema(
                 description="Database connection UUID or slug from list_databases.",
             ),
         ],
-        tables: list[str] | None = None,
+        tables: Annotated[
+            list[str] | None,
+            Field(
+                description=(
+                    "Optional table names for Level-2 column docs, caveats, join hints, "
+                    'and samples. Omit for the overview directory; pass ["*"] on small '
+                    "databases (up to 25 tables) to inspect all tables at once, or pass "
+                    "ALL relevant table names in ONE batched call instead of one table "
+                    "at a time."
+                ),
+            ),
+        ] = None,
         workspace_id: UUID | None = None,
     ) -> Annotated[CallToolResult, DescribeDatabaseSchemaOutput]:
         """Inspect curated schema docs, business glossary, caveats, and sample rows.
 
         Omit ``tables`` for a compact Level-1 overview (global query rules,
         business glossary, table directory with summaries and grain, and
-        verified example queries). Pass ``tables=[...]`` for Level-2 detailed
-        documentation of specific tables (columns, units, enum code mappings,
-        caveats, join hints, and fenced sample rows).
+        verified example queries). Pass ``tables=["*"]`` on small databases
+        (up to 25 tables) to inspect all tables at once, OR pass ALL relevant
+        table names in ONE batched ``tables=[...]`` call instead of inspecting
+        tables one by one, for Level-2 detailed documentation (columns, units,
+        enum code mappings, caveats, join hints, and fenced sample rows).
         """
         result = await (await kit(box.runtime, ctx.headers)).describe_database_schema_structured(
             connection_id=connection_id,
@@ -759,7 +772,11 @@ def _register_query_database(
         Always call describe_database_schema first and obey all global rules,
         table caveats (soft deletes, currency units, fiscal calendar, fan-out
         joins), and enum code mappings. Only single SELECT / WITH queries on
-        exposed tables and non-restricted columns are permitted.
+        exposed tables and non-restricted columns are permitted. Batch
+        multi-check profiling, integrity, or multi-metric queries into a single
+        ``WITH ... SELECT ... UNION ALL ...`` query instead of many tiny
+        round-trips, and select explicit columns when restricted or PII columns
+        are omitted.
         """
         return outcome_result(
             await (await kit(box.runtime, ctx.headers)).query_database(

@@ -22,8 +22,9 @@ from app.databases.executor import _json_safe
 from app.db.models import DATABASE_ENGINE_POSTGRESQL, DATABASE_ENGINE_SQLITE
 
 _PII_COLUMN_RE = re.compile(
-    r"(?:^|_)(?:password|passwd|secret|token|api_key|ssn|social_security|"
-    r"credit_card|card_number|cvv|salt|hash|private_key|auth_token)(?:$|_)",
+    r"(?:^|_)(?:password|passwd|secret|secret_key|client_secret|token|api_key|"
+    r"access_key|refresh_token|ssn|social_security|credit_card|card_number|"
+    r"cvv|salt|hash|private_key|auth_token)(?:$|_)",
     re.IGNORECASE,
 )
 
