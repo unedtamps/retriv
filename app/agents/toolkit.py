@@ -13,6 +13,7 @@ from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.databases.executor import DatabaseQueryError
+from app.databases.formatter import filter_visible_columns
 from app.db.models import (
     Document,
     DocumentChunk,
@@ -491,6 +492,29 @@ def _artifact_bytes(storage: "ArtifactStorage", bucket: str, key: str, max_bytes
         return path.read_bytes()
 
 
+_STRUCTURED_SEMANTIC_COL_KEYS = frozenset(
+    {"description", "unit", "enum_values", "semantic_role"}
+)
+
+
+def _project_structured_columns(
+    columns: list[dict[str, Any]],
+    *,
+    include_semantic_docs: bool,
+    include_samples: bool,
+) -> list[dict[str, Any]]:
+    projected: list[dict[str, Any]] = []
+    for col in columns:
+        item = dict(col)
+        if not include_samples:
+            item.pop("sample_values", None)
+        if not include_semantic_docs:
+            for key in _STRUCTURED_SEMANTIC_COL_KEYS:
+                item.pop(key, None)
+        projected.append(item)
+    return projected
+
+
 class AgentToolKit:
     def __init__(self, runtime: McpRuntime, principal: McpPrincipal) -> None:
         self._runtime = runtime
@@ -510,6 +534,16 @@ class AgentToolKit:
             return False
         async with self._runtime.session_factory() as session:
             return await service.has_enabled_connections(session, self._principal.workspace_ids)
+
+    async def connected_databases_hint(self, *, workspace_id: UUID | None = None) -> str:
+        service = self._runtime.database_service
+        if service is None:
+            return ""
+        scope = self._scope(workspace_id)
+        if not scope:
+            return ""
+        async with self._runtime.session_factory() as session:
+            return await service.format_connection_hint(session, workspace_ids=scope)
 
     @property
     def default_search_limit(self) -> int:
@@ -2103,7 +2137,13 @@ class AgentToolKit:
                         business_summary=doc.business_summary if include_semantic_docs else "",
                         grain=doc.grain if include_semantic_docs else "",
                         caveats=doc.caveats if include_semantic_docs else "",
-                        columns=list(doc.columns_meta or []),
+                        columns=_project_structured_columns(
+                            filter_visible_columns(
+                                doc.table_name, doc.columns_meta or [], conn.denied_columns or []
+                            )[0],
+                            include_semantic_docs=include_semantic_docs,
+                            include_samples=include_samples,
+                        ),
                         join_hints=list(doc.join_hints or []) if include_semantic_docs else [],
                     )
                     for doc in docs

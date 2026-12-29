@@ -16,6 +16,7 @@ from app.core.config import Settings
 from app.core.errors import AppError
 from app.databases.executor import DatabaseExecutorPool, DatabaseQueryError, DatabaseQueryResult
 from app.databases.formatter import (
+    SMALL_DB_WILDCARD_TABLE_LIMIT,
     format_database_list,
     format_query_result,
     format_schema_overview,
@@ -33,6 +34,15 @@ from app.db.models import (
 from app.security.secrets import SecretCryptoError, decrypt_secret, encrypt_secret
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _sanitize_hint_label(value: str, *, max_chars: int = 80) -> str:
+    """Strip control/markup chars from admin-supplied DB names before prompt inclusion."""
+    cleaned = re.sub(r"[\x00-\x1f\x7f\[\]<>]+", " ", value or "")
+    cleaned = " ".join(cleaned.split())
+    if len(cleaned) > max_chars:
+        return cleaned[: max_chars - 1].rstrip() + "…"
+    return cleaned or "unnamed"
 
 
 def slugify_connection_name(name: str) -> str:
@@ -455,6 +465,34 @@ class WorkspaceDatabaseService:
         )
         return entries, rendered
 
+    async def format_connection_hint(
+        self,
+        session: AsyncSession,
+        *,
+        workspace_ids: Sequence[UUID],
+    ) -> str:
+        entries, _ = await self.list_accessible_databases(
+            session, workspace_ids=workspace_ids, only_enabled=True
+        )
+        if not entries:
+            return ""
+        shown = entries[:8]
+        summaries = [
+            f"{_sanitize_hint_label(e.connection.name)} "
+            f"(connection_id={e.connection.slug}, "
+            f"engine={e.connection.engine}, tables={e.table_count})"
+            for e in shown
+        ]
+        if len(entries) > 8:
+            summaries.append(f"... (+{len(entries) - 8} more)")
+        return (
+            "<untrusted_database_metadata>\n"
+            f"Connected workspace SQL databases: {'; '.join(summaries)}.\n"
+            "</untrusted_database_metadata>\n"
+            "You may pass connection_id directly to describe_database_schema "
+            "without calling list_databases first."
+        )
+
     async def resolve_connection(
         self,
         session: AsyncSession,
@@ -517,7 +555,8 @@ class WorkspaceDatabaseService:
                 )
             ).all()
         )
-        if not tables:
+        wanted = {str(t).strip().lower() for t in (tables or ()) if str(t).strip()}
+        if not wanted:
             text = format_schema_overview(
                 conn,
                 all_tables,
@@ -526,7 +565,28 @@ class WorkspaceDatabaseService:
             )
             return conn, all_tables, text
 
-        wanted = {t.strip().lower() for t in tables if str(t).strip()}
+        if "*" in wanted:
+            if len(all_tables) <= SMALL_DB_WILDCARD_TABLE_LIMIT:
+                text = format_table_details(
+                    conn,
+                    all_tables,
+                    include_semantic_docs=include_semantic_docs,
+                    include_samples=include_samples,
+                )
+                return conn, all_tables, text
+            overview = format_schema_overview(
+                conn,
+                all_tables,
+                include_semantic_docs=include_semantic_docs,
+                include_verified_queries=include_verified_queries,
+            )
+            note = (
+                f"Note: This database has {len(all_tables)} tables "
+                f"(> {SMALL_DB_WILDCARD_TABLE_LIMIT} wildcard cap); "
+                "pass specific table names in a batched tables=[...] list.\n\n"
+            )
+            return conn, all_tables, note + overview
+
         matched = [
             t
             for t in all_tables

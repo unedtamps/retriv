@@ -13,13 +13,91 @@ cannot hijack agent instructions.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Any
 
 from app.databases.executor import DatabaseQueryResult
 from app.db.models import DatabaseTableDoc, WorkspaceDatabaseConnection
 
+SMALL_DB_WILDCARD_TABLE_LIMIT = 25
+
 
 def _escape_fence(value: str) -> str:
     return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _denied_column_names(
+    table_name: str,
+    denied_columns: Sequence[str],
+) -> set[str]:
+    tbl = (table_name or "").strip().lower().split(".")[-1].strip('"')
+    blocked: set[str] = set()
+    for entry in denied_columns:
+        cleaned = str(entry or "").strip().lower()
+        if not cleaned:
+            continue
+        if "." in cleaned:
+            t_part, c_part = cleaned.rsplit(".", 1)
+            if t_part.split(".")[-1].strip().strip('"') == tbl:
+                col_name = c_part.strip().strip('"')
+                if col_name:
+                    blocked.add(col_name)
+        else:
+            col_name = cleaned.strip('"')
+            if col_name:
+                blocked.add(col_name)
+    return blocked
+
+
+def _restricted_column_names(
+    table_name: str,
+    columns_meta: Sequence[dict[str, Any]],
+    denied_columns: Sequence[str] = (),
+) -> set[str]:
+    """Return lowercased column names restricted via ``is_pii`` or ``denied_columns``."""
+    restricted = _denied_column_names(table_name, denied_columns)
+    for col in columns_meta:
+        if not isinstance(col, dict):
+            continue
+        if col.get("is_pii"):
+            name = str(col.get("name") or "").strip().lower().strip('"')
+            if name:
+                restricted.add(name)
+    return restricted
+
+
+def filter_visible_columns(
+    table_name: str,
+    columns_meta: Sequence[dict[str, Any]],
+    denied_columns: Sequence[str] = (),
+) -> tuple[list[dict[str, Any]], int]:
+    """Exclude PII and denied columns while preserving original column order.
+
+    Returns ``(visible_columns, hidden_count)``.
+    """
+    restricted = _restricted_column_names(table_name, columns_meta, denied_columns)
+    visible: list[dict[str, Any]] = []
+    hidden_count = 0
+    for col in columns_meta:
+        if not isinstance(col, dict):
+            continue
+        name_key = str(col.get("name") or "").strip().lower().strip('"')
+        if bool(col.get("is_pii")) or (name_key and name_key in restricted):
+            hidden_count += 1
+            continue
+        visible.append(col)
+    return visible, hidden_count
+
+
+def _format_overview_column(col: dict[str, Any]) -> str:
+    name = str(col.get("name") or "").strip()
+    tags: list[str] = []
+    if col.get("is_pk"):
+        tags.append("PK")
+    if col.get("fk_target"):
+        tags.append("FK")
+    if tags:
+        return f"{name} [{'/'.join(tags)}]"
+    return name
 
 
 def format_database_list(
@@ -86,19 +164,24 @@ def format_schema_overview(
             else tbl.table_name
         )
         est = f" (~{tbl.row_estimate:,} rows)" if tbl.row_estimate is not None else ""
+        visible_cols, hidden_count = filter_visible_columns(
+            tbl.table_name, tbl.columns_meta or [], conn.denied_columns or []
+        )
+        col_labels = [
+            _format_overview_column(c) for c in visible_cols if str(c.get("name") or "").strip()
+        ]
+        parts: list[str] = []
         if include_semantic_docs and tbl.business_summary:
-            summary = f" — {tbl.business_summary}"
+            sem = tbl.business_summary.strip()
             if tbl.grain:
-                summary += f" [grain: {tbl.grain}]"
-        else:
-            col_names = [
-                str(c.get("name"))
-                for c in (tbl.columns_meta or [])
-                if isinstance(c, dict) and c.get("name")
-            ]
-            summary = f" — cols: {', '.join(col_names[:10])}" + (
-                "..." if len(col_names) > 10 else ""
-            )
+                sem += f" [grain: {tbl.grain}]"
+            parts.append(sem)
+        if col_labels:
+            preview = ", ".join(col_labels[:12]) + ("..." if len(col_labels) > 12 else "")
+            parts.append(f"cols: {preview}")
+        if hidden_count > 0:
+            parts.append(f"[{hidden_count} restricted col(s) hidden]")
+        summary = f" — {' | '.join(parts)}" if parts else ""
         lines.append(f"- `{qual}` ({tbl.table_type}){est}{summary}")
 
     if include_verified_queries and conn.verified_queries:
@@ -116,11 +199,19 @@ def format_schema_overview(
             if notes:
                 lines.append(f"  Note: {notes}")
 
-    lines.append(
-        "\nCall describe_database_schema(connection_id=..., tables=[...]) with the specific "
-        "table names you plan to query to see exact columns, units, enum mappings, caveats, "
-        "join hints, and sample rows."
-    )
+    if len(exposed) <= SMALL_DB_WILDCARD_TABLE_LIMIT:
+        lines.append(
+            '\nCall describe_database_schema(connection_id=..., tables=["*"]) to inspect ALL '
+            "tables in one call, or pass all needed table names in a single batched "
+            "tables=[...] call to see exact columns, units, enum mappings, caveats, join "
+            "hints, and sample rows."
+        )
+    else:
+        lines.append(
+            "\nCall describe_database_schema(connection_id=..., tables=[...]) passing ALL "
+            "relevant table names in a single batched call (rather than one table per call) "
+            "to see exact columns, units, enum mappings, caveats, join hints, and sample rows."
+        )
     return "\n".join(lines)
 
 
@@ -156,10 +247,13 @@ def format_table_details(
             if tbl.caveats:
                 lines.append(f"IMPORTANT CAVEATS: {tbl.caveats}")
 
+        raw_cols = tbl.columns_meta or []
+        denied_cols = conn.denied_columns or []
+        visible_cols, hidden_count = filter_visible_columns(tbl.table_name, raw_cols, denied_cols)
+        restricted_names = _restricted_column_names(tbl.table_name, raw_cols, denied_cols)
+
         lines.append("Columns:")
-        for col in tbl.columns_meta or []:
-            if not isinstance(col, dict):
-                continue
+        for col in visible_cols:
             name = str(col.get("name") or "")
             ctype = str(col.get("type") or "")
             flags: list[str] = []
@@ -184,10 +278,15 @@ def format_table_details(
                     extras.append(f"values: {{{enum_str}}}")
             if include_samples:
                 samples = col.get("sample_values") or []
-                if samples and not col.get("is_pii"):
+                if samples:
                     extras.append(f"samples={samples[:5]}")
             extra_str = f" — {'; '.join(extras)}" if extras else ""
             lines.append(f"  - `{name}` ({ctype}){flag_str}{extra_str}")
+        if hidden_count > 0:
+            lines.append(
+                f"  (Note: {hidden_count} restricted credential/PII column(s) omitted; "
+                "select explicit columns instead of SELECT *.)"
+            )
 
         if include_semantic_docs and tbl.join_hints:
             lines.append("Join hints:")
@@ -203,15 +302,26 @@ def format_table_details(
                 lines.append(f"  - -> `{target}`{card_str}: `{jsql}`{note_str}")
 
         if include_samples and tbl.sample_rows:
-            lines.append("Sample rows (fenced untrusted data):")
-            lines.append("<untrusted_database_sample>")
+            filtered_rows: list[dict[str, Any]] = []
             for row in tbl.sample_rows[:3]:
-                if isinstance(row, dict):
+                if not isinstance(row, dict):
+                    continue
+                safe_row = {
+                    k: v
+                    for k, v in row.items()
+                    if str(k).strip().lower().strip('"') not in restricted_names
+                }
+                if safe_row:
+                    filtered_rows.append(safe_row)
+            if filtered_rows:
+                lines.append("Sample rows (fenced untrusted data):")
+                lines.append("<untrusted_database_sample>")
+                for row in filtered_rows:
                     pairs = ", ".join(
                         f"{_escape_fence(str(k))}={_escape_fence(str(v))}" for k, v in row.items()
                     )
                     lines.append(f"  {{{pairs}}}")
-            lines.append("</untrusted_database_sample>")
+                lines.append("</untrusted_database_sample>")
 
     return "\n".join(lines)
 

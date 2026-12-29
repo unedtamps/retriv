@@ -423,10 +423,13 @@ def _tool_specs_tuple(
                     "name": "describe_database_schema",
                     "description": (
                         "Inspect a connected database's business glossary, global rules, "
-                        "verified example queries, and table directory (omit tables), OR "
-                        "inspect exact columns, units, enum mappings, caveats, join hints, "
-                        "and sample rows for specific tables (pass tables=[...]). ALWAYS "
-                        "inspect relevant tables before writing SQL."
+                        "verified example queries, and table directory (omit tables), pass "
+                        'tables=["*"] on small databases (<= 15-25 tables) to inspect ALL '
+                        "tables in a single call, OR pass all relevant table names in ONE "
+                        'batched tables=[...] call (e.g. tables=["accounts", "orders", '
+                        '"invoices"]) instead of calling one table at a time, for exact '
+                        "columns, units, enum mappings, caveats, join hints, and sample rows. "
+                        "ALWAYS inspect relevant tables before writing SQL."
                     ),
                     "parameters": {
                         "type": "object",
@@ -442,7 +445,11 @@ def _tool_specs_tuple(
                                 "items": {"type": "string"},
                                 "description": (
                                     "Optional list of table names for full column docs, caveats, "
-                                    "join hints, and samples. Omit to get the overview directory."
+                                    "join hints, and samples. Omit for the overview directory; "
+                                    'pass ["*"] on small databases (<= 15-25 tables) to inspect '
+                                    "ALL tables in one call, or pass all relevant table names in "
+                                    'ONE batched call (e.g. ["accounts", "orders", "invoices"]) '
+                                    "instead of one table at a time."
                                 ),
                             },
                             "workspace_id": _WORKSPACE_ID_PARAM,
@@ -461,7 +468,11 @@ def _tool_specs_tuple(
                         "Run one read-only SQL SELECT query against a connected workspace "
                         "database. Follow all global rules, caveats (soft-delete filters, "
                         "currency units, fiscal calendar, fan-out join rules), and enum codes "
-                        "from describe_database_schema. Never invent columns."
+                        "from describe_database_schema. Never invent columns. Combine related "
+                        "profiling, integrity, or multi-metric checks into one "
+                        "WITH ... SELECT ... UNION ALL ... query (or parallel tool calls) "
+                        "instead of many one-off single-metric queries, and select explicit "
+                        "columns rather than SELECT * when tables have restricted columns."
                     ),
                     "parameters": {
                         "type": "object",
@@ -863,9 +874,12 @@ def _system_prompt() -> str:
         "hydrate exact document_ids with read_document/search_context, and treat "
         "no_qualifying_evidence as verified empty); "
         "get_document_outline before read_document; list_queryable_files before "
-        "query_rows; list_databases -> describe_database_schema (overview, then "
-        "specific tables) before query_database (and obey all global rules, caveats, "
-        "units, and enum codes); aggregate large tables before create_visual.\n\n"
+        "query_rows; for databases: use any connected database slug in context "
+        '(or list_databases) -> describe_database_schema (pass tables=["*"] on '
+        "small DBs or overview then ONE batched tables=[...] call) -> "
+        "query_database (combine profiling/integrity checks via CTEs/UNION ALL; "
+        "obey all global rules, caveats, units, and enum codes); "
+        "aggregate large tables before create_visual.\n\n"
         "Answer in the question's language."
     )
 
@@ -1069,18 +1083,27 @@ async def run_agent(
         messages.append({"role": "system", "content": session_summary})
     messages.extend(history)
 
+    db_hint = ""
+    hint_getter = getattr(kit, "connected_databases_hint", None)
+    if callable(hint_getter):
+        db_hint = str(await hint_getter() or "").strip()
+        has_dbs = bool(db_hint)
+    else:
+        has_db_checker = getattr(kit, "has_workspace_databases", None)
+        has_dbs = bool(await has_db_checker()) if callable(has_db_checker) else False
+
     trailing: list[str] = []
     if turn_context:
         trailing.append(turn_context)
     if session_context:
         trailing.append(session_context)
+    if db_hint:
+        trailing.append(db_hint)
     if resume_context:
         trailing.append(_resume_message(resume_context))
     user_content = message + ("\n\n" + "\n\n".join(trailing) if trailing else "")
     messages.append({"role": "user", "content": user_content})
 
-    has_db_checker = getattr(kit, "has_workspace_databases", None)
-    has_dbs = bool(await has_db_checker()) if callable(has_db_checker) else False
     specs = _tool_specs(row_queries=kit.row_queries, workspace_databases=has_dbs)
     served: dict[int, ServedSource] = {}
     tool_names: list[str] = []

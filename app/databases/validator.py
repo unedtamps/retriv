@@ -121,6 +121,17 @@ def _dialect_for_engine(engine: str) -> str:
     raise SqlValidationError(f"Unsupported SQL engine: {engine}")
 
 
+_WHOLE_ROW_FUNCTIONS = frozenset(
+    {
+        "row_to_json",
+        "to_json",
+        "to_jsonb",
+        "record_out",
+        "hstore",
+    }
+)
+
+
 def _parse_denied_columns(
     denied_columns: Sequence[str],
 ) -> tuple[set[str], dict[str, set[str]]]:
@@ -132,12 +143,14 @@ def _parse_denied_columns(
             continue
         if "." in cleaned:
             tbl, col = cleaned.rsplit(".", 1)
-            tbl = tbl.split(".")[-1].strip('"')
-            col = col.strip('"')
+            tbl = tbl.split(".")[-1].strip().strip('"').strip()
+            col = col.strip().strip('"').strip()
             if tbl and col:
                 table_denied.setdefault(tbl, set()).add(col)
         else:
-            global_denied.add(cleaned.strip('"'))
+            bare = cleaned.strip('"').strip()
+            if bare:
+                global_denied.add(bare)
     return global_denied, table_denied
 
 
@@ -252,6 +265,18 @@ def validate_and_rewrite_sql(
     if global_denied or table_denied:
         referenced_has_denied = bool(global_denied) or any(t in table_denied for t in seen_tables)
         if referenced_has_denied:
+            for node in root.walk():
+                fn_name = ""
+                if isinstance(node, exp.Anonymous):
+                    fn_name = (node.name or "").strip().lower()
+                elif isinstance(node, exp.Func):
+                    fn_name = (node.sql_name() or "").strip().lower()
+                if fn_name in _WHOLE_ROW_FUNCTIONS:
+                    raise SqlValidationError(
+                        f"Function '{fn_name}' is blocked when querying table(s) with "
+                        "restricted columns. Select only the allowed columns explicitly."
+                    )
+
             for star in root.find_all(exp.Star):
                 parent_col = star.parent
                 if isinstance(parent_col, exp.Count):

@@ -67,9 +67,14 @@ def instructions(*, row_queries: bool) -> str:
         "pie, donut, scatter chart, KPI card grid, or formatted table as a "
         "high-DPI PNG image from numbers retrieved from the workspace documents. "
         "For live external SQL databases connected to a workspace, call "
-        "list_databases, then describe_database_schema (overview first, then "
-        "specific tables for column units, enum mappings, caveats, join hints, "
-        "and samples), then query_database with a single read-only SELECT."
+        "list_databases, then describe_database_schema (omit tables for the "
+        'overview, pass tables=["*"] on small databases of up to 25 tables to '
+        "inspect everything at once, or wide-batch all relevant table names in "
+        "ONE tables=[...] call for column units, enum mappings, caveats, join "
+        "hints, and samples), then query_database with a single read-only "
+        "SELECT (combine profiling or integrity checks with CTEs/UNION ALL "
+        "instead of many small round-trips, and select explicit columns when "
+        "restricted columns are omitted)."
     )
     tail = (
         "\n\nWhen you need a document's original file rather than a passage "
